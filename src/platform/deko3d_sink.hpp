@@ -1,0 +1,155 @@
+// src/platform/deko3d_sink.hpp
+// Tarefa B (23/12/2026): sink deko3d (zlib) de verdade p/ o draw
+// GPU atras das flags gs_gpu_* (default OFF no core). Switch-only:
+// inclui <deko3d.h> do devkitPro; host prova o plano
+// (gs/gpu_sink_plan.hpp + tests/test_gpu_sink_plan.cpp), nao isto.
+//
+// Contrato (invariantes docs/PASSO2-SINK-DEKO3D.md):
+// - VRAM unica autoridade, RT residente (23/12/2026, ordem GPT:
+//   readback diferido + batch agregado + epoch, sem retirar CPU
+//   nesta fatia): submit_reason agrega batches no RT chaveado
+//   (fbp/fbw/zbp/zpsm, GpuResidentState), seed cor/depth SO em
+//   epoch novo ou faixa de expansao, readback+merge SO na
+//   barreira real (CpuPrim/Xfer/Materialize/FlagOff via
+//   barrier(), mesmo sem batch pendente) ou troca de chave.
+//   Diagnostico que motivou: 2,2 GB de seed+readback na SESSAO
+//   inteira / 986 submits (~2,2 MB/submit, regiao ~fullscreen
+//   cor+depth ida e volta a cada batch), nao por frame.
+//   submit() legado (core sem barrier) segue sincrono e invalida
+//   o epoch ao retornar: sem aviso de escrita CPU, RT retido
+//   seria segunda autoridade. false = nada aceito e o core faz
+//   replay CPU (fallback explicito contado por motivo, nunca
+//   silencioso); batch aceito perdido em fence timeout conta
+//   lost_* e mata o sink (watchdog), sem replay possivel.
+// - Fila PROPRIA (log xull, urban-gpu3): o sink cria a sua
+//   DkQueue no device do present e submete nela. Fence que nao
+//   sinaliza mata SO o sink (replay CPU contado); a fila do
+//   present nunca e declarada morta pelo sink -- no xull o
+//   on_dead marcou a fila compartilhada morta, o fallback
+//   framebuffer falhou (swapchain dono do nwindow) e os presents
+//   pararam com o jogo rodando em CPU: tela congelada. A queue
+//   passada no ctor so e usada se Config.own_queue=false
+//   (submit sob o mutex do chamador nesse caso). Espera de fence
+//   fora de mutex, timeout curto (watchdog 250ms).
+// - Anel de fence de 3 slots: staging/cmd por slot, slot SO e
+//   reescrito apos esperar o fence de seq-3 (vale p/ submit
+//   agregado e p/ readback de materializacao). Draw agregado nao
+//   espera o proprio fence (GPU ordena na fila); quem espera e a
+//   materializacao (readback) e a reciclagem de slot, sempre com
+//   watchdog. Custo separado na telemetria: seed_us/readback_us/
+//   merge_us/wait_us, batches por materializacao.
+// - HUD/sprites: sprite so entra via plano explicito
+//   (gpu_sprite_quad); classificador atual nunca desvia sprite
+//   nem FRAME CT24/Z16 (HUD intocado).
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <functional>
+#include <mutex>
+#include "deko3d.h"
+#include "gs/gpu_draw.hpp"
+#include "gs/gpu_sink_plan.hpp"
+#include "gs/vram.hpp"
+
+namespace ur::platform {
+
+struct Deko3dSinkStats {
+  uint64_t submits = 0, submit_tris = 0, empty_scissor = 0;
+  uint64_t seed_bytes = 0, readback_bytes = 0, tex_upload_bytes = 0;
+  uint64_t seed_skipped = 0;  // full-cover sem blend/atest
+  uint64_t submit_us = 0, wait_us = 0, wait_max_us = 0;
+  // RT residente / readback diferido (diagnostico separado):
+  uint64_t batches_accepted = 0;   // batches core agregados
+  uint64_t agg_flushes = 0, agg_segments = 0;  // submits GPU reais
+  uint64_t epoch_seeds = 0;        // seed em epoch novo
+  uint64_t seed_strips = 0;        // faixas de expansao semeadas
+  uint64_t resident_hits = 0;      // batch sem seed (epoch valido)
+  uint64_t materializes = 0;       // readbacks diferidos executados
+  uint64_t deferred_batches = 0;   // batches cobertos por readback
+  uint64_t invalidations = 0, key_changes = 0;
+  uint64_t lost_batches = 0, lost_tris = 0;  // aceito e perdido
+  uint64_t seed_us = 0, readback_us = 0, merge_us = 0;
+  uint64_t materialize_max_us = 0;
+  uint64_t refusals[gs::kGpuSinkRefusals] = {};       // batches
+  uint64_t refusal_prims[gs::kGpuSinkRefusals] = {};  // prims
+  uint64_t tex_decodes = 0, tex_uploads = 0;
+  bool ready = false, dead = false;
+  int bringup = 0;  // estagios provados no init (1 fence 2 clear 3 draw)
+};
+
+class Deko3dSink final : public gs::GpuDrawSink {
+ public:
+  struct Config {
+    // Flags do device criado pelo present (defaults deko3d).
+    bool origin_upper_left = true;
+    // Watchdog pos-travamento: fence tem 100ms p/ sinalizar;
+    // estourou = sink morto contado, replay CPU, present intacto.
+    // (Era 2s no xull, depois 250ms; draw sadio e <16ms.)
+    int64_t fence_timeout_ns = 100000000ll;
+    // true: cria DkQueue propria no device (isolamento do
+    // present); falha de criacao = init false, tiers OFF, CPU.
+    // false: usa a queue do ctor sob submit_mutex (legado).
+    bool own_queue = false;  // log 8tkg: fila propria faultou no clear
+    // true: device+queue PROPRIOS (log z721: copy pendurado na
+    // fila do present envenenou presents atras dele, tela preta
+    // com tiers OFF). Fault aqui morre neste device; present
+    // intacto. Ctor device/queue/mutex ignorados.
+    bool own_device = false;
+    // Fence timeout/queue error: so notificacao p/ log. NUNCA
+    // declarar a fila do present morta a partir daqui.
+    std::function<void(const char*)> on_dead;
+  };
+
+  // vram: autoridade unica (merge escreve nela). queue: fila do
+  // present (so usada com own_queue=false). submit_mutex: mutex
+  // de submit da fila compartilhada, ou nullptr com fila propria.
+  Deko3dSink(DkDevice device, DkQueue queue, gs::Vram& vram,
+             std::mutex* submit_mutex = nullptr,
+             Config config = Config{true, 100000000ll, false, false, {}});
+  ~Deko3dSink() override;
+  Deko3dSink(const Deko3dSink&) = delete;
+  Deko3dSink& operator=(const Deko3dSink&) = delete;
+
+  // Aloca RT/textura/staging/shaders. false = sink nao pronto:
+  // submit recusa NotReady contado e o core segue CPU. Chamar
+  // uma vez, fora do caminho quente.
+  bool init();
+  const char* last_error() const;
+  bool ready() const;
+  const Deko3dSinkStats& stats() const;
+  // Linha de log GS-GPU-SINK (telemetria separada submit/wait).
+  int format_stats(char* buf, int size) const override;
+
+  // GpuDrawSink legado: sincrono, materializa e invalida epoch.
+  bool submit(const gs::GpuTriBatch& batch) override;
+  // RT residente: agrega; barreira real materializa (e invalida
+  // salvo Materialize). Core TEM que chamar barrier() mesmo com
+  // batch pendente vazio p/ isto ser seguro (integracao gs_core).
+  bool submit_reason(const gs::GpuTriBatch& batch,
+                     gs::GpuFlushReason reason) override;
+  bool barrier(gs::GpuFlushReason reason) override;
+  // Plano estendido legado sincrono (texturizado/blend/fog/
+  // sprite). clut = cache do core ja carregado (obrigatorio p/
+  // textura indexada).
+  bool submit_plan(const gs::GpuDrawPlan& plan,
+                   const gs::Clut* clut = nullptr);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Prova isolada (Victor 23/12/2026: "pq nao testa assim
+// primeiro?"): draw minimo em target proprio 64x64 na fila do
+// present sob mutex, flush+fence timeout por estagio
+// (1 fence vazio, 2 clear+readback, 3 draw+readback verificado).
+// NAO toca VRAM, NAO instala sink, NAO liga tier: jogo segue
+// CPU/present normal depois. Log por estagio via callback
+// (se travar, o ultimo estagio logado nomeia o culpado).
+// Retorna estagios provados (0..3); log final em buf.
+int run_isolated_gpu_bringup(DkDevice device, DkQueue queue,
+                             std::mutex* submit_mutex,
+                             const std::function<void(const char*)>& log,
+                             char* buf, int buf_size);
+
+}  // namespace ur::platform

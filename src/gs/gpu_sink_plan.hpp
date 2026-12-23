@@ -1,0 +1,655 @@
+// src/gs/gpu_sink_plan.hpp
+// Tarefa B (23/12/2026): plano de draw estendido do sink deko3d
+// (texturizado + blend GS + fog + sprite) como logica PURA host,
+// sem deko3d e sem tocar no classificador. Quem alimenta este
+// plano hoje e so o batch tier1 opaco (gpu_draw.hpp, via
+// gpu_plan_from_batch); tri texturizado/blend/fog e sprite so
+// chegam quando o classificador ganhar essas familias atras das
+// flags gs_gpu_* (default OFF) -- o sink ja sabe desenhar, a
+// decisao de desviar continua sendo do classificador/core.
+//
+// Invariantes (docs/PASSO2-SINK-DEKO3D.md):
+// - VRAM unica autoridade: plano descreve draw sobre regiao
+//   (fbp/fbw/zbp) semeada da VRAM e materializada de volta nela
+//   na barreira (submit sincrono do sink); nada aqui e dono de
+//   pixel.
+// - Recusa explicita contada: gpu_plan_validate devolve o motivo
+//   (nunca desvio silencioso); sink devolve false e o core faz
+//   replay CPU bit-identico.
+// - Exatidao honesta: blend fixed-function dual-source e a
+//   equacao GS a +-1 LSB (arredondamento float/UNORM vs
+//   ((A-B)*C>>7) inteiro); C=DstAlpha, PABE e COLCLAMP=0 (wrap)
+//   nao tem forma fixed-function exata e sao recusados. Fog: o
+//   core hoje desenha prim FGE SEM fog; o lerp daqui e a forma
+//   padrao (F/255) ainda nao provada contra o GS -- ligar fog
+//   muda a imagem vs CPU atual e exige gate proprio.
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+#include "gs/alpha.hpp"
+#include "gs/clut.hpp"
+#include "gs/gpu_draw.hpp"
+#include "gs/texture.hpp"
+
+namespace ur::gs {
+
+// Tetos do sink (RT/textura/staging alocados uma vez). Acima
+// disso: recusa contada + replay CPU, nunca alocacao no submit.
+inline constexpr int kGpuRtMaxW = 1024;
+inline constexpr int kGpuRtMaxH = 512;
+// Log z1hu (rt2): atlas de combate T4 512x1024 (tex0_2 tw=9
+// th=10) recusado TexTooBig 416464 batches, tex_kb=0 -- GPU so
+// pegou sprite const. TW/TH GS <=10 (Tex0::width capa em 10),
+// teto 1024x1024 cobre toda textura GS; staging tex 4MB/slot.
+inline constexpr int kGpuTexMaxW = 1024;
+inline constexpr int kGpuTexMaxH = 1024;
+inline constexpr size_t kGpuPlanMaxTris = kGpuBatchMaxTris;
+
+// Vertice do plano estendido. x/y em pixels GS (12.4/16 exato em
+// float), u/v em texels (float; nearest = floor no shader),
+// fog = fator F do vertice (255 = sem fog no lerp daqui).
+struct GpuPlanVertex {
+  float x = 0, y = 0;
+  uint32_t rgba = 0;  // pack(Rgba8)
+  uint32_t z = 0;     // Z cru (so Z24 e desenhado; ver validate)
+  float u = 0, v = 0;
+  uint8_t fog = 255;
+};
+
+// Textura a subir: decode da VRAM (CLUT/TEXA assados) p/ RGBA8
+// linear via texel_rgba, o mesmo fetch do core -- upload e
+// identico ao texel que a CPU amostaria. Sem cache entre submits
+// (sem epoch de VRAM nao ha invalidacao provavel; cache e o
+// degrau seguinte, com epoch de xfer/write do core).
+struct GpuTextureUpload {
+  bool present = false;
+  Tex0 tex0{};        // tbp0/tbw/psm/tw/th/tcc/tfx/cbp/cpsm/csa
+  Texa texa{};
+  uint32_t wrap_u = 0, wrap_v = 0;  // CLAMP WMS/WMT: 0=REPEAT
+                                    // 1=CLAMP 2=REGION_CLAMP
+                                    // 3=REGION_REPEAT (gpu_wrap_axis)
+  // MINU/MAXU/MINV/MAXV do CLAMP (10 bits cada). REGION_CLAMP:
+  // retangulo [MIN,MAX]; REGION_REPEAT: MIN=mascara, MAX=origem
+  // do sub-retangulo no atlas: coord=(v&MIN)|MAX.
+  uint32_t clamp_min_u = 0, clamp_max_u = 0;
+  uint32_t clamp_min_v = 0, clamp_max_v = 0;
+  int width() const { return int(tex0.width()); }
+  int height() const { return int(tex0.height()); }
+};
+
+// Decodifica a textura inteira da VRAM p/ RGBA8 linear (row-major,
+// palavra 0xAABBGGRR = bytes R,G,B,A). clut = cache do core ja
+// carregado (clut_loaded); indexado sem CLUT nao deve chegar aqui.
+inline std::vector<uint32_t> gpu_decode_texture(const Vram& vram,
+                                                const GpuTextureUpload& t,
+                                                const Clut& clut) {
+  const int w = t.width(), h = t.height();
+  std::vector<uint32_t> out(size_t(w) * size_t(h));
+  const uint32_t tbw = std::max<uint16_t>(1, t.tex0.tbw);
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x)
+      out[size_t(y) * w + x] =
+          texel_rgba(vram.data(), t.tex0.psm, t.tex0.tbp0, tbw,
+                     uint32_t(x), uint32_t(y), clut, t.tex0.csa,
+                     t.tex0.cpsm, t.texa);
+  return out;
+}
+
+// Wrap de um eixo UV: MESMA formula do WrapAxis/wrap_coord do
+// core CPU (gs_core.hpp) e do shader do sink (gs_sink_fsh*.glsl).
+// v em texels inteiros (floor do UV interpolado), size=1<<TW/TH.
+inline int gpu_wrap_axis(uint32_t mode, int v, uint32_t mn,
+                         uint32_t mx, int size) {
+  switch (mode) {
+    case 1: return std::max(0, std::min(size - 1, v));
+    case 2: return std::max(int(mn), std::min(int(mx), v));
+    case 3: return (v & int(mn)) | int(mx);
+    default: return v & (size - 1);  // size pow2
+  }
+}
+// Região amostrável dentro da textura decodificada (texelFetch
+// fora da imagem nao e o texel da VRAM que a CPU leria): mode2
+// resultado em [mn, max(mn,mx)]; mode3 maximo = mn|mx. Fora
+// disso recusa ClampMode contada, nunca aproxima.
+inline bool gpu_clamp_axis_ok(uint32_t mode, uint32_t mn, uint32_t mx,
+                              int size) {
+  if (mode == 2) return int(std::max(mn, mx)) < size;
+  if (mode == 3) return int(mn | mx) < size;
+  return true;
+}
+// Decode do CLAMP cru (bits: WMS0 WMT2 MINU4 MAXU14 MINV24 MAXV34).
+inline void gpu_clamp_decode(uint64_t reg, GpuTextureUpload& t) {
+  t.wrap_u = uint32_t(reg & 3u);
+  t.wrap_v = uint32_t((reg >> 2) & 3u);
+  t.clamp_min_u = uint32_t((reg >> 4) & 0x3FFu);
+  t.clamp_max_u = uint32_t((reg >> 14) & 0x3FFu);
+  t.clamp_min_v = uint32_t((reg >> 24) & 0x3FFu);
+  t.clamp_max_v = uint32_t((reg >> 34) & 0x3FFu);
+}
+
+struct GpuDrawPlan {
+  int tier = 0;                       // tier do batch (gate abaixo)
+  uint32_t fbp = 0, fbw = 1;          // FRAME CT32 (paginas)
+  uint32_t zbp = 0, zpsm = 0x31;      // ZBUF (paginas, PSM completo)
+  bool ztest = false, zwrite = false;
+  uint32_t zfunc = 1;                 // 1 ALWAYS 2 GEQUAL 3 GREATER
+  Scissor scissor{0, 0, 0, 0};
+  int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;  // bbox clipado [x0,x1)
+  std::vector<std::array<GpuPlanVertex, 3>> tris;
+  GpuTextureUpload texture{};
+  // Blend GS (PRIM.ABE + ALPHA + COLCLAMP + PABE).
+  bool abe = false;
+  uint64_t alpha_reg = 0;
+  bool colclamp = true;
+  bool pabe = false;
+  // Fog (PRIM.FGE + FOGCOL). Default OFF: core ignora fog hoje.
+  bool fog_enable = false;
+  uint32_t fogcol = 0;  // 0x00BBGGRR
+  // Atest fail=Keep (tiers T2/T3): discard no shader, FB/Z intactos.
+  // Qualquer outro fail continua recusa (atest_enable generico).
+  bool atest_keep = false;
+  uint32_t atest_func = 1, atest_ref = 0;
+  // CLUT snapshot do batch (T3 indexado): decode usa esta, nao a
+  // CLUT vigente do core (que pode ter recarregado apos a captura).
+  bool clut_present = false;
+  uint32_t clut[512] = {};
+  // Estado que o sink recusa (contado), nunca aproxima:
+  bool atest_enable = false;
+  uint32_t fbmsk = 0;
+  bool empty() const { return tris.empty(); }
+};
+
+// --- Gate de tier + conversao batch -> plano --------------------
+// O sink so desenha o que esta provado por tier; qualquer outra
+// forma recusa com motivo contado e o core faz replay CPU
+// bit-identico. Nunca desenhar ignorando textura/blend/atest:
+// - T1 tri sem TME/ABE/atest: conversao exata.
+// - T3 tri (TME indexado T4/T8 MODULATE/DECAL ou sem TME), ABE
+//   ausente ou identidade (desenha Src, exato), atest off/Keep
+//   (discard), fog NAO aplicado (core ignora FGE), textura com
+//   CLUT snapshot do batch, wrap 0..3 (REGION_CLAMP/REPEAT no
+//   shader com MIN/MAX; regiao fora da textura recusa).
+// - T2 sprite const: quad nos cantos de cobertura CPU (centro+
+//   meio-pixel), exato p/ qualquer alinhamento. Sprite texop
+//   CT32: so alinhado a pixel e UV 1:1 inteiro (a formula CPU de
+//   passo truncado+clamp nao e interpolacao linear geral; fora
+//   disso recusa SpriteAlign contada, replay CPU).
+// Blend real, tier 0/4+, sprite em batch de tri e vice-versa:
+// recusa TierGate/BlendReal. HUD nunca chega (classifier).
+enum class GpuSinkRefusal : uint8_t;  // definido abaixo
+inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
+                                                GpuDrawPlan& p);
+
+inline GpuDrawPlan gpu_plan_from_batch(const GpuTriBatch& b) {
+  GpuDrawPlan p;
+  // Compat: chamador antigo so tinha T1 (st.tier nem existia);
+  // gate completo e o caminho do sink (submit usa gated e conta).
+  if (b.st.tier == 0 && !b.tris.empty() && b.sprites.empty()) {
+    GpuTriBatch t1 = b;
+    t1.st.tier = 1;
+    (void)gpu_plan_from_batch_gated(t1, p);
+    return p;
+  }
+  (void)gpu_plan_from_batch_gated(b, p);
+  return p;
+}
+
+// Sprite GS -> quad de 2 tris. (x0,y0)-(x1,y1) em pixels GS
+// (cantos ja resolvidos pelo chamador a partir dos 2 vertices;
+// cor/Z do sprite sao os do 2o vertice no GS), UV em texels nos
+// cantos correspondentes. Ordem de winding nao importa (sem cull).
+inline void gpu_sprite_quad(GpuDrawPlan& p, float x0, float y0,
+                            float x1, float y1, float u0, float v0,
+                            float u1, float v1, uint32_t rgba,
+                            uint32_t z, uint8_t fog = 255) {
+  const GpuPlanVertex a{x0, y0, rgba, z, u0, v0, fog};
+  const GpuPlanVertex b{x1, y0, rgba, z, u1, v0, fog};
+  const GpuPlanVertex c{x1, y1, rgba, z, u1, v1, fog};
+  const GpuPlanVertex d{x0, y1, rgba, z, u0, v1, fog};
+  p.tris.push_back({a, b, c});
+  p.tris.push_back({a, c, d});
+  const int ix0 = int(std::floor(std::min(x0, x1)));
+  const int iy0 = int(std::floor(std::min(y0, y1)));
+  const int ix1 = int(std::ceil(std::max(x0, x1)));
+  const int iy1 = int(std::ceil(std::max(y0, y1)));
+  if (p.tris.size() == 2) {
+    p.bx0 = ix0; p.by0 = iy0; p.bx1 = ix1; p.by1 = iy1;
+  } else {
+    p.bx0 = std::min(p.bx0, ix0); p.by0 = std::min(p.by0, iy0);
+    p.bx1 = std::max(p.bx1, ix1); p.by1 = std::max(p.by1, iy1);
+  }
+}
+
+// --- Blend GS -> fixed-function dual-source ---------------------
+// Equacao GS: out_rgb = ((A-B)*C>>7)+D, out_a = As, com
+// A/B/D em {Src,Dst,0} e C em {As,Ad,FIX}. Como nao ha termo
+// constante, out = alfa(C)*Src + beta(C)*Dst com coeficientes em
+// {0,1,C/128,1-C/128,-C/128,1+C/128}. O shader pre-multiplica
+// alfa(C) em out0 e escreve out1.a=C/128 p/ o fator de beta
+// (dual-source; C=As ou FIX, C=Ad nao esta disponivel no shader
+// -> recusa). Alfa: One/Zero/Add = As.
+// Valores numericos = DkBlendOp/DkBlendFactor do deko3d (zlib),
+// duplicados p/ o plano ser puro; o sink faz cast direto e o
+// teste host confere a algebra contra gs_alpha_blend_eq.
+enum class GpuBlendOp : uint32_t { Add = 1, Sub = 2, RevSub = 3 };
+enum class GpuBlendFactor : uint32_t {
+  Zero = 1, One = 2, Src1Alpha = 18, InvSrc1Alpha = 19,
+};
+struct GpuBlendState {
+  bool supported = false;
+  GpuBlendOp op = GpuBlendOp::Add;
+  GpuBlendFactor dst_factor = GpuBlendFactor::Zero;
+  // Shader pre-multiplica: out0.rgb = Src*(base + k*C/128)
+  // (sinal ajustado ao op), src_factor fixo One. Cobre alfa(C)
+  // qualquer, inclusive 1+C/128; so beta(C)=1+C/128 (A=Dst,
+  // B!=Dst, D=Dst) nao tem fator e e recusado.
+  int src_coef_base = 1, src_coef_k = 0;
+  // C = As (src_alpha) ou FIX (fix); out1.a = C/128 p/ o fator.
+  bool c_is_src_alpha = true;
+  uint8_t fix = 0;
+};
+
+namespace gpu_plan_detail {
+// Coeficiente simbolico de Src/Dst: valor = base + k*(C/128).
+struct Coef { int base; int k; };  // base,k em {-1,0,1}
+inline Coef coef_of(AlphaColorSel a, AlphaColorSel b, AlphaColorSel d,
+                    AlphaColorSel which) {
+  Coef c{0, 0};
+  if (a == which) c.k += 1;
+  if (b == which) c.k -= 1;
+  if (d == which) c.base += 1;
+  return c;
+}
+// Fator fixed-function p/ beta (sinal vai p/ o op). beta=1+C/128
+// nao existe como fator -> false (recusa contada).
+inline bool dst_factor_for(Coef c, GpuBlendFactor& f, int& sign) {
+  if (c.base == 0 && c.k == 0) { f = GpuBlendFactor::Zero; sign = 0; return true; }
+  if (c.base == 1 && c.k == 0) { f = GpuBlendFactor::One; sign = 1; return true; }
+  if (c.base == 0 && c.k == 1) { f = GpuBlendFactor::Src1Alpha; sign = 1; return true; }
+  if (c.base == 0 && c.k == -1) { f = GpuBlendFactor::Src1Alpha; sign = -1; return true; }
+  if (c.base == 1 && c.k == -1) { f = GpuBlendFactor::InvSrc1Alpha; sign = 1; return true; }
+  return false;
+}
+}  // namespace gpu_plan_detail
+
+inline GpuBlendState gpu_blend_state(uint64_t alpha_reg) {
+  GpuBlendState s;
+  if (!valid_alpha_equation(alpha_reg)) return s;
+  const AlphaEquation e = decode_alpha(alpha_reg);
+  if (e.c == AlphaFactorSel::DestinationAlpha) return s;  // sem Ad
+  using namespace gpu_plan_detail;
+  const Coef cs = coef_of(e.a, e.b, e.d, AlphaColorSel::Source);
+  const Coef cd = coef_of(e.a, e.b, e.d, AlphaColorSel::Destination);
+  int sign = 0;
+  if (!dst_factor_for(cd, s.dst_factor, sign)) return s;
+  // Add: out0+fd*dst; Sub: out0-fd*dst (beta negativo).
+  s.op = sign < 0 ? GpuBlendOp::Sub : GpuBlendOp::Add;
+  s.src_coef_base = cs.base;
+  s.src_coef_k = cs.k;
+  s.c_is_src_alpha = e.c == AlphaFactorSel::SourceAlpha;
+  s.fix = e.fix;
+  s.supported = true;
+  return s;
+}
+
+// Modelo float do blend fixed-function (o que o Tegra calcula,
+// antes do arredondamento UNORM): p/ prova host da algebra.
+inline uint32_t gpu_blend_model(uint32_t src, uint32_t dst,
+                                const GpuBlendState& s) {
+  const float sa = float(src >> 24);
+  const float c = (s.c_is_src_alpha ? sa : float(s.fix)) / 128.0f;
+  const float premul = float(s.src_coef_base) + float(s.src_coef_k) * c;
+  const auto factor = [c](GpuBlendFactor f) {
+    switch (f) {
+      case GpuBlendFactor::Zero: return 0.0f;
+      case GpuBlendFactor::One: return 1.0f;
+      case GpuBlendFactor::Src1Alpha: return c;
+      case GpuBlendFactor::InvSrc1Alpha: return 1.0f - c;
+    }
+    return 0.0f;
+  };
+  const float fd = factor(s.dst_factor);
+  uint32_t out = (src & 0xFF000000u);  // alfa = As
+  for (int ch = 0; ch < 3; ++ch) {
+    const float sv = float((src >> (8 * ch)) & 0xFFu) * premul;
+    const float dv = float((dst >> (8 * ch)) & 0xFFu);
+    const float v = s.op == GpuBlendOp::Sub ? sv - fd * dv
+                                            : sv + fd * dv;
+    const int iv = int(std::lround(std::clamp(v, 0.0f, 255.0f)));
+    out |= uint32_t(iv) << (8 * ch);
+  }
+  return out;
+}
+
+// Fog (forma padrao, NAO provada contra GS; core ignora fog):
+// rgb = (src*F + fogcol*(255-F))/255, alfa intacto.
+inline uint32_t gpu_fog_apply(uint32_t rgba, uint32_t fogcol, uint8_t f) {
+  uint32_t out = rgba & 0xFF000000u;
+  for (int ch = 0; ch < 3; ++ch) {
+    const uint32_t sv = (rgba >> (8 * ch)) & 0xFFu;
+    const uint32_t fv = (fogcol >> (8 * ch)) & 0xFFu;
+    out |= ((sv * f + fv * (255u - f)) / 255u) << (8 * ch);
+  }
+  return out;
+}
+
+// --- Recusas do sink (contadas, nunca silenciosas) --------------
+enum class GpuSinkRefusal : uint8_t {
+  None = 0,
+  Empty,
+  TooManyTris,
+  BboxTooBig,      // bbox fora do teto do RT
+  BboxOutsideFb,   // bbox nao intersecta o FB (nada a desenhar:
+                   // sink trata como sucesso vazio, nao recusa)
+  Z32,             // Z32 nao cabe exato em float (so Z24)
+  ZFunc,           // zfunc fora de ALWAYS/GEQUAL/GREATER
+  Atest,           // alpha test (fail actions) fora do sink
+  Fbmsk,           // mascara parcial de FB
+  BlendEquation,   // ALPHA invalido ou C=DstAlpha
+  BlendPabe,       // PABE condicional por pixel
+  BlendWrap,       // COLCLAMP=0 (wrap &0xFF, sem forma fixed)
+  TexTooBig,
+  TexPsm,          // PSM de textura nao decodificavel via texel_rgba
+  Dead,            // fence timeout anterior: sink morto, replay CPU
+  NotReady,        // init falhou/nao rodou (alocacao/shader)
+  TierGate,        // tier fora de T1/T2/T3 ou forma nao provada
+  ClampMode,       // regiao CLAMP (mode 2/3) fora da textura
+  SpriteAlign,     // sprite tex nao alinhado 1:1 (formula CPU trunc)
+  BlendReal,       // ABE nao-identidade num tier (classificador barra)
+  SmallBatch,      // batch pequeno: seed/readback/fence custam mais
+                   // que o raster CPU (truque ports: limiar)
+  Count
+};
+inline constexpr int kGpuSinkRefusals = int(GpuSinkRefusal::Count);
+inline const char* gpu_sink_refusal_name(GpuSinkRefusal r) {
+  switch (r) {
+    case GpuSinkRefusal::None: return "none";
+    case GpuSinkRefusal::Empty: return "empty";
+    case GpuSinkRefusal::TooManyTris: return "too_many_tris";
+    case GpuSinkRefusal::BboxTooBig: return "bbox_too_big";
+    case GpuSinkRefusal::BboxOutsideFb: return "bbox_outside_fb";
+    case GpuSinkRefusal::Z32: return "z32";
+    case GpuSinkRefusal::ZFunc: return "zfunc";
+    case GpuSinkRefusal::Atest: return "atest";
+    case GpuSinkRefusal::Fbmsk: return "fbmsk";
+    case GpuSinkRefusal::BlendEquation: return "blend_eq";
+    case GpuSinkRefusal::BlendPabe: return "blend_pabe";
+    case GpuSinkRefusal::BlendWrap: return "blend_wrap";
+    case GpuSinkRefusal::TexTooBig: return "tex_too_big";
+    case GpuSinkRefusal::TexPsm: return "tex_psm";
+    case GpuSinkRefusal::Dead: return "dead";
+    case GpuSinkRefusal::NotReady: return "not_ready";
+    case GpuSinkRefusal::TierGate: return "tier_gate";
+    case GpuSinkRefusal::ClampMode: return "clamp_mode";
+    case GpuSinkRefusal::SpriteAlign: return "sprite_align";
+    case GpuSinkRefusal::BlendReal: return "blend_real";
+    case GpuSinkRefusal::SmallBatch: return "small_batch";
+    default: return "?";
+  }
+}
+
+// Depth so importa se escreve ou se testa com func != ALWAYS.
+// ZTE=ALWAYS + ZMSK (sem escrita) e o clear fullscreen do present2
+// (log xull: sprite const 2/524288px, zpsm Z32 recusado): o pixel
+// passa sempre e o Z nao muda, entao o sink desenha sem depth --
+// sem seed/copy ZF32 e sem exigir Z24. Idem sem teste e sem escrita.
+inline bool gpu_plan_depth_needed(const GpuDrawPlan& p) {
+  return p.zwrite || (p.ztest && p.zfunc != 1u);
+}
+
+// --- Truques P0/P1 dos ports >30fps (23/12/2026) ----------------
+// RT residente de verdade (sem seed/readback entre batches) exige
+// invalidacao do core quando CPU prim/xfer escreve a VRAM -- sem
+// epoch provado, RT velho viraria segunda autoridade. Minimo
+// seguro agora, sem mudar semantica:
+// 1) Batch pequeno nem vai pra GPU: seed+readback da bbox +
+//    submit + fence sincrono custam mais que o raster CPU de
+//    poucos kpx. Recusa SmallBatch contada -> replay CPU.
+//    Fullscreen (524k px, 2 tris) e batch de combate (bbox
+//    grande / muitos tris) passam; sprite pequeno fica CPU.
+// 2) Quad unico cobrindo a regiao inteira, sem blend e sem
+//    atest-discard: todo pixel da regiao e escrito pelo draw,
+//    seed de cor e lixo -- pula seed (clear fullscreen do xull
+//    era exatamente isso). Depth idem se ALWAYS+escrita ou
+//    depth irrelevante. Readback/merge continua (VRAM unica).
+inline constexpr int64_t kGpuMinRegionPx = 32768;
+inline constexpr int64_t kGpuMinRegionPxManyTris = 8192;
+inline constexpr size_t kGpuManyTris = 64;
+inline bool gpu_plan_worth_gpu(const GpuDrawPlan& p, int64_t region_px) {
+  if (region_px >= kGpuMinRegionPx) return true;
+  return region_px >= kGpuMinRegionPxManyTris &&
+         p.tris.size() >= kGpuManyTris;
+}
+
+// Quad = 2 tris cujos 6 vertices sao os 4 cantos da regiao
+// (sprite const/texop do T2 e o caso real). Cobertura de
+// retangulo alinhado a pixel e exata no Tegra e na CPU.
+inline bool gpu_plan_full_cover_quad(const GpuDrawPlan& p, int rx0,
+                                     int ry0, int rx1, int ry1) {
+  if (p.tris.size() != 2) return false;
+  int corners = 0;
+  for (const auto& tri : p.tris)
+    for (const auto& v : tri) {
+      const bool cx = v.x == float(rx0) || v.x == float(rx1);
+      const bool cy = v.y == float(ry0) || v.y == float(ry1);
+      if (!cx || !cy) return false;
+      corners |= 1 << ((v.x == float(rx1) ? 1 : 0) |
+                       (v.y == float(ry1) ? 2 : 0));
+    }
+  return corners == 0xF;
+}
+inline bool gpu_plan_seed_color_needed(const GpuDrawPlan& p, int rx0,
+                                       int ry0, int rx1, int ry1) {
+  if (p.abe || p.atest_keep) return true;  // dst importa / discard
+  return !gpu_plan_full_cover_quad(p, rx0, ry0, rx1, ry1);
+}
+inline bool gpu_plan_seed_depth_needed(const GpuDrawPlan& p, int rx0,
+                                       int ry0, int rx1, int ry1) {
+  if (!gpu_plan_depth_needed(p)) return false;
+  if (p.ztest && p.zfunc != 1u) return true;  // compara com dst
+  if (p.atest_keep) return true;              // discard preserva Z
+  return !gpu_plan_full_cover_quad(p, rx0, ry0, rx1, ry1);
+}
+
+// Validacao pura do plano (host e Switch usam a mesma). Bbox e
+// clipado ao FB/scissor pelo sink antes de semear; aqui so o teto.
+inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
+  if (p.tris.empty()) return GpuSinkRefusal::Empty;
+  if (p.tris.size() > kGpuPlanMaxTris) return GpuSinkRefusal::TooManyTris;
+  const int w = p.bx1 - p.bx0, h = p.by1 - p.by0;
+  if (w <= 0 || h <= 0) return GpuSinkRefusal::BboxOutsideFb;
+  if (w > kGpuRtMaxW || h > kGpuRtMaxH) return GpuSinkRefusal::BboxTooBig;
+  if (p.atest_enable && !p.atest_keep) return GpuSinkRefusal::Atest;
+  if (p.fbmsk != 0) return GpuSinkRefusal::Fbmsk;
+  if (gpu_plan_depth_needed(p)) {
+    // ZF32 guarda z/2^24: exato p/ Z24 (inteiro <2^24), nao p/ Z32.
+    // Z32 com depth irrelevante (ALWAYS sem escrita) nao entra aqui.
+    if (p.zpsm != 0x31u) return GpuSinkRefusal::Z32;
+    if (p.zfunc < 1 || p.zfunc > 3) return GpuSinkRefusal::ZFunc;
+  }
+  if (p.abe) {
+    if (p.pabe) return GpuSinkRefusal::BlendPabe;
+    if (!p.colclamp) return GpuSinkRefusal::BlendWrap;
+    if (!gpu_blend_state(p.alpha_reg).supported)
+      return GpuSinkRefusal::BlendEquation;
+  }
+  if (p.texture.present) {
+    if (p.texture.width() > kGpuTexMaxW ||
+        p.texture.height() > kGpuTexMaxH)
+      return GpuSinkRefusal::TexTooBig;
+    if (!sw::psm_known(p.texture.tex0.psm) ||
+        p.texture.tex0.psm >= 0x30u)  // Z nao e textura
+      return GpuSinkRefusal::TexPsm;
+  }
+  return GpuSinkRefusal::None;
+}
+
+
+// Corpo do gate (declarado acima, apos GpuSinkRefusal/validate).
+inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
+                                                GpuDrawPlan& p) {
+  p = GpuDrawPlan{};
+  const GpuBatchState& st = b.st;
+  p.tier = st.tier;
+  if (st.tier < 1 || st.tier > 3) return GpuSinkRefusal::TierGate;
+  if (b.empty()) return GpuSinkRefusal::Empty;
+  // Forma por tier: sprite so T2, tri so T1/T3, nunca misturado.
+  if (st.tier == 2 && !b.tris.empty()) return GpuSinkRefusal::TierGate;
+  if (st.tier != 2 && !b.sprites.empty()) return GpuSinkRefusal::TierGate;
+  if (st.tier == 1 && (st.tme || st.abe || st.atest || st.fge))
+    return GpuSinkRefusal::TierGate;
+  // Blend: tiers so aceitam ABE ausente ou identidade (A==B,D=Src).
+  const bool blend_identity =
+      st.abe && (st.alpha_reg & 3u) == ((st.alpha_reg >> 2) & 3u) &&
+      ((st.alpha_reg >> 6) & 3u) == 0u &&
+      (st.alpha_reg & 3u) <= 2u && ((st.alpha_reg >> 4) & 3u) <= 2u;
+  if (st.abe && !blend_identity) return GpuSinkRefusal::BlendReal;
+  if (st.abe && (st.pabe || !st.colclamp)) return GpuSinkRefusal::BlendReal;
+  // Atest: so off ou fail=Keep (discard). Outro fail = recusa.
+  if (st.atest) {
+    const uint32_t afail = uint32_t((st.test_reg >> 12) & 3u);
+    if (afail != 0) return GpuSinkRefusal::Atest;
+    p.atest_keep = true;
+    p.atest_func = st.atest_func & 7u;
+    p.atest_ref = st.atest_ref & 0xFFu;
+  }
+  p.fbp = b.fbp; p.fbw = b.fbw; p.zbp = b.zbp; p.zpsm = b.zpsm;
+  p.ztest = b.ztest; p.zwrite = b.zwrite; p.zfunc = b.zfunc;
+  p.scissor = b.scissor;
+  p.bx0 = b.bx0; p.by0 = b.by0; p.bx1 = b.bx1; p.by1 = b.by1;
+  p.abe = false;  // identidade/ausente: desenha Src exato
+  p.fog_enable = false;  // core ignora FGE; sink idem (pixel igual)
+  p.fogcol = st.fogcol;
+  if (st.tme) {
+    // Log 02rt: refuse_tier=1,17M batches e, pelos invariantes do
+    // classifier (blend identidade, T3 so T4/T8 tfx<=1, T2 so
+    // CT32), TierGate/BlendReal ~0 e SpriteAlign <= prims T2
+    // (<=13,9k): >=98% era ClampMode (REGION_REPEAT do atlas).
+    // Mode 2/3 agora desenha: shader aplica gpu_wrap_axis com
+    // MIN/MAX do CLAMP, identico ao WrapAxis da CPU.
+    GpuTextureUpload clamp_tmp;
+    gpu_clamp_decode(st.clamp_reg, clamp_tmp);
+    if (!gpu_clamp_axis_ok(clamp_tmp.wrap_u, clamp_tmp.clamp_min_u,
+                           clamp_tmp.clamp_max_u,
+                           1 << int(st.tex_tw & 15u)) ||
+        !gpu_clamp_axis_ok(clamp_tmp.wrap_v, clamp_tmp.clamp_min_v,
+                           clamp_tmp.clamp_max_v,
+                           1 << int(st.tex_th & 15u)))
+      return GpuSinkRefusal::ClampMode;
+    if (st.tier == 3 && st.tex_psm != 0x13u && st.tex_psm != 0x14u)
+      return GpuSinkRefusal::TierGate;  // T3: so T8/T4 indexado
+    if (st.tier == 2 && st.tex_psm != 0x00u)
+      return GpuSinkRefusal::TierGate;  // T2 texop: so CT32 (HUD fora)
+    if (st.tex_tfx > 1) return GpuSinkRefusal::TierGate;  // HIGHLIGHT fora
+    GpuTextureUpload& t = p.texture;
+    t.present = true;
+    t.tex0.tbp0 = uint16_t(st.tex_tbp0);
+    t.tex0.tbw = uint16_t(std::max<uint32_t>(1, st.tex_tbw));
+    t.tex0.psm = uint8_t(st.tex_psm);
+    t.tex0.tw = uint8_t(st.tex_tw); t.tex0.th = uint8_t(st.tex_th);
+    t.tex0.tcc = st.tex_tcc; t.tex0.tfx = uint8_t(st.tex_tfx);
+    t.tex0.cbp = uint16_t(st.tex_cbp);
+    t.tex0.cpsm = uint8_t(st.tex_cpsm);
+    t.tex0.csa = uint8_t(st.tex_csa);
+    t.tex0.cld = uint8_t(st.tex_cld);
+    t.texa = Texa{uint8_t(st.texa_ta0), uint8_t(st.texa_ta1),
+                  st.texa_aem};
+    t.wrap_u = clamp_tmp.wrap_u; t.wrap_v = clamp_tmp.wrap_v;
+    t.clamp_min_u = clamp_tmp.clamp_min_u;
+    t.clamp_max_u = clamp_tmp.clamp_max_u;
+    t.clamp_min_v = clamp_tmp.clamp_min_v;
+    t.clamp_max_v = clamp_tmp.clamp_max_v;
+    if (st.clut_present) {
+      p.clut_present = true;
+      for (int i = 0; i < 512; ++i) p.clut[i] = st.clut[i];
+    } else if (st.tex_psm == 0x13u || st.tex_psm == 0x14u) {
+      return GpuSinkRefusal::TexPsm;  // indexado sem snapshot CLUT
+    }
+  }
+  if (st.tier == 2) {
+    // Sprite -> quad de cobertura CPU exata.
+    for (const auto& sp : b.sprites) {
+      const int32_t ax = sp.v[0].fx, bx = sp.v[1].fx;
+      const int32_t ay = sp.v[0].fy, by = sp.v[1].fy;
+      const int32_t x0 = std::min(ax, bx), x1 = std::max(ax, bx);
+      const int32_t y0 = std::min(ay, by), y1 = std::max(ay, by);
+      auto cov_lo = [](int32_t v) { return int((v - 8 + 15) >> 4); };
+      auto cov_hi = [](int32_t v) { return int((v + 8) >> 4); };
+      const int cx0 = cov_lo(x0), cx1 = cov_hi(x1);
+      const int cy0 = cov_lo(y0), cy1 = cov_hi(y1);
+      if (cx1 <= cx0 || cy1 <= cy0) continue;  // CPU tambem nao desenha
+      float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+      if (st.tme) {
+        // So alinhado a pixel + UV inteiro 1:1 (passo CPU = linear).
+        const bool aligned = (x0 & 15) == 0 && (x1 & 15) == 0 &&
+                             (y0 & 15) == 0 && (y1 & 15) == 0;
+        const int64_t wpx = int64_t(cx1 - cx0), hpx = int64_t(cy1 - cy0);
+        const int64_t du = int64_t(sp.v[ax < bx ? 1 : 0].u16) -
+                           sp.v[ax < bx ? 0 : 1].u16;
+        const int64_t dv = int64_t(sp.v[ay < by ? 1 : 0].v16) -
+                           sp.v[ay < by ? 0 : 1].v16;
+        const int32_t us = sp.v[ax < bx ? 0 : 1].u16;
+        const int32_t vs = sp.v[ay < by ? 0 : 1].v16;
+        const bool uv11 =
+            (us & 0xFFFF) == 0 && (vs & 0xFFFF) == 0 &&
+            (du == wpx * 65536 || du == -wpx * 65536) &&
+            (dv == hpx * 65536 || dv == -hpx * 65536);
+        if (!aligned || !uv11) return GpuSinkRefusal::SpriteAlign;
+        u0 = float(us) / 65536.0f;
+        v0 = float(vs) / 65536.0f;
+        u1 = u0 + float(du) / 65536.0f;
+        v1 = v0 + float(dv) / 65536.0f;
+      }
+      // Quad nos cantos de cobertura (inteiros): raster Tegra de
+      // retangulo alinhado cobre exatamente cx0..cx1-1.
+      const GpuPlanVertex qa{float(cx0), float(cy0), sp.v[1].rgba,
+                             sp.v[1].z, u0, v0, 255};
+      const GpuPlanVertex qb{float(cx1), float(cy0), sp.v[1].rgba,
+                             sp.v[1].z, u1, v0, 255};
+      const GpuPlanVertex qc{float(cx1), float(cy1), sp.v[1].rgba,
+                             sp.v[1].z, u1, v1, 255};
+      const GpuPlanVertex qd{float(cx0), float(cy1), sp.v[1].rgba,
+                             sp.v[1].z, u0, v1, 255};
+      p.tris.push_back({qa, qb, qc});
+      p.tris.push_back({qa, qc, qd});
+    }
+    if (p.tris.empty()) return GpuSinkRefusal::Empty;
+    return gpu_plan_validate(p);
+  }
+  p.tris.reserve(b.tris.size());
+  for (const auto& t : b.tris) {
+    std::array<GpuPlanVertex, 3> tri;
+    for (int i = 0; i < 3; ++i)
+      tri[i] = GpuPlanVertex{t[i].x, t[i].y, t[i].rgba, t[i].z,
+                             float(t[i].u16) / 65536.0f,
+                             float(t[i].v16) / 65536.0f, 255};
+    p.tris.push_back(tri);
+  }
+  return gpu_plan_validate(p);
+}
+
+// --- Anel de fence de 3 frames ----------------------------------
+// Slot s=seq%3 (staging+cmd+fence) so e reescrito depois do fence
+// do submit seq-3, ultimo uso do slot (mesma quarentena do
+// present, present_ring.hpp). No sink sincrono o fence do submit
+// corrente tambem e esperado antes de materializar (readback),
+// entao a quarentena e defesa p/ o materialize assincrono futuro
+// e p/ timeout: slot de submit que estourou nunca e reusado
+// (sink marca dead e recusa tudo, contado).
+inline constexpr uint32_t kGpuFenceRingSlots = 3;
+struct GpuFenceRingStep {
+  uint32_t slot;
+  bool wait_fence;
+  uint64_t wait_seq;
+};
+constexpr GpuFenceRingStep gpu_fence_ring_step(uint64_t seq) {
+  return GpuFenceRingStep{uint32_t(seq % kGpuFenceRingSlots),
+                          seq >= kGpuFenceRingSlots,
+                          seq >= kGpuFenceRingSlots
+                              ? seq - kGpuFenceRingSlots : 0};
+}
+
+}  // namespace ur::gs

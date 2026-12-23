@@ -1,0 +1,413 @@
+// src/gs/gpu_draw.hpp
+// Plano de draw dos tiers GPU (gpu_classifier.hpp) + interface do
+// sink que materializa o batch. Sem deko3d aqui: o sink do Switch
+// (deko3d zlib, atras das flags gs_gpu_* default OFF) e o
+// sink-modelo host (gpu_model.hpp, prova pixel a pixel) implementam
+// a mesma interface. Contrato do sink (passo2 + RT residente):
+// - submit() LEGADO devolve true SO se o batch foi materializado
+//   de volta na VRAM unica (readback provado) antes de retornar;
+//   false = core repete as prims no caminho CPU
+//   (fallback explicito contado, nunca silencioso). Sink que so
+//   sabe desenhar um tier (ex.: deko3d hoje so T1 opaco) TEM que
+//   recusar batch de outro tier -- nunca desenhar ignorando
+//   textura/blend/atest do plano.
+// - submit_reason(batch, reason) + barrier(reason) = caminho RT
+//   residente: true = batch ACEITO no RT (agregado, seed so em
+//   epoch novo/expansao), materializado na proxima barreira real
+//   (CpuPrim/Xfer/Materialize/FlagOff), que o core TEM que
+//   entregar via barrier() MESMO com batch pendente vazio -- sem
+//   isso o sink nao sabe que CPU/xfer tocou a VRAM e o RT viraria
+//   segunda autoridade. StateChange/BatchFull NAO sao barreira
+//   real: agregacao continua, sem seed/readback. Batch aceito e
+//   perdido depois (fence timeout/watchdog na materializacao)
+//   nao tem replay: sink conta lost_* e morre (fallback CPU
+//   contado dali em diante), nunca finge sucesso.
+// - Ordem: core so entrega batches em ordem de prim e faz flush
+//   (barreira) antes de qualquer prim CPU/xfer/leitura de VRAM,
+//   entao o sink nunca precisa reordenar contra o software.
+//   HUD continua software: prim CPU (HUD) so roda apos a
+//   barreira CpuPrim materializar+invalidar o RT.
+// - HUD nunca chega aqui (classifier recusa FRAME CT24/Z16,
+//   sprite indexado e blend real).
+// - Fog/filtro: core CPU desenha FGE sem fog e amostra nearest
+//   sem mip; sink tem que fazer o mesmo p/ ser pixel-identico
+//   (fog/fogcol e TEX1 viajam no plano p/ o gate futuro).
+#pragma once
+#include <array>
+#include <cstdint>
+#include <algorithm>
+#include <vector>
+#include "gs/raster.hpp"
+
+namespace ur::gs {
+
+// Vertice do plano GPU. x/y float sao EXATOS: coordenada GS e 12.4
+// (inteiro/16), representavel sem erro em float; fx/fy guardam o
+// 12.4 cru p/ replay CPU bit-identico se o sink recusar. u16/v16
+// sao UV em 16.16 texel (mesma representacao do core; ST ja
+// convertido com Q pelo core). fog = F do vertice (255 = sem fog).
+struct GpuVertex {
+  float x = 0, y = 0;    // pixels (12.4 / 16, exato)
+  uint32_t rgba = 0;     // pack(Rgba8)
+  uint32_t z = 0;        // Z cru do vertice (24/32 bits)
+  int32_t fx = 0, fy = 0;  // 12.4 relativo ao XYOFFSET
+  int32_t u16 = 0, v16 = 0;
+  uint8_t fog = 255;
+};
+inline GpuVertex gpu_vertex(const Vertex& v) {
+  return GpuVertex{float(v.x) / 16.0f, float(v.y) / 16.0f, pack(v.c),
+                   v.z, v.x, v.y, 0, 0, 255};
+}
+inline GpuVertex gpu_vertex_uv(const Vertex& v, int32_t u16, int32_t v16,
+                               uint8_t fog) {
+  GpuVertex g = gpu_vertex(v);
+  g.u16 = u16; g.v16 = v16; g.fog = fog;
+  return g;
+}
+inline Vertex gpu_vertex_back(const GpuVertex& g) {
+  return Vertex{g.fx, g.fy,
+                Rgba8{uint8_t(g.rgba), uint8_t(g.rgba >> 8),
+                      uint8_t(g.rgba >> 16), uint8_t(g.rgba >> 24)},
+                g.z};
+}
+
+// Sprite do plano (T2): os 2 vertices crus (12.4 relativo, UV
+// 16.16, cor/Z do 2o vertice mandam). Cobertura e mapeamento UV
+// sao os do caminho CPU (centro de pixel + meio-pixel, passo
+// truncado com clamp no intervalo) -- o sink/modelo replica a
+// formula, nao aproxima com quad float.
+struct GpuSprite {
+  GpuVertex v[2];
+};
+
+// Estado completo do batch: tudo que o sink precisa p/ desenhar e
+// tudo que o core precisa p/ replay CPU bit-identico se o sink
+// recusar (registradores crus do contexto da prim).
+struct GpuBatchState {
+  int tier = 0;                 // 1/2/3 (gpu_classifier.hpp)
+  uint32_t prim = 0;            // PRIM cru
+  int ctx = 0;
+  uint32_t fbp = 0, fbw = 1;    // FRAME CT32 (paginas)
+  uint32_t zbp = 0, zpsm = 0x30;  // ZBUF (paginas, PSM completo)
+  bool ztest = false, zwrite = false;
+  uint32_t zfunc = 1;           // ztst efetivo
+  uint64_t test_reg = 0, alpha_reg = 0;
+  bool abe = false, pabe = false, colclamp = true;
+  bool atest = false;           // atest ligado (fail=Keep nos tiers)
+  uint32_t atest_func = 1, atest_ref = 0;
+  bool fge = false;
+  uint32_t fogcol = 0;
+  bool tme = false, iip = false;
+  uint32_t tex_psm = 0, tex_tbp0 = 0, tex_tbw = 1, tex_tw = 0, tex_th = 0;
+  uint32_t tex_tfx = 0; bool tex_tcc = true;
+  uint32_t tex_cbp = 0, tex_cpsm = 0, tex_csa = 0, tex_cld = 0;
+  uint64_t clamp_reg = 0, tex1_reg = 0;
+  uint32_t texa_ta0 = 0, texa_ta1 = 0x80; bool texa_aem = false;
+  // CLUT assada no batch (indexado T3): snapshot do cache do core
+  // na captura; CLUT recarregada depois nao muda este batch (a
+  // chave de estado inclui a geracao de conteudo).
+  bool clut_present = false;
+  uint32_t clut[512] = {};
+  Scissor scissor{0, 0, 0, 0};
+};
+
+// Batch = prims consecutivas elegiveis de mesmo state_key (um so
+// tier/kind por batch: a chave inclui o tier). Nome historico
+// GpuTriBatch mantido (sink deko3d consome); sprites do T2 vao em
+// `sprites`, tris T1/T3 em `tris`.
+struct GpuTriBatch {
+  uint64_t state_key = 0;
+  GpuBatchState st;
+  // Espelhos do estado p/ compatibilidade com o sink T1:
+  uint32_t fbp = 0, fbw = 1;
+  uint32_t zbp = 0, zpsm = 0x30;
+  bool ztest = false, zwrite = false;
+  uint32_t zfunc = 1;
+  Scissor scissor{0, 0, 0, 0};
+  int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;  // uniao bbox clipado
+  std::vector<std::array<GpuVertex, 3>> tris;
+  std::vector<GpuSprite> sprites;
+  size_t prims() const { return tris.size() + sprites.size(); }
+  bool empty() const { return tris.empty() && sprites.empty(); }
+  void clear() {
+    tris.clear(); sprites.clear();
+    bx0 = by0 = bx1 = by1 = 0;
+    st = GpuBatchState{};
+  }
+  // Sincroniza espelhos a partir de st (core chama na captura).
+  void sync_mirrors() {
+    fbp = st.fbp; fbw = st.fbw; zbp = st.zbp; zpsm = st.zpsm;
+    ztest = st.ztest; zwrite = st.zwrite; zfunc = st.zfunc;
+    scissor = st.scissor;
+  }
+};
+
+enum class GpuFlushReason : uint8_t {
+  StateChange = 0,  // proxima prim elegivel tem outro estado
+  CpuPrim,          // prim CPU intercalada (ordem)
+  Xfer,             // upload/local-local le ou escreve VRAM
+  Materialize,      // present/scanout/CLUT/reset: VRAM vai ser lida
+  BatchFull,        // teto de prims por submit
+  FlagOff,          // flag desligada/sink trocado com batch pendente
+  Count
+};
+inline constexpr int kGpuFlushReasons = int(GpuFlushReason::Count);
+inline const char* gpu_flush_name(GpuFlushReason r) {
+  switch (r) {
+    case GpuFlushReason::StateChange: return "state";
+    case GpuFlushReason::CpuPrim: return "cpuprim";
+    case GpuFlushReason::Xfer: return "xfer";
+    case GpuFlushReason::Materialize: return "materialize";
+    case GpuFlushReason::BatchFull: return "full";
+    case GpuFlushReason::FlagOff: return "flagoff";
+    default: return "?";
+  }
+}
+
+// Teto por submit: grande o bastante p/ amortizar, pequeno p/
+// readback nao virar frame inteiro. Survey (runs) decide ajuste.
+inline constexpr size_t kGpuBatchMaxTris = 4096;
+
+// Barreira real = VRAM vai ser lida/escrita fora do sink (prim
+// CPU incl. HUD, xfer, present/scanout/CLUT, flag off/troca de
+// sink): readback diferido materializa aqui. StateChange e
+// BatchFull sao so fronteira de batch do core: o RT residente
+// segue valido e o batch agrega sem seed/readback.
+inline bool gpu_flush_is_real_barrier(GpuFlushReason r) {
+  return r == GpuFlushReason::CpuPrim || r == GpuFlushReason::Xfer ||
+         r == GpuFlushReason::Materialize ||
+         r == GpuFlushReason::FlagOff;
+}
+// Apos materializar: Materialize (present/scanout/CLUT leem, nao
+// escrevem) mantem o epoch valido e limpo (VRAM == RT); CpuPrim/
+// Xfer/FlagOff invalidam, pois o que vem depois escreve VRAM sem
+// o sink ver regiao/valor (HUD software incluso).
+inline bool gpu_barrier_invalidates(GpuFlushReason r) {
+  return r == GpuFlushReason::CpuPrim || r == GpuFlushReason::Xfer ||
+         r == GpuFlushReason::FlagOff;
+}
+
+// Retangulo [x0,x1)x[y0,y1) em coords do FB (pixel GS = pixel RT).
+struct GpuRect {
+  int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  bool empty() const { return x1 <= x0 || y1 <= y0; }
+  int64_t area() const {
+    return empty() ? 0 : int64_t(x1 - x0) * (y1 - y0);
+  }
+  bool contains(GpuRect o) const {
+    return o.empty() || (!empty() && x0 <= o.x0 && y0 <= o.y0 &&
+                         x1 >= o.x1 && y1 >= o.y1);
+  }
+  GpuRect united(GpuRect o) const {
+    if (empty()) return o;
+    if (o.empty()) return *this;
+    return GpuRect{x0 < o.x0 ? x0 : o.x0, y0 < o.y0 ? y0 : o.y0,
+                   x1 > o.x1 ? x1 : o.x1, y1 > o.y1 ? y1 : o.y1};
+  }
+  bool operator==(const GpuRect& o) const {
+    return x0 == o.x0 && y0 == o.y0 && x1 == o.x1 && y1 == o.y1;
+  }
+};
+
+// Faixas de `need` fora de `have` (seed de expansao: so o que o
+// epoch ainda nao tem valido). Max 4 (esq/dir/topo/base).
+struct GpuRectStrips {
+  GpuRect r[4];
+  int n = 0;
+  int64_t area() const {
+    int64_t a = 0;
+    for (int i = 0; i < n; ++i) a += r[i].area();
+    return a;
+  }
+};
+inline GpuRectStrips gpu_rect_minus(GpuRect need, GpuRect have) {
+  GpuRectStrips out;
+  if (need.empty()) return out;
+  if (have.empty() || need.x1 <= have.x0 || have.x1 <= need.x0 ||
+      need.y1 <= have.y0 || have.y1 <= need.y0) {
+    out.r[out.n++] = need;
+    return out;
+  }
+  if (need.x0 < have.x0)
+    out.r[out.n++] = GpuRect{need.x0, need.y0,
+                             have.x0 < need.x1 ? have.x0 : need.x1,
+                             need.y1};
+  if (have.x1 < need.x1)
+    out.r[out.n++] = GpuRect{have.x1 > need.x0 ? have.x1 : need.x0,
+                             need.y0, need.x1, need.y1};
+  const int32_t ix0 = need.x0 > have.x0 ? need.x0 : have.x0;
+  const int32_t ix1 = need.x1 < have.x1 ? need.x1 : have.x1;
+  if (need.y0 < have.y0 && ix1 > ix0)
+    out.r[out.n++] = GpuRect{ix0, need.y0, ix1,
+                             have.y0 < need.y1 ? have.y0 : need.y1};
+  if (have.y1 < need.y1 && ix1 > ix0)
+    out.r[out.n++] = GpuRect{ix0, have.y1 > need.y0 ? have.y1 : need.y0,
+                             ix1, need.y1};
+  return out;
+}
+
+
+// --- Listas de retangulos (seed/merge so onde ha draw) ----------
+// Log 02rt: batch aceito tinha ~20 tris espalhados, bbox uniao
+// fullscreen, e seed+readback+merge pagavam 640x448 cor+depth
+// (2,3MB, merge 57ms) por batch. A regiao que precisa de seed
+// (dst lido) e de merge (dirty) e a uniao das bboxes dos tris,
+// nao o retangulo envolvente. Listas com teto: acima dele
+// colapsa p/ uniao (correto, so maior). Overlap em seed/merge e
+// idempotente (mesmo valor fonte/RT), entao lista nao precisa
+// ser disjunta; coalesce so p/ nao explodir.
+inline constexpr size_t kGpuRectListCap = 128;
+inline int64_t gpu_rects_area(const std::vector<GpuRect>& rs) {
+  int64_t a = 0;
+  for (const GpuRect& r : rs) a += r.area();
+  return a;
+}
+inline GpuRect gpu_rects_union(const std::vector<GpuRect>& rs) {
+  GpuRect u{};
+  for (const GpuRect& r : rs) u = u.united(r);
+  return u;
+}
+inline void gpu_rects_add(std::vector<GpuRect>& rs, GpuRect r,
+                          size_t cap = kGpuRectListCap) {
+  if (r.empty()) return;
+  for (const GpuRect& e : rs)
+    if (e.contains(r)) return;
+  rs.erase(std::remove_if(rs.begin(), rs.end(),
+                          [&](const GpuRect& e) {
+                            return r.contains(e);
+                          }),
+           rs.end());
+  rs.push_back(r);
+  if (rs.size() > cap) {
+    const GpuRect u = gpu_rects_union(rs);
+    rs.clear();
+    rs.push_back(u);
+  }
+}
+// Partes de `need` fora de todos os `have` (seed que falta).
+inline std::vector<GpuRect> gpu_rect_minus_list(
+    GpuRect need, const std::vector<GpuRect>& have) {
+  std::vector<GpuRect> cur;
+  if (!need.empty()) cur.push_back(need);
+  for (const GpuRect& h : have) {
+    std::vector<GpuRect> next;
+    for (const GpuRect& r : cur) {
+      const GpuRectStrips st = gpu_rect_minus(r, h);
+      for (int i = 0; i < st.n; ++i) next.push_back(st.r[i]);
+    }
+    cur.swap(next);
+    if (cur.empty() || cur.size() > 512) break;
+  }
+  if (cur.size() > 512) {  // teto de seguranca: uniao (seed maior)
+    const GpuRect u = gpu_rects_union(cur);
+    cur.clear();
+    if (!u.empty()) cur.push_back(u);
+  }
+  return cur;
+}
+inline bool gpu_rects_cover(const std::vector<GpuRect>& have,
+                            GpuRect need) {
+  return gpu_rect_minus_list(need, have).empty();
+}
+
+// Estado puro do RT residente (host-testavel; o sink deko3d e o
+// dono dos pixels, isto e so a contabilidade de epoch/regiao).
+// Chave COMPLETA do epoch: fbp/fbw/zbp/zpsm (FRAME e CT32 por
+// contrato do classifier; fbw entra porque muda o swizzle e a
+// largura do RT). Troca de chave com dirty pendente exige
+// materializar o epoch velho antes (sink faz, contado).
+// color_valid/depth_valid = regiao onde RT == VRAM (semeada ou
+// escrita full-cover); dirty/dirty_z = regiao desenhada ainda
+// nao materializada. Seed so acontece p/ need fora de *_valid.
+struct GpuResidentState {
+  bool key_valid = false;
+  uint32_t fbp = 0, fbw = 1, zbp = 0, zpsm = 0x30;
+  uint64_t epoch = 0;  // sobe a cada invalidacao/troca de chave
+  GpuRect color_valid{}, depth_valid{};  // unioes (telemetria)
+  GpuRect dirty{}, dirty_z{};
+  // Listas autoritativas: seed/merge/hit usam estas, nao a uniao.
+  std::vector<GpuRect> color_valid_rects, depth_valid_rects;
+  std::vector<GpuRect> dirty_rects, dirty_z_rects;
+
+  bool key_matches(uint32_t f, uint32_t w, uint32_t z,
+                   uint32_t zp) const {
+    return key_valid && fbp == f && fbw == w && zbp == z &&
+           zpsm == zp;
+  }
+  bool has_dirty() const { return !dirty.empty() || !dirty_z.empty(); }
+  // Comeca epoch novo p/ a chave (chamador materializou o velho).
+  void clear_rects() {
+    color_valid = depth_valid = dirty = dirty_z = GpuRect{};
+    color_valid_rects.clear(); depth_valid_rects.clear();
+    dirty_rects.clear(); dirty_z_rects.clear();
+  }
+  void begin_epoch(uint32_t f, uint32_t w, uint32_t z, uint32_t zp) {
+    key_valid = true;
+    fbp = f; fbw = w; zbp = z; zpsm = zp;
+    clear_rects();
+    ++epoch;
+  }
+  void invalidate() {
+    key_valid = false;
+    clear_rects();
+    ++epoch;
+  }
+  // Draw aceito sobre `region` (bbox n scissor n FB): cor fica
+  // valida na regiao (seed garantido pelo sink ou full-cover) e
+  // suja ate materializar; depth idem quando depth_ensured
+  // (semeado/full-cover) e dirty_z so se zwrite.
+  void note_draw(GpuRect region, bool depth_ensured, bool zwrite) {
+    note_draw_rects(&region, 1, depth_ensured, zwrite);
+  }
+  // Sub-retangulos (bboxes dos tris): valid/dirty so neles. Pixel
+  // fora deles no RT continua lixo e NUNCA volta p/ VRAM (merge
+  // le dirty_rects) nem conta como hit p/ draw futuro.
+  void note_draw_rects(const GpuRect* rs, size_t n,
+                       bool depth_ensured, bool zwrite) {
+    for (size_t i = 0; i < n; ++i) {
+      color_valid = color_valid.united(rs[i]);
+      dirty = dirty.united(rs[i]);
+      gpu_rects_add(color_valid_rects, rs[i]);
+      gpu_rects_add(dirty_rects, rs[i]);
+      if (depth_ensured) {
+        depth_valid = depth_valid.united(rs[i]);
+        gpu_rects_add(depth_valid_rects, rs[i]);
+      }
+      if (zwrite) {
+        dirty_z = dirty_z.united(rs[i]);
+        gpu_rects_add(dirty_z_rects, rs[i]);
+      }
+    }
+  }
+  // Materializacao provada (readback+merge): dirty limpa; epoch
+  // segue valido (keep) ou invalida conforme a barreira.
+  void after_materialize(bool keep_epoch) {
+    dirty = dirty_z = GpuRect{};
+    dirty_rects.clear(); dirty_z_rects.clear();
+    if (!keep_epoch) invalidate();
+  }
+};
+
+struct GpuDrawSink {
+  virtual ~GpuDrawSink() = default;
+  // Legado sincrono: true = materializado na VRAM ao retornar;
+  // false = core faz replay CPU. Sem barrier() do core, o sink
+  // TEM que invalidar o epoch aqui (CPU pode escrever entre
+  // submits sem avisar).
+  virtual bool submit(const GpuTriBatch& batch) = 0;
+  // Caminho residente: batch agrega no RT; barreira real
+  // materializa antes de retornar. Default = legado (sink-modelo
+  // host materializa sempre, semantica identica).
+  virtual bool submit_reason(const GpuTriBatch& batch,
+                             GpuFlushReason /*reason*/) {
+    return submit(batch);
+  }
+  // Barreira sem batch pendente (core chama mesmo com batch
+  // vazio). false = materializacao falhou e trabalho aceito foi
+  // perdido (contado no sink; nao ha replay possivel).
+  virtual bool barrier(GpuFlushReason /*reason*/) { return true; }
+  // Telemetria GS-GPU-SINK (0 = sem linha; sink deko3d implementa).
+  virtual int format_stats(char*, int) const { return 0; }
+};
+
+}  // namespace ur::gs

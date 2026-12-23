@@ -1,0 +1,10 @@
+build/
+build-host/
+*.nro
+*.elf
+*.map
+*.iso
+*.zip
+entrega-jogo/
+eden-*/
+*.log

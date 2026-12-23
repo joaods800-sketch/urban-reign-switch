@@ -1,0 +1,500 @@
+// tests/test_gpu_sink_plan.cpp
+// Tarefa B: prova host do plano do sink deko3d (gpu_sink_plan.hpp).
+// - Blend: algebra dual-source (modelo float) vs equacao inteira
+//   do pipe (gs_alpha_blend_eq) em TODAS as combinacoes A/B/D x
+//   C=As/FIX: suportadas a +-1 LSB/canal com alfa exato; recusadas
+//   sao exatamente C=DstAlpha e beta=1+C/128 (A=Dst,B!=Dst,D=Dst).
+// - Textura: decode p/ upload == texel_rgba do core (T8+CLUT, CT32).
+// - Sprite -> quad (geometria/UV/bbox), batch tier1 -> plano exato.
+// - Fog: endpoints do lerp (forma nao provada contra GS; core
+//   ignora fog -- teste so trava a formula declarada).
+// - Validate: cada recusa com motivo proprio; anel de fence 3:
+//   slot so reusa apos fence de seq-3.
+// NAO prova rasterizador Tegra/shader: isso e o gate A no Switch.
+#include <cmath>
+#include <cstdio>
+#include <vector>
+#include "check.hpp"
+#include "gs/gpu_sink_plan.hpp"
+#include "gs/pixel_pipe.hpp"
+
+using namespace ur::gs;
+
+static uint64_t alpha_reg(int a, int b, int c, int d, int fix) {
+  return uint64_t(a) | (uint64_t(b) << 2) | (uint64_t(c) << 4) |
+         (uint64_t(d) << 6) | (uint64_t(fix) << 32);
+}
+
+static void test_blend_algebra() {
+  const uint32_t srcs[] = {0x00000000u, 0xFFFFFFFFu, 0x80102030u,
+                           0xFFC86432u, 0x4000FF80u, 0xC8FF00FFu};
+  const uint32_t dsts[] = {0x00000000u, 0xFFFFFFFFu, 0x20705040u,
+                           0xFF102030u, 0x90ABCDEFu};
+  int supported = 0, refused = 0, max_diff = 0;
+  for (int a = 0; a < 3; ++a)
+    for (int b = 0; b < 3; ++b)
+      for (int d = 0; d < 3; ++d)
+        for (int c = 0; c < 3; ++c) {  // 0=As 1=Ad 2=FIX
+          const uint64_t reg = alpha_reg(a, b, c, d, 96);
+          const GpuBlendState s = gpu_blend_state(reg);
+          const bool expect_refused =
+              c == 1 || (a == 1 && b != 1 && d == 1);
+          CHECK(s.supported == !expect_refused);
+          if (!s.supported) { ++refused; continue; }
+          ++supported;
+          for (uint32_t src : srcs)
+            for (uint32_t dst : dsts) {
+              const uint32_t exact =
+                  gs_alpha_blend_eq(src, dst, decode_alpha(reg),
+                                    /*colclamp=*/true, /*pabe=*/false);
+              const uint32_t model = gpu_blend_model(src, dst, s);
+              CHECK((model >> 24) == (exact >> 24));  // alfa = As
+              for (int ch = 0; ch < 3; ++ch) {
+                const int diff = std::abs(
+                    int((model >> (8 * ch)) & 0xFFu) -
+                    int((exact >> (8 * ch)) & 0xFFu));
+                if (diff > max_diff) max_diff = diff;
+                CHECK(diff <= 1);
+              }
+            }
+        }
+  // 27 combos A/B/D x 3 C = 81; recusadas: C=Ad (27) + beta=1+C/128
+  // com C!=Ad (A=Dst,B in {Src,0},D=Dst: 2 combos x 2 C = 4).
+  CHECK(supported == 50);
+  CHECK(refused == 31);
+  std::printf("gpu_blend: supported=%d refused=%d max_diff=%d LSB\n",
+              supported, refused, max_diff);
+  // Equacao padrao do combate (A=Src,B=Dst,C=As,D=Dst): InvSrc1Alpha.
+  const GpuBlendState std_eq = gpu_blend_state(alpha_reg(0, 1, 0, 1, 0));
+  CHECK(std_eq.supported && std_eq.op == GpuBlendOp::Add &&
+        std_eq.dst_factor == GpuBlendFactor::InvSrc1Alpha &&
+        std_eq.src_coef_base == 0 && std_eq.src_coef_k == 1 &&
+        std_eq.c_is_src_alpha);
+  // ALPHA invalido (sel=3) recusa.
+  CHECK(!gpu_blend_state(alpha_reg(3, 0, 0, 0, 0)).supported);
+}
+
+static void test_texture_decode() {
+  Vram vram;
+  // CLUT CT32 em cbp=100: entrada i = cor conhecida.
+  Clut clut;
+  for (int i = 0; i < 256; ++i)
+    clut.e[i] = 0xFF000000u | uint32_t(i) | (uint32_t(255 - i) << 8) |
+                (uint32_t(i * 7 & 0xFF) << 16);
+  // Textura T8 64x64 em tbp0=200 (blocos), tbw=1: indice = (x^y)&0xFF
+  // escrito pelo swizzle do core (mesmo endereco que texel_rgba le).
+  for (int y = 0; y < 64; ++y)
+    for (int x = 0; x < 64; ++x)
+      sw::write_px(vram.data(), sw::PSMT8, 200, 1, uint32_t(x),
+                   uint32_t(y), uint32_t((x ^ y) & 0xFF));
+  GpuTextureUpload t;
+  t.present = true;
+  t.tex0.tbp0 = 200; t.tex0.tbw = 1; t.tex0.psm = sw::PSMT8;
+  t.tex0.tw = 6; t.tex0.th = 6; t.tex0.cbp = 100; t.tex0.cpsm = 0;
+  const std::vector<uint32_t> up = gpu_decode_texture(vram, t, clut);
+  CHECK(up.size() == 64u * 64u);
+  for (int y = 0; y < 64; ++y)
+    for (int x = 0; x < 64; ++x) {
+      CHECK(up[size_t(y) * 64 + x] == clut.e[(x ^ y) & 0xFF]);
+      CHECK(up[size_t(y) * 64 + x] ==
+            texel_rgba(vram.data(), sw::PSMT8, 200, 1, uint32_t(x),
+                       uint32_t(y), clut, 0, 0, Texa{}));
+    }
+  // Textura CT32 32x32: decode = palavra crua da VRAM.
+  for (int y = 0; y < 32; ++y)
+    for (int x = 0; x < 32; ++x)
+      sw::write_px(vram.data(), sw::PSMCT32, 400, 1, uint32_t(x),
+                   uint32_t(y), 0xAABBCCDDu ^ uint32_t(x * 31 + y));
+  t.tex0.tbp0 = 400; t.tex0.psm = sw::PSMCT32; t.tex0.tw = 5;
+  t.tex0.th = 5;
+  const std::vector<uint32_t> up2 = gpu_decode_texture(vram, t, clut);
+  for (int y = 0; y < 32; ++y)
+    for (int x = 0; x < 32; ++x)
+      CHECK(up2[size_t(y) * 32 + x] ==
+            sw::read_px(vram.data(), sw::PSMCT32, 400, 1, uint32_t(x),
+                        uint32_t(y)));
+  std::printf("gpu_tex_decode: T8+CLUT e CT32 identicos ao core\n");
+}
+
+static void test_sprite_and_batch() {
+  GpuDrawPlan p;
+  gpu_sprite_quad(p, 10.0f, 20.0f, 74.0f, 52.0f, 0, 0, 64, 32,
+                  0xFF112233u, 12345);
+  CHECK(p.tris.size() == 2);
+  CHECK(p.bx0 == 10 && p.by0 == 20 && p.bx1 == 74 && p.by1 == 52);
+  CHECK(p.tris[0][0].u == 0 && p.tris[0][0].v == 0);
+  CHECK(p.tris[0][2].u == 64 && p.tris[0][2].v == 32);
+  CHECK(p.tris[1][2].x == 10.0f && p.tris[1][2].y == 52.0f);
+  for (const auto& tri : p.tris)
+    for (const auto& v : tri) CHECK(v.rgba == 0xFF112233u && v.z == 12345);
+  gpu_sprite_quad(p, 0.0f, 0.0f, 8.0f, 8.0f, 0, 0, 8, 8, 0xFF000000u, 1);
+  CHECK(p.bx0 == 0 && p.by0 == 0 && p.bx1 == 74 && p.by1 == 52);
+
+  GpuTriBatch b;
+  b.fbp = 140; b.fbw = 10; b.zbp = 210; b.zpsm = 0x31;
+  b.ztest = true; b.zwrite = true; b.zfunc = 2;
+  b.scissor = Scissor{0, 0, 640, 448};
+  b.bx0 = 1; b.by0 = 2; b.bx1 = 100; b.by1 = 90;
+  b.tris.push_back({gpu_vertex(Vertex{16, 32, Rgba8{1, 2, 3, 4}, 77}),
+                    gpu_vertex(Vertex{160, 32, Rgba8{5, 6, 7, 8}, 78}),
+                    gpu_vertex(Vertex{16, 320, Rgba8{9, 10, 11, 12}, 79})});
+  const GpuDrawPlan q = gpu_plan_from_batch(b);
+  CHECK(q.fbp == 140 && q.zbp == 210 && q.ztest && q.zwrite &&
+        q.zfunc == 2 && !q.abe && !q.texture.present && !q.fog_enable);
+  CHECK(q.tris.size() == 1 && q.tris[0][1].x == 10.0f &&
+        q.tris[0][1].z == 78 && q.tris[0][2].y == 20.0f);
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
+  std::printf("gpu_sprite/batch: quad e conversao tier1 exatos\n");
+}
+
+static void test_fog_and_validate() {
+  CHECK(gpu_fog_apply(0xFF102030u, 0x00A0B0C0u, 255) == 0xFF102030u);
+  CHECK(gpu_fog_apply(0xFF102030u, 0x00A0B0C0u, 0) == 0xFFA0B0C0u);
+  const uint32_t mid = gpu_fog_apply(0xFF000000u, 0x00FFFFFFu, 128);
+  CHECK((mid & 0xFFu) == 127u);  // (0*128 + 255*127)/255
+
+  GpuDrawPlan p;
+  gpu_sprite_quad(p, 0, 0, 64, 64, 0, 0, 64, 64, 0xFFFFFFFFu, 0);
+  p.zpsm = 0x31;
+  CHECK(gpu_plan_validate(p) == GpuSinkRefusal::None);
+  GpuDrawPlan q = p;
+  q.tris.clear();
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Empty);
+  q = p; q.bx1 = kGpuRtMaxW + 1;
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BboxTooBig);
+  q = p; q.bx1 = q.bx0;
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BboxOutsideFb);
+  q = p; q.ztest = true; q.zfunc = 2; q.zpsm = 0x30;  // Z32 c/ teste
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Z32);
+  q = p; q.zwrite = true; q.zpsm = 0x30;  // Z32 c/ escrita
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Z32);
+  // Z32 depth irrelevante (log xull present2: ALWAYS + sem escrita,
+  // clear fullscreen tier2): desenha sem depth, nao recusa.
+  q = p; q.ztest = true; q.zfunc = 1; q.zwrite = false; q.zpsm = 0x30;
+  CHECK(!gpu_plan_depth_needed(q));
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
+  q = p; q.ztest = false; q.zwrite = false; q.zpsm = 0x30;
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
+  q = p; q.ztest = true; q.zfunc = 2; q.zpsm = 0x31;  // Z24 c/ teste
+  CHECK(gpu_plan_depth_needed(q));
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
+  q = p; q.ztest = true; q.zfunc = 0;    // NEVER
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::ZFunc);
+  q = p; q.atest_enable = true;
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Atest);
+  q = p; q.fbmsk = 0xFF000000u;
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Fbmsk);
+  q = p; q.abe = true; q.pabe = true;
+  q.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BlendPabe);
+  q = p; q.abe = true; q.colclamp = false;
+  q.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BlendWrap);
+  q = p; q.abe = true; q.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // C=Ad
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BlendEquation);
+  // Log z1hu: atlas combate T4 512x1024 recusava TexTooBig.
+  q = p; q.texture.present = true; q.texture.tex0.tw = 9;   // 512
+  q.texture.tex0.th = 10; q.texture.tex0.psm = sw::PSMT4;   // 1024
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
+  q.texture.tex0.tw = 10;  // 1024x1024: teto GS inteiro
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
+  q = p; q.texture.present = true; q.texture.tex0.tw = 6;
+  q.texture.tex0.th = 6; q.texture.tex0.psm = 0x30;  // Z nao e tex
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::TexPsm);
+  std::printf("gpu_fog/validate: endpoints e recusas nomeadas OK\n");
+}
+
+static void test_fence_ring() {
+  for (uint64_t seq = 0; seq < 30; ++seq) {
+    const GpuFenceRingStep s = gpu_fence_ring_step(seq);
+    CHECK(s.slot == seq % 3);
+    CHECK(s.wait_fence == (seq >= 3));
+    if (s.wait_fence) {
+      CHECK(s.wait_seq == seq - 3);
+      // O fence esperado e do ultimo submit que usou este slot.
+      CHECK(gpu_fence_ring_step(s.wait_seq).slot == s.slot);
+    }
+  }
+  std::printf("gpu_fence_ring: quarentena 3 frames OK\n");
+}
+
+
+static GpuTriBatch batch_base(int tier) {
+  GpuTriBatch b;
+  b.st.tier = tier;
+  b.fbp = 140; b.fbw = 10; b.zbp = 210; b.zpsm = 0x31;
+  b.ztest = true; b.zwrite = true; b.zfunc = 2;
+  b.scissor = Scissor{0, 0, 640, 448};
+  b.bx0 = 0; b.by0 = 0; b.bx1 = 64; b.by1 = 64;
+  b.st.fbp = b.fbp; b.st.fbw = b.fbw; b.st.zbp = b.zbp;
+  b.st.zpsm = b.zpsm; b.st.scissor = b.scissor;
+  return b;
+}
+static void test_tier_gate() {
+  GpuDrawPlan p;
+  // T1 ok; T1 com TME recusa; tier0 recusa.
+  GpuTriBatch b = batch_base(1);
+  b.tris.push_back({gpu_vertex(Vertex{0,0,Rgba8{1,2,3,4},7}),
+                    gpu_vertex(Vertex{160,0,Rgba8{1,2,3,4},7}),
+                    gpu_vertex(Vertex{0,160,Rgba8{1,2,3,4},7})});
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  CHECK(p.tier == 1 && !p.texture.present && !p.abe);
+  b.st.tme = true;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::TierGate);
+  b = batch_base(0); b.tris = batch_base(1).tris;
+  b.tris.push_back({gpu_vertex(Vertex{0,0,Rgba8{1,2,3,4},7}),
+                    gpu_vertex(Vertex{160,0,Rgba8{1,2,3,4},7}),
+                    gpu_vertex(Vertex{0,160,Rgba8{1,2,3,4},7})});
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::TierGate);
+  // T3 indexado T8 MODULATE blend identidade atest Keep: ok,
+  // textura+CLUT snapshot, abe desligado (identidade), fog off.
+  b = batch_base(3);
+  b.st.tme = true; b.st.tex_psm = 0x13; b.st.tex_tbp0 = 200;
+  b.st.tex_tbw = 1; b.st.tex_tw = 6; b.st.tex_th = 6;
+  b.st.tex_tfx = 0; b.st.tex_tcc = true; b.st.clut_present = true;
+  b.st.clut[5] = 0xFF112233u;
+  b.st.abe = true; b.st.alpha_reg = 0xa;  // A=B=Zero,D=Src
+  b.st.fge = true; b.st.fogcol = 0x00FF00FFu;
+  b.st.atest = true; b.st.atest_func = 6; b.st.atest_ref = 1;
+  b.st.test_reg = 1 | (6u << 1) | (1u << 4);  // ate,GT,ref1,afail Keep
+  GpuVertex v0 = gpu_vertex_uv(Vertex{0,0,Rgba8{128,128,128,128},7}, 0, 0, 100);
+  GpuVertex v1 = gpu_vertex_uv(Vertex{1024,0,Rgba8{128,128,128,128},7}, 64<<16, 0, 100);
+  GpuVertex v2 = gpu_vertex_uv(Vertex{0,1024,Rgba8{128,128,128,128},7}, 0, 64<<16, 100);
+  b.tris.push_back({v0, v1, v2});
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  CHECK(p.texture.present && p.texture.tex0.psm == 0x13);
+  CHECK(p.clut_present && p.clut[5] == 0xFF112233u);
+  CHECK(!p.abe && !p.fog_enable && p.atest_keep && p.atest_func == 6);
+  CHECK(p.tris[0][1].u == 64.0f && p.tris[0][2].v == 64.0f);
+  // Blend real recusa contado; clamp region DENTRO da textura
+  // (64x64) aceita com MIN/MAX no plano (log 02rt: era a recusa
+  // dominante, REGION_REPEAT de atlas); fora recusa ClampMode.
+  b.st.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::BlendReal);
+  b.st.alpha_reg = 0xa;
+  // WMS=3 REGION_REPEAT mascara MINU=15 origem MAXU=16;
+  // WMT=2 REGION_CLAMP MINV=4 MAXV=40.
+  b.st.clamp_reg = 3u | (2u << 2) | (15u << 4) | (16u << 14) |
+                   (4u << 24) | (40ull << 34);
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  CHECK(p.texture.wrap_u == 3 && p.texture.wrap_v == 2);
+  CHECK(p.texture.clamp_min_u == 15 && p.texture.clamp_max_u == 16);
+  CHECK(p.texture.clamp_min_v == 4 && p.texture.clamp_max_v == 40);
+  // REGION_REPEAT com origem fora da textura (16|48=63 ok, 64 nao):
+  b.st.clamp_reg = 3u | (15u << 4) | (64u << 14);
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::ClampMode);
+  // REGION_CLAMP MAXV=64 >= th=64: fora.
+  b.st.clamp_reg = (2u << 2) | (64ull << 34);
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::ClampMode);
+  b.st.clamp_reg = 0;
+  b.st.clamp_reg = 0; b.st.clut_present = false;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::TexPsm);
+  // T2 sprite const desalinhado: quad de cobertura exata.
+  b = batch_base(2);
+  GpuSprite sp;
+  sp.v[0] = gpu_vertex(Vertex{8, 8, Rgba8{0,0,0,0}, 0});
+  sp.v[1] = gpu_vertex(Vertex{8 + 64*16, 8 + 32*16, Rgba8{9,9,9,128}, 55});
+  b.sprites.push_back(sp);
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  CHECK(p.tris.size() == 2 && p.tris[0][0].x == 0.0f &&
+        p.tris[0][2].x == 65.0f && p.tris[0][2].y == 33.0f);
+  // T2 texop CT32 alinhado 1:1 ok; nao 1:1 recusa SpriteAlign.
+  b.st.tme = true; b.st.tex_psm = 0; b.st.tex_tbp0 = 400;
+  b.st.tex_tbw = 1; b.st.tex_tw = 6; b.st.tex_th = 5;
+  sp.v[0] = gpu_vertex_uv(Vertex{0,0,Rgba8{0,0,0,0},0}, 0, 0, 255);
+  sp.v[1] = gpu_vertex_uv(Vertex{64*16,32*16,Rgba8{128,128,128,128},55},
+                          64<<16, 32<<16, 255);
+  b.sprites[0] = sp;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  CHECK(p.texture.present && p.tris[0][2].u == 64.0f);
+  b.sprites[0].v[1].u16 = 32<<16;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::SpriteAlign);
+  // Sprite indexado (HUD) nunca: TierGate.
+  b.sprites[0].v[1].u16 = 64<<16; b.st.tex_psm = 0x14;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::TierGate);
+  std::printf("gpu_tier_gate: T1/T2/T3 conversao e recusas OK\n");
+}
+
+void test_ports_tricks() {
+  // Limiar: fullscreen 2 tris passa; sprite pequeno fica CPU;
+  // muitos tris em bbox media passa.
+  GpuDrawPlan p;
+  p.tris.resize(2);
+  CHECK(gpu_plan_worth_gpu(p, 640 * 448));
+  CHECK(!gpu_plan_worth_gpu(p, 64 * 64));
+  p.tris.resize(64);
+  CHECK(gpu_plan_worth_gpu(p, 128 * 128));
+  CHECK(!gpu_plan_worth_gpu(p, 32 * 32));
+  // Full-cover quad: seed de cor/depth pulavel sem blend/atest.
+  p = GpuDrawPlan{};
+  gpu_sprite_quad(p, 0, 0, 640, 448, 0, 0, 0, 0, 0x80000000u, 0);
+  CHECK(gpu_plan_full_cover_quad(p, 0, 0, 640, 448));
+  CHECK(!gpu_plan_seed_color_needed(p, 0, 0, 640, 448));
+  CHECK(!gpu_plan_seed_depth_needed(p, 0, 0, 640, 448));
+  p.zwrite = true; p.ztest = true; p.zfunc = 1;  // ALWAYS+escrita
+  CHECK(!gpu_plan_seed_depth_needed(p, 0, 0, 640, 448));
+  p.zfunc = 2;  // GEQUAL compara com dst: seed obrigatorio
+  CHECK(gpu_plan_seed_depth_needed(p, 0, 0, 640, 448));
+  p.abe = true;  // blend le dst
+  CHECK(gpu_plan_seed_color_needed(p, 0, 0, 640, 448));
+  p.abe = false; p.atest_keep = true;  // discard preserva dst
+  CHECK(gpu_plan_seed_color_needed(p, 0, 0, 640, 448));
+  // Quad parcial nao e full-cover.
+  CHECK(!gpu_plan_full_cover_quad(p, 0, 0, 320, 448));
+  std::printf("ports_tricks: limiar + seed-skip full-cover OK\n");
+}
+
+void test_resident_rt() {
+  // Barreira real vs fronteira de batch; invalida vs mantem epoch.
+  CHECK(!gpu_flush_is_real_barrier(GpuFlushReason::StateChange));
+  CHECK(!gpu_flush_is_real_barrier(GpuFlushReason::BatchFull));
+  CHECK(gpu_flush_is_real_barrier(GpuFlushReason::CpuPrim));
+  CHECK(gpu_flush_is_real_barrier(GpuFlushReason::Xfer));
+  CHECK(gpu_flush_is_real_barrier(GpuFlushReason::Materialize));
+  CHECK(gpu_flush_is_real_barrier(GpuFlushReason::FlagOff));
+  CHECK(!gpu_barrier_invalidates(GpuFlushReason::Materialize));
+  CHECK(gpu_barrier_invalidates(GpuFlushReason::CpuPrim));
+  CHECK(gpu_barrier_invalidates(GpuFlushReason::Xfer));
+  // Strips de expansao: need fora de have, area exata, sem overlap.
+  const GpuRect have{100, 50, 500, 400};
+  CHECK(gpu_rect_minus(have, have).n == 0);
+  CHECK(gpu_rect_minus(GpuRect{150, 100, 200, 200}, have).n == 0);
+  const GpuRect need{0, 0, 640, 448};
+  const GpuRectStrips st = gpu_rect_minus(need, have);
+  CHECK(st.area() == need.area() - have.area());
+  for (int i = 0; i < st.n; ++i)
+    CHECK(st.r[i].x1 <= have.x0 || have.x1 <= st.r[i].x0 ||
+          st.r[i].y1 <= have.y0 || have.y1 <= st.r[i].y0);
+  CHECK(gpu_rect_minus(need, GpuRect{}).area() == need.area());
+  // Epoch: chave completa, dirty ate materializar, keep/invalida.
+  GpuResidentState rt;
+  CHECK(!rt.key_matches(10, 10, 20, 0x31));
+  rt.begin_epoch(10, 10, 20, 0x31);
+  CHECK(rt.key_matches(10, 10, 20, 0x31));
+  CHECK(!rt.key_matches(11, 10, 20, 0x31));   // fbp
+  CHECK(!rt.key_matches(10, 11, 20, 0x31));   // fbw (swizzle)
+  CHECK(!rt.key_matches(10, 10, 21, 0x31));   // zbp
+  CHECK(!rt.key_matches(10, 10, 20, 0x30));   // zpsm
+  rt.note_draw(GpuRect{0, 0, 640, 448}, true, true);
+  CHECK(rt.has_dirty() && rt.color_valid.contains(need));
+  rt.after_materialize(true);  // present: epoch segue valido/limpo
+  CHECK(!rt.has_dirty() && rt.key_matches(10, 10, 20, 0x31));
+  CHECK(rt.color_valid.contains(need));
+  rt.note_draw(GpuRect{0, 0, 320, 448}, false, false);
+  CHECK(rt.dirty.area() == 320 * 448 && rt.dirty_z.empty());
+  const uint64_t e = rt.epoch;
+  rt.after_materialize(false);  // CpuPrim/HUD: invalida
+  CHECK(!rt.key_valid && rt.epoch > e && !rt.has_dirty());
+  std::printf("resident_rt: epoch/strips/barreiras OK\n");
+}
+
+static void test_clamp_wrap_axis() {
+  // Equivalencia exaustiva gpu_wrap_axis (plano/shader) vs a
+  // formula do WrapAxis/wrap_coord da CPU, reimplementada aqui
+  // da especificacao (gs_core.hpp): 1 clamp size, 2 clamp
+  // MIN..MAX, 3 (v&MIN)|MAX, 0 v&(size-1). Inclui v negativo,
+  // MIN>MAX, mascara nao-contigua e origem com bits da mascara.
+  auto cpu = [](int mode, int v, int mn, int mx, int size) {
+    switch (mode) {
+      case 1: return std::max(0, std::min(size - 1, v));
+      case 2: return std::max(mn, std::min(mx, v));
+      case 3: return (v & mn) | mx;
+      default: return v & (size - 1);
+    }
+  };
+  const int sizes[] = {1, 2, 16, 64, 128, 256, 512};
+  const int pairs[][2] = {{0, 0}, {0, 63}, {15, 16}, {63, 0},
+                          {4, 40}, {40, 4}, {0x2A, 0x50},
+                          {255, 256}, {1023, 0}, {7, 7}};
+  for (int size : sizes)
+    for (auto& pr : pairs)
+      for (uint32_t mode = 0; mode < 4; ++mode)
+        for (int v = -600; v <= 1100; v += 7)
+          CHECK(gpu_wrap_axis(mode, v, uint32_t(pr[0]),
+                              uint32_t(pr[1]), size) ==
+                cpu(int(mode), v, pr[0], pr[1], size));
+  // Decode dos bits do CLAMP.
+  GpuTextureUpload t;
+  gpu_clamp_decode(3u | (2u << 2) | (15u << 4) | (16u << 14) |
+                       (4u << 24) | (40ull << 34), t);
+  CHECK(t.wrap_u == 3 && t.wrap_v == 2 && t.clamp_min_u == 15 &&
+        t.clamp_max_u == 16 && t.clamp_min_v == 4 &&
+        t.clamp_max_v == 40);
+  // Fronteira do ok: dentro aceita, fora recusa.
+  CHECK(gpu_clamp_axis_ok(3, 15, 48, 64));    // 15|48=63
+  CHECK(!gpu_clamp_axis_ok(3, 15, 64, 64));
+  CHECK(gpu_clamp_axis_ok(2, 4, 63, 64));
+  CHECK(!gpu_clamp_axis_ok(2, 4, 64, 64));
+  CHECK(gpu_clamp_axis_ok(2, 63, 4, 64));     // MIN>MAX: const 63
+  CHECK(gpu_clamp_axis_ok(0, 1023, 1023, 64));
+  CHECK(gpu_clamp_axis_ok(1, 1023, 1023, 64));
+  std::printf("clamp_wrap: 4 modos == WrapAxis CPU exaustivo\n");
+}
+
+static void test_rect_lists() {
+  // Lista de retangulos: add coalesce/contencao, minus_list,
+  // cover, teto colapsa p/ uniao. E o que tira seed/merge da
+  // uniao fullscreen (log 02rt: ~20 tris, merge 57ms/batch).
+  std::vector<GpuRect> rs;
+  gpu_rects_add(rs, GpuRect{0, 0, 100, 100});
+  gpu_rects_add(rs, GpuRect{10, 10, 50, 50});   // contido: nada
+  CHECK(rs.size() == 1);
+  gpu_rects_add(rs, GpuRect{0, 0, 200, 50});    // nao contem o 1o
+  CHECK(rs.size() == 2);
+  gpu_rects_add(rs, GpuRect{0, 0, 640, 448});   // contem todos
+  CHECK(rs.size() == 1 && rs[0].area() == 640 * 448);
+  // minus_list: need menos duas faixas validas, area exata e
+  // nenhum pedaco dentro do valido.
+  const std::vector<GpuRect> have = {GpuRect{0, 0, 100, 448},
+                                     GpuRect{500, 0, 640, 448}};
+  const std::vector<GpuRect> miss =
+      gpu_rect_minus_list(GpuRect{0, 0, 640, 448}, have);
+  CHECK(gpu_rects_area(miss) == 400 * 448);
+  for (const GpuRect& r : miss)
+    for (const GpuRect& h : have)
+      CHECK(r.x1 <= h.x0 || h.x1 <= r.x0 || r.y1 <= h.y0 ||
+            h.y1 <= r.y0);
+  CHECK(gpu_rects_cover(have, GpuRect{0, 0, 100, 448}));
+  CHECK(!gpu_rects_cover(have, GpuRect{0, 0, 640, 448}));
+  CHECK(gpu_rects_cover(have, GpuRect{}));
+  // Teto: colapsa p/ uniao (correto, so maior).
+  std::vector<GpuRect> many;
+  for (int i = 0; i < 200; ++i)
+    gpu_rects_add(many, GpuRect{i * 3, 0, i * 3 + 1, 1}, 8);
+  CHECK(many.size() <= 8);
+  CHECK(gpu_rects_cover(many, GpuRect{0, 0, 1, 1}));
+  // Residente por subrects: dirty/valid so nas bboxes, uniao
+  // fullscreen nao conta como hit no meio vazio.
+  GpuResidentState rt;
+  rt.begin_epoch(10, 10, 20, 0x31);
+  const GpuRect subs[2] = {GpuRect{0, 0, 64, 64},
+                           GpuRect{576, 384, 640, 448}};
+  rt.note_draw_rects(subs, 2, true, true);
+  CHECK(rt.dirty.area() == 640 * 448);  // uniao telemetria
+  CHECK(gpu_rects_area(rt.dirty_rects) == 2 * 64 * 64);
+  CHECK(gpu_rects_cover(rt.color_valid_rects, subs[0]));
+  CHECK(!gpu_rects_cover(rt.color_valid_rects,
+                         GpuRect{300, 200, 364, 264}));
+  rt.after_materialize(true);
+  CHECK(rt.dirty_rects.empty() && rt.dirty_z_rects.empty());
+  CHECK(gpu_rects_cover(rt.color_valid_rects, subs[1]));
+  rt.invalidate();
+  CHECK(rt.color_valid_rects.empty() && !rt.key_valid);
+  std::printf("rect_lists: seed/merge so nas bboxes OK\n");
+}
+
+int main() {
+  test_blend_algebra();
+  test_texture_decode();
+  test_sprite_and_batch();
+  test_fog_and_validate();
+  test_fence_ring();
+  test_tier_gate();
+  test_clamp_wrap_axis();
+  test_rect_lists();
+  test_ports_tricks();
+  test_resident_rt();
+  std::printf("test_gpu_sink_plan: %s\n",
+              urtest::fails() ? "FALHOU" : "OK");
+  return TEST_RESULT();
+}

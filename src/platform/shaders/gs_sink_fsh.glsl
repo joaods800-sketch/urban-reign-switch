@@ -1,0 +1,108 @@
+#version 460
+// Sink deko3d (tarefa B): fragmento GS exato onde da.
+// - Textura: texelFetch nearest (UV em texels, floor) sobre RGBA8
+//   decodificado da VRAM (CLUT/TEXA assados no upload); wrap
+//   manual 4 modos do CLAMP (gpu_wrap_axis == WrapAxis CPU):
+//   0 REPEAT v&(size-1), 1 CLAMP, 2 REGION_CLAMP
+//   max(MIN,min(MAX,v)), 3 REGION_REPEAT (v&MIN)|MAX.
+//   MIN/MAX: uState.w = MINU|MAXU<<10, uPad.y = MINV|MAXV<<10.
+//   Filtro linear (TEX1) fora: core amostra
+//   nearest, sink idem.
+// - TFX inteiro identico ao apply_tfx do core (modulate/decal/
+//   highlight/highlight2, TCC). Cor do vertice interpolada em
+//   float e arredondada p/ byte: pode diferir +-1 do interp
+//   inteiro CPU (gate A mede).
+// - Fog: lerp F/255 (forma padrao, NAO provada contra GS; core
+//   ignora fog hoje, default OFF no plano).
+// - Blend: dual-source. out0.rgb = Src*(base+k*C/128), out0.a=As,
+//   out1.a = C/128 p/ o fator de beta (gpu_blend_state). Sem
+//   blend, out0 = Src e o estado de blend fica desligado.
+// - gl_FragDepth = z01 interpolado (z/2^24): comparacao
+//   GEQUAL/GREATER/ALWAYS do estado de profundidade, readback
+//   ZF32 -> round(f*2^24) recupera o Z24.
+layout(location = 0) in vec4 inColor;
+layout(location = 1) in vec4 inZuvf;
+
+layout(std140, binding = 0) uniform Params {
+  vec4 uTransform;
+  vec4 uTex;
+  uvec4 uState;
+  vec4 uPad;
+};
+layout(binding = 0) uniform sampler2D uSampler;
+
+layout(location = 0, index = 0) out vec4 out0;
+layout(location = 0, index = 1) out vec4 out1;
+
+int wrap_axis(int v, int mode, int mn, int mx, int size) {
+  if (mode == 1) return clamp(v, 0, size - 1);
+  if (mode == 2) return max(mn, min(mx, v));
+  if (mode == 3) return (v & mn) | mx;
+  return v & (size - 1);
+}
+
+uvec4 unpack_rgba(uint c) {
+  return uvec4(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu,
+               (c >> 24) & 0xFFu);
+}
+
+void main() {
+  uvec4 vc = uvec4(round(clamp(inColor, 0.0, 1.0) * 255.0));
+  uvec4 src = vc;
+  uint tfx = uState.x & 0xFFu;
+  bool tcc = ((uState.x >> 8) & 1u) != 0u;
+  bool has_tex = ((uState.x >> 16) & 1u) != 0u;
+  bool fog_on = ((uState.x >> 24) & 1u) != 0u;
+  if (has_tex) {
+    ivec2 ts = ivec2(uTex.xy);
+    ivec2 tc = ivec2(floor(inZuvf.yz));
+    uint clamp_u = uState.w;
+    uint clamp_v = uint(uPad.y);
+    tc.x = wrap_axis(tc.x, int(uTex.z), int(clamp_u & 0x3FFu),
+                     int((clamp_u >> 10) & 0x3FFu), ts.x);
+    tc.y = wrap_axis(tc.y, int(uTex.w), int(clamp_v & 0x3FFu),
+                     int((clamp_v >> 10) & 0x3FFu), ts.y);
+    uvec4 tex = uvec4(round(texelFetch(uSampler, tc, 0) * 255.0));
+    if (tfx == 1u) {           // DECAL
+      src = uvec4(tex.rgb, tcc ? tex.a : vc.a);
+    } else if (tfx == 2u) {    // HIGHLIGHT
+      src.rgb = min(uvec3(255u), (tex.rgb * vc.a >> 7u) + vc.rgb);
+      src.a = tcc ? min(255u, tex.a + vc.a) : vc.a;
+    } else if (tfx == 3u) {    // HIGHLIGHT2
+      src.rgb = min(uvec3(255u), (tex.rgb * vc.a >> 7u) + vc.rgb);
+      src.a = tcc ? tex.a : vc.a;
+    } else {                   // MODULATE
+      src = min(uvec4(255u), tex * vc >> 7u);
+      if (!tcc) src.a = vc.a;
+    }
+  }
+  // Atest fail=Keep (uPad.x = func | ref<<8 | enable<<16): discard
+  // deixa FB e Z intactos, igual ao pipe CPU.
+  uint atest_pack = uint(uPad.x);
+  if (((atest_pack >> 16) & 1u) != 0u) {
+    uint afunc = atest_pack & 7u;
+    uint aref = (atest_pack >> 8) & 0xFFu;
+    bool pass = afunc == 1u || (afunc == 2u && src.a < aref) ||
+                (afunc == 3u && src.a <= aref) ||
+                (afunc == 4u && src.a == aref) ||
+                (afunc == 5u && src.a >= aref) ||
+                (afunc == 6u && src.a > aref) ||
+                (afunc == 7u && src.a != aref);
+    if (!pass) discard;
+  }
+  if (fog_on) {
+    uvec4 fc = unpack_rgba(uState.y);
+    uint f = uint(round(clamp(inZuvf.w, 0.0, 1.0) * 255.0));
+    src.rgb = (src.rgb * f + fc.rgb * (255u - f)) / 255u;
+  }
+  float base = float(int(uState.z & 0xFFu) - 1);
+  float k = float(int((uState.z >> 8) & 0xFFu) - 1);
+  bool c_src_alpha = ((uState.z >> 16) & 1u) != 0u;
+  float fix = float((uState.z >> 24) & 0xFFu);
+  float c = (c_src_alpha ? float(src.a) : fix) / 128.0;
+  out0 = vec4(vec3(src.rgb) * (base + k * c) / 255.0,
+              float(src.a) / 255.0);
+  out1 = vec4(0.0, 0.0, 0.0, c);
+  // sem gl_FragDepth: VS ja emite z01 (w=1); FragDepth com depth
+  // desligado e territorio nao provado (log zemb gpu5).
+}

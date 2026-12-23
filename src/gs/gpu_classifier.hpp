@@ -1,0 +1,486 @@
+// src/gs/gpu_classifier.hpp
+// Passo 2 (23/12/2026): classificacao PURA de primitiva GS em
+// familia de custo + tier de risco p/ draw GPU. Sem deko3d, sem
+// codigo de terceiro (crystal-engine GPL e so ideia de classificar
+// por estado; desenho e predicados sao daqui).
+//
+// Log do Victor c92ca133 (urban__6__0_mkhy.log, present=3000)
+// matou o tier1 como familia alvo: elig=0, blendtri=8.623.645
+// prims/2,056B bbox_px (tme 1,935B, abe 2,056B, fge 1,462B,
+// feedback conservador 308M, atest 1,8M), sprconst=36.904/1,259B,
+// sprtexop=710.132/1,026B, sprother=402.333/535M. A familia real
+// e tri texturizado indexado com blend+fog e sprite const/texop.
+// Tiers por risco (cada um atras de flag propria, default OFF):
+// - T1 gs_gpu_opaque_tri: tri sem TME/ABE/FGE/atest (o antigo
+//   tier1; volume zero no log, mantido provado).
+// - T2 gs_gpu_sprite: sprite const (sem TME) e sprite texop
+//   (TME fonte CT32, ABE ausente ou equacao identidade, atest
+//   off/Keep). Sprite indexado e sprite com blend real NAO
+//   entram: e onde vive o HUD (sprite T4HH blend 0x44 no log) --
+//   HUD segue software. FRAME CT24/Z16 idem, nunca elegivel.
+// - T3 gs_gpu_texblend_tri: tri TME indexado T4/T8 (CLUT CSM1
+//   carregada, tfx MODULATE/DECAL) ou tri sem TME, com ABE
+//   ausente ou equacao identidade (combate usa ALPHA=0xa:
+//   A=B=Zero,D=Src), FGE livre, atest off/Keep. Blend real,
+//   tfx HIGHLIGHT, fonte CT/T8H/T4H, atest fail!=Keep, fbmsk,
+//   DATE/FBA/feedback amostrado: recusados com bit contado
+//   (tier 4 futuro; sink deko3d ja desenha blend real a +-1 LSB,
+//   mas isso nao e pixel-identico vs CPU e exige gate proprio).
+//
+// Contrato fog/filtro (honesto): o core CPU hoje desenha prim
+// FGE SEM fog e amostra textura NEAREST sem mip (TEX1 ignorado).
+// Tier elegivel com FGE/TEX1 so e pixel-identico se o sink
+// tambem nao aplicar fog e forcar nearest/no-mip. Survey mede
+// FGE/fog por vertice e TEX1 p/ decidir quando ligar fog/filtro
+// nos dois lados juntos (mudanca de imagem, gate do Victor).
+//
+// Invariantes (docs/PASSO2-CLASSIFICACAO-GS-GPU.md):
+// - VRAM unica autoridade: draw GPU materializa de volta na VRAM
+//   ou o sink recusa e o core faz replay CPU contado.
+// - Elegivel e subconjunto do que o core desenha: prim que o
+//   supported() pula (blend invalido/PABE/COLCLAMP=0, frame
+//   ou Z psm nao suportado, TEX invalida/CSM2) nunca desvia --
+//   GPU nao pode desenhar o que a CPU nao desenharia.
+// - Fallback explicito: toda recusa tem bit contado no survey.
+#pragma once
+#include <cstdint>
+
+namespace ur::gs {
+
+// PSMs (espelho de sw:: em swizzle.hpp; duplicado p/ header puro
+// nao arrastar swizzle/VRAM p/ quem so classifica).
+inline constexpr uint32_t kGpuPsmCt32 = 0x00, kGpuPsmCt24 = 0x01;
+inline constexpr uint32_t kGpuPsmCt16 = 0x02, kGpuPsmCt16s = 0x0A;
+inline constexpr uint32_t kGpuPsmT8 = 0x13, kGpuPsmT4 = 0x14;
+inline constexpr uint32_t kGpuPsmT8H = 0x1B, kGpuPsmT4Hl = 0x24,
+                          kGpuPsmT4Hh = 0x2C;
+inline constexpr uint32_t kGpuPsmZ32 = 0x30, kGpuPsmZ24 = 0x31,
+                          kGpuPsmZ16 = 0x32, kGpuPsmZ16S = 0x3A;
+
+enum class GpuFamily : uint8_t {
+  OpaqueTriFlat = 0,   // tri sem TME/ABE/atest, flat
+  OpaqueTriIip,        // tri sem TME/ABE/atest, gouraud
+  OpaqueTriTexIdx,     // tri TME indexado ABE0 sem atest
+  OpaqueTriTexCt,      // tri TME CT16/24/32 ABE0 sem atest
+  BlendTri,            // tri ABE1 (familia real do combate)
+  AtestTri,            // tri atest ligado, ABE0
+  SpriteConst,         // sprite sem TME (tiras const do combate)
+  SpriteTexOpaque,     // sprite TME ABE0 sem atest
+  SpriteOther,         // sprite ABE1 e/ou atest (HUD vive aqui)
+  PointLine,           // ponto/linha (volume desprezivel, software)
+  Other,               // tipo invalido/estado fora do mapa
+  Count
+};
+inline constexpr int kGpuFamilyCount = int(GpuFamily::Count);
+inline const char* gpu_family_name(GpuFamily f) {
+  switch (f) {
+    case GpuFamily::OpaqueTriFlat: return "op_tri_flat";
+    case GpuFamily::OpaqueTriIip: return "op_tri_iip";
+    case GpuFamily::OpaqueTriTexIdx: return "op_tri_texidx";
+    case GpuFamily::OpaqueTriTexCt: return "op_tri_texct";
+    case GpuFamily::BlendTri: return "blend_tri";
+    case GpuFamily::AtestTri: return "atest_tri";
+    case GpuFamily::SpriteConst: return "spr_const";
+    case GpuFamily::SpriteTexOpaque: return "spr_tex_op";
+    case GpuFamily::SpriteOther: return "spr_other";
+    case GpuFamily::PointLine: return "pt_line";
+    default: return "other";
+  }
+}
+
+// Tiers de risco. 0 = nao elegivel (software). Cada tier tem flag
+// propria no core, default OFF: T1 gs_gpu_opaque_tri, T2
+// gs_gpu_sprite, T3 gs_gpu_texblend_tri.
+inline constexpr int kGpuTierCount = 4;  // indices 0..3
+
+// Motivos de recusa (bitmask): o que impede a prim de entrar em
+// T1-T3. Survey conta bbox_px por bit (tri+sprite; pode somar >
+// total: mostra o que bloqueia a expansao p/ o tier 4).
+enum GpuReject : uint32_t {
+  kRejNone = 0,
+  kRejPointLine = 1u << 0,
+  kRejType = 1u << 1,       // tipo de prim invalido
+  kRejTexFormat = 1u << 2,  // fonte fora dos tiers (tri CT/T8H/
+                            // T4H/CT16; sprite indexado/CT24/CT16)
+  kRejBlendEq = 1u << 3,    // ABE com equacao nao-identidade, ou
+                            // invalida/PABE/COLCLAMP=0 (CPU pula)
+  kRejAtestFail = 1u << 4,  // atest ligado com fail != Keep
+  kRejFbmsk = 1u << 5,      // mascara de FB parcial
+  kRejFba = 1u << 6,        // FBA=1 (alfa MSB forcado)
+  kRejDate = 1u << 7,       // DATE (destination alpha test)
+  kRejAa1 = 1u << 8,        // AA1 (CPU desenha aliased, GPU nao desvia)
+  kRejFix = 1u << 9,        // PRIM.FIX fragment value
+  kRejFramePsm = 1u << 10,  // FRAME != CT32 (CT24/Z16 = HUD, fora)
+  kRejZ = 1u << 11,         // zpsm != Z24/Z32 ou ZTST NEVER c/ teste
+  kRejFeedback = 1u << 12,  // regiao amostrada cruza FB/Z
+  kRejClut = 1u << 13,      // indexado sem CLUT carregada ou CSM2
+  kRejState = 1u << 14,     // TEST alto/scanmsk/dither/TEX invalida/
+                            // sprite largo demais p/ o caminho CPU
+  kRejTfx = 1u << 15,       // tfx HIGHLIGHT/HIGHLIGHT2 em tri
+};
+inline constexpr int kGpuRejectBits = 16;
+inline const char* gpu_reject_name(int bit) {
+  static const char* kNames[kGpuRejectBits] = {
+      "ptline", "type",   "texfmt", "blendeq", "atestfail", "fbmsk",
+      "fba",    "date",   "aa1",    "fix",     "fpsm",      "z",
+      "feedback", "clut", "state",  "tfx"};
+  return (bit >= 0 && bit < kGpuRejectBits) ? kNames[bit] : "?";
+}
+
+// Snapshot completo do estado que decide a prim. Quem chama (core)
+// preenche do estado vigente; classifier nao le VRAM nem registrador.
+struct GpuPrimState {
+  uint32_t prim = 0;        // PRIM cru (tipo/iip/tme/fge/abe/aa1/fst/ctxt/fix)
+  uint32_t fbp = 0, fbw = 1, frame_psm = 0, fbmsk = 0;
+  uint32_t zbp = 0, zpsm = kGpuPsmZ32;
+  bool zte = false, zmsk = true;   // zmsk=1: nao escreve Z
+  uint32_t ztst = 1;               // 0 NEVER 1 ALWAYS 2 GEQUAL 3 GREATER
+  uint64_t test_reg = 0;           // TEST cru (ate/atst/aref/afail/date/zte/ztst)
+  uint64_t alpha_reg = 0;          // ALPHA cru (A/B/C/D/FIX)
+  bool pabe = false, colclamp = true;
+  bool fba = false;                // FBA do contexto
+  uint32_t scanmsk = 0;            // SCANMSK global
+  bool dthe = false;               // DTHE global (dither)
+  bool tex_valid = false;
+  uint32_t tex_psm = 0, tex_tbp0 = 0, tex_tbw = 1, tex_tw = 0, tex_th = 0;
+  uint32_t tex_tfx = 0; bool tex_tcc = true;
+  uint32_t tex_cbp = 0, tex_cpsm = 0, tex_csa = 0; bool tex_csm = false;
+  uint32_t tex_cld = 0;
+  bool clut_loaded = false;
+  uint64_t clut_gen = 0;           // geracao de conteudo da CLUT (core)
+  uint32_t texa_ta0 = 0, texa_ta1 = 0x80; bool texa_aem = false;
+  uint64_t clamp_reg = 0;
+  uint64_t tex1_reg = 0;           // TEX1 cru (filtro/mip; CPU ignora)
+  // Feedback: regiao AMOSTRADA (UV dos vertices + wrap) cruza FB/Z
+  // (caller). whole = textura inteira cruza (estimativa antiga,
+  // survey mede o quanto ela superestimava: 308M px no mkhy).
+  bool tex_fb_overlap = false;
+  bool tex_fb_overlap_whole = false;
+  uint32_t fog_min = 255, fog_max = 255;  // F dos vertices da prim
+  uint32_t fogcol = 0;                    // FOGCOL (0x00BBGGRR)
+  int32_t sc_x0 = 0, sc_y0 = 0, sc_x1 = 0, sc_y1 = 0;  // scissor [x0,x1)
+  uint64_t bbox_px = 0;  // bbox clipado no scissor (proxy de custo)
+  int32_t bbox_w = 0, bbox_h = 0;
+};
+
+struct GpuDecision {
+  GpuFamily family = GpuFamily::Other;
+  int tier = 0;              // 0 software; 1/2/3 elegivel (flag do tier)
+  bool eligible = false;     // tier > 0
+  uint32_t reject = kRejNone;
+  uint64_t state_key = 0;    // igualdade = mesmo estado GPU (batch/run)
+  // Estado efetivo p/ o draw (so valido se eligible):
+  bool ztest = false, zwrite = false;
+  uint32_t zfunc = 1;        // ztst efetivo (ALWAYS se so escreve)
+  bool blend_identity = false;  // ABE1 com equacao identidade
+  bool atest_keep = false;      // atest ligado, fail=Keep
+};
+
+namespace gpu_detail {
+inline uint64_t mix(uint64_t h, uint64_t v) {
+  h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+  return h;
+}
+inline bool tex_indexed(uint32_t psm) {
+  return psm == kGpuPsmT8 || psm == kGpuPsmT4 || psm == kGpuPsmT8H ||
+         psm == kGpuPsmT4Hl || psm == kGpuPsmT4Hh;
+}
+// Equacao ALPHA valida (A/B/C/D <= 2) e identidade de RGB com
+// alfa=As: A==B e D==Src (combate: ALPHA=0xa). C nao importa.
+inline bool alpha_valid(uint64_t reg) {
+  return (reg & 3u) <= 2u && ((reg >> 2) & 3u) <= 2u &&
+         ((reg >> 4) & 3u) <= 2u && ((reg >> 6) & 3u) <= 2u;
+}
+inline bool alpha_identity(uint64_t reg) {
+  return alpha_valid(reg) && (reg & 3u) == ((reg >> 2) & 3u) &&
+         ((reg >> 6) & 3u) == 0u;
+}
+}  // namespace gpu_detail
+
+// Classifica + decide o tier. Pura: mesmo estado -> mesma decisao.
+inline GpuDecision gpu_classify(const GpuPrimState& s) {
+  using namespace gpu_detail;
+  GpuDecision d;
+  const uint32_t type = s.prim & 7u;
+  const bool iip = (s.prim >> 3) & 1u, tme = (s.prim >> 4) & 1u;
+  const bool fge = (s.prim >> 5) & 1u, abe = (s.prim >> 6) & 1u;
+  const bool aa1 = (s.prim >> 7) & 1u, fix = (s.prim >> 10) & 1u;
+  const bool atest = (s.test_reg & 1u) != 0;
+  const uint32_t afail = uint32_t((s.test_reg >> 12) & 3u);
+  const bool date = (s.test_reg >> 14) & 1u;
+  const bool is_tri = type >= 3 && type <= 5;
+  const bool is_sprite = type == 6;
+  d.blend_identity = abe && alpha_identity(s.alpha_reg);
+  d.atest_keep = atest && afail == 0;
+
+  // Familia (mutuamente exclusiva, ordem = custo/semantica dominante).
+  if (is_tri) {
+    if (abe) d.family = GpuFamily::BlendTri;
+    else if (atest) d.family = GpuFamily::AtestTri;
+    else if (!tme) d.family = iip ? GpuFamily::OpaqueTriIip
+                                  : GpuFamily::OpaqueTriFlat;
+    else d.family = tex_indexed(s.tex_psm) ? GpuFamily::OpaqueTriTexIdx
+                                           : GpuFamily::OpaqueTriTexCt;
+  } else if (is_sprite) {
+    if (!tme) d.family = GpuFamily::SpriteConst;
+    else if (!abe && !atest) d.family = GpuFamily::SpriteTexOpaque;
+    else d.family = GpuFamily::SpriteOther;
+  } else if (type <= 2) {
+    d.family = GpuFamily::PointLine;
+  } else {
+    d.family = GpuFamily::Other;
+  }
+
+  // Bloqueios duros p/ T1-T3 (todos contados, nao so o primeiro).
+  uint32_t r = kRejNone;
+  if (type <= 2) r |= kRejPointLine;
+  if (!is_tri && !is_sprite && type > 2) r |= kRejType;
+  if (tme) {
+    if (!s.tex_valid) r |= kRejState;
+    if (tex_indexed(s.tex_psm) && (!s.clut_loaded || s.tex_csm))
+      r |= kRejClut;
+    if (s.tex_fb_overlap) r |= kRejFeedback;
+    if (is_tri) {
+      // T3: so indexado T4/T8 (paleta crua/modulada provada host).
+      if (s.tex_psm != kGpuPsmT4 && s.tex_psm != kGpuPsmT8)
+        r |= kRejTexFormat;
+      if (s.tex_tfx > 1) r |= kRejTfx;  // HIGHLIGHT: tier 4
+    } else if (is_sprite) {
+      // T2 texop: so fonte CT32. Indexado/CT24/CT16 = tier 4
+      // (indexado e onde vive o HUD; CT24 tem alfa ambiguo entre
+      // os caminhos CPU fast/direto/generico).
+      if (s.tex_psm != kGpuPsmCt32) r |= kRejTexFormat;
+    }
+  }
+  if (abe && !d.blend_identity) r |= kRejBlendEq;
+  if (abe && (s.pabe || !s.colclamp)) r |= kRejBlendEq;  // CPU pula
+  if (atest && afail != 0) r |= kRejAtestFail;
+  if (s.fbmsk != 0) r |= kRejFbmsk;
+  if (s.fba) r |= kRejFba;
+  if (date) r |= kRejDate;
+  if (aa1) r |= kRejAa1;
+  if (fix) r |= kRejFix;
+  if (s.frame_psm != kGpuPsmCt32) r |= kRejFramePsm;
+  if ((s.test_reg & 0xFFF80000ull) != 0 || s.scanmsk != 0 || s.dthe)
+    r |= kRejState;
+  // Sprite clipado >1280px de largura: caminho CPU nao desenha
+  // (u_table de 1280); GPU nao pode desenhar o que a CPU nao fez.
+  if (is_sprite && s.bbox_w > 1280) r |= kRejState;
+  // Z: so Z24/Z32 em qualquer tier (tri tex direto da CPU exige;
+  // Z16/Z16S e onde o HUD mora; sink deko3d so prova Z24 exato,
+  // Z32 ele recusa contado e o core faz replay).
+  if (s.zpsm != kGpuPsmZ24 && s.zpsm != kGpuPsmZ32) r |= kRejZ;
+  if (s.zte && s.ztst == 0) r |= kRejZ;  // NEVER nao escreve nada
+  d.reject = r;
+
+  // Forma do tier (risco crescente). Sem bloqueio = elegivel.
+  int shape = 0;
+  if (is_tri)
+    shape = (!tme && !abe && !fge && !atest) ? 1 : 3;
+  else if (is_sprite)
+    shape = 2;
+  d.tier = (shape > 0 && r == kRejNone) ? shape : 0;
+  d.eligible = d.tier > 0;
+  d.ztest = s.zte;
+  d.zwrite = !s.zmsk;
+  d.zfunc = s.zte ? s.ztst : 1u;  // so escreve = ALWAYS
+
+  // Chave de estado p/ batch/run: so campos que mudam o draw GPU.
+  // Flat x IIP e tipo 3/4/5 nao quebram batch sem TME (cor por
+  // vertice ja expandida); com TME o IIP muda a modulacao (paleta
+  // crua x modulada) e entra. FOGCOL/TEX1 entram quando vivos p/
+  // o sink futuro nao herdar estado velho (hoje fog/filtro off
+  // por contrato, ver cabecalho).
+  uint64_t h = 0x243F6A8885A308D3ull;
+  h = mix(h, uint64_t(d.tier));
+  h = mix(h, s.prim & ((1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) |
+                        (1u << 10)));  // tme/fge/abe/aa1/fix
+  if (tme && is_tri) h = mix(h, iip ? 1u : 0u);
+  h = mix(h, uint64_t(s.fbp) | (uint64_t(s.fbw) << 16) |
+                 (uint64_t(s.frame_psm) << 24) | (uint64_t(s.fbmsk) << 32));
+  h = mix(h, uint64_t(s.zbp) | (uint64_t(s.zpsm) << 16) |
+                 (uint64_t(s.ztst) << 24) | (s.zte ? 1ull << 28 : 0) |
+                 (s.zmsk ? 1ull << 29 : 0));
+  // TEST: so bits vivos (atest desligado ignora atst/aref/afail).
+  h = mix(h, atest ? (s.test_reg & 0x7FFFFull)
+                   : (s.test_reg & ((1ull << 14) | (1ull << 16) |
+                                    (3ull << 17))));
+  if (abe) h = mix(h, s.alpha_reg);
+  if (fge) h = mix(h, uint64_t(s.fogcol));
+  h = mix(h, uint64_t(uint32_t(s.sc_x0)) | (uint64_t(uint32_t(s.sc_y0)) << 16) |
+                 (uint64_t(uint32_t(s.sc_x1)) << 32) |
+                 (uint64_t(uint32_t(s.sc_y1)) << 48));
+  if (tme) {
+    h = mix(h, uint64_t(s.tex_tbp0) | (uint64_t(s.tex_tbw) << 16) |
+                   (uint64_t(s.tex_psm) << 24) | (uint64_t(s.tex_tw) << 32) |
+                   (uint64_t(s.tex_th) << 40) | (uint64_t(s.tex_tfx) << 48) |
+                   (s.tex_tcc ? 1ull << 52 : 0));
+    h = mix(h, uint64_t(s.tex_cbp) | (uint64_t(s.tex_cpsm) << 16) |
+                   (uint64_t(s.tex_csa) << 24) | (s.tex_csm ? 1ull << 32 : 0));
+    h = mix(h, s.clamp_reg);
+    h = mix(h, s.tex1_reg);
+    h = mix(h, s.clut_gen);  // CLUT recarregada = outro batch
+    h = mix(h, uint64_t(s.texa_ta0) | (uint64_t(s.texa_ta1) << 8) |
+                   (s.texa_aem ? 1ull << 16 : 0));
+  }
+  d.state_key = h;
+  return d;
+}
+
+// Survey: familias (prims+bbox_px), elegivel por tier, recusa px
+// por motivo, subfamilias que decidem a expansao (equacao blend
+// A/B/C/D, tfx/tcc, formato textura/CLUT, ztest/zmsk/ztst/zpsm,
+// atest func/fail, feedback amostrado x inteiro, fog, filtro
+// TEX1, clamp, fst/iip, frame psm) e runs consecutivos de mesmo
+// estado nos tiers elegiveis (batch puro grande = submit GPU
+// amortizavel; run curto = ping-pong CPU/GPU).
+struct GpuSurvey {
+  uint64_t fam_prims[kGpuFamilyCount] = {};
+  uint64_t fam_bbox_px[kGpuFamilyCount] = {};
+  uint64_t eligible_prims = 0, eligible_bbox_px = 0;
+  uint64_t eligible_noz_prims = 0, eligible_noz_bbox_px = 0;
+  uint64_t tier_prims[kGpuTierCount] = {};   // indice = tier (0=software)
+  uint64_t tier_bbox_px[kGpuTierCount] = {};
+  uint64_t reject_px[kGpuRejectBits] = {};   // tri+sprite
+  // Subfamilias (bbox_px salvo nota):
+  uint64_t abe_prims = 0, abe_px = 0, blend_id_px = 0, blend_real_px = 0,
+           blend_bad_px = 0;  // invalida/PABE/COLCLAMP=0 (CPU pula)
+  uint64_t eq_a_px[3] = {}, eq_b_px[3] = {}, eq_c_px[3] = {},
+           eq_d_px[3] = {};   // so equacao valida com ABE
+  uint64_t tfx_px[4] = {}, tcc_px[2] = {};          // TME
+  uint64_t tex_psm_px[10] = {};  // ct32 ct24 ct16 ct16s t8 t4 t8h t4hl t4hh outra
+  uint64_t clut_cpsm_px[4] = {};  // indexado: ct32 ct16 ct16s outra
+  uint64_t clut_missing_px = 0, csm_px = 0;
+  uint64_t ztest_px[2] = {}, zmsk_px[2] = {}, ztst_px[4] = {},
+           zpsm_px[5] = {};  // z32 z24 z16 z16s outra
+  uint64_t atest_px[2] = {}, atest_fail_px[4] = {}, atest_func_px[8] = {};
+  uint64_t feedback_px = 0, feedback_whole_px = 0,
+           feedback_whole_only_px = 0;  // TME: amostrado / inteiro / so inteiro
+  uint64_t fge_px[2] = {}, fog_all255_px = 0, fog_some_px = 0;
+  uint64_t tex1_nearest_px = 0, tex1_linear_px = 0, tex1_mip_px = 0;  // TME
+  uint64_t clamp_wms_px[4] = {}, clamp_wmt_px[4] = {};                // TME
+  uint64_t fst_px[2] = {}, iip_px[2] = {};  // fst TME; iip tri
+  uint64_t frame_psm_px[5] = {};  // ct32 ct24 ct16 ct16s outra
+  uint64_t classify_calls = 0;
+  uint64_t classify_us_sampled = 0;  // amostrado 1/64 pelo core (x64)
+  // Runs (tiers elegiveis): fechados + corrente.
+  uint64_t runs = 0, run_prims_ge8 = 0, run_prims_ge32 = 0;
+  uint64_t run_bbox_px_ge8 = 0, max_run = 0;
+  uint64_t cur_key = 0, cur_len = 0, cur_bbox_px = 0;
+  bool cur_active = false;
+
+  void close_run() {
+    if (!cur_active) return;
+    ++runs;
+    if (cur_len > max_run) max_run = cur_len;
+    if (cur_len >= 8) { run_prims_ge8 += cur_len; run_bbox_px_ge8 += cur_bbox_px; }
+    if (cur_len >= 32) run_prims_ge32 += cur_len;
+    cur_active = false; cur_len = 0; cur_bbox_px = 0;
+  }
+  // Barreira de ordem (xfer/present/flush): run nao cruza.
+  void barrier() { close_run(); }
+
+  void note(const GpuPrimState& s, const GpuDecision& d) {
+    ++classify_calls;
+    const int f = int(d.family);
+    ++fam_prims[f];
+    fam_bbox_px[f] += s.bbox_px;
+    ++tier_prims[d.tier];
+    tier_bbox_px[d.tier] += s.bbox_px;
+    const uint32_t type = s.prim & 7u;
+    const bool is_tri = type >= 3 && type <= 5;
+    const bool is_sprite = type == 6;
+    const bool tme = (s.prim >> 4) & 1u, abe = (s.prim >> 6) & 1u;
+    const bool fge = (s.prim >> 5) & 1u;
+    const uint64_t px = s.bbox_px;
+    if (is_tri || is_sprite) {
+      uint32_t r = d.reject;
+      while (r) {
+        const int bit = __builtin_ctz(r);
+        reject_px[bit] += px;
+        r &= r - 1;
+      }
+      if (abe) {
+        ++abe_prims; abe_px += px;
+        if (!gpu_detail::alpha_valid(s.alpha_reg) || s.pabe || !s.colclamp)
+          blend_bad_px += px;
+        else {
+          eq_a_px[s.alpha_reg & 3u] += px;
+          eq_b_px[(s.alpha_reg >> 2) & 3u] += px;
+          eq_c_px[(s.alpha_reg >> 4) & 3u] += px;
+          eq_d_px[(s.alpha_reg >> 6) & 3u] += px;
+          if (d.blend_identity) blend_id_px += px;
+          else blend_real_px += px;
+        }
+      }
+      ztest_px[s.zte ? 1 : 0] += px;
+      zmsk_px[s.zmsk ? 1 : 0] += px;
+      if (s.zte) ztst_px[s.ztst & 3u] += px;
+      zpsm_px[s.zpsm == kGpuPsmZ32 ? 0 : s.zpsm == kGpuPsmZ24 ? 1
+              : s.zpsm == kGpuPsmZ16 ? 2 : s.zpsm == kGpuPsmZ16S ? 3 : 4] += px;
+      const bool atest = (s.test_reg & 1u) != 0;
+      atest_px[atest ? 1 : 0] += px;
+      if (atest) {
+        atest_fail_px[(s.test_reg >> 12) & 3u] += px;
+        atest_func_px[(s.test_reg >> 1) & 7u] += px;
+      }
+      fge_px[fge ? 1 : 0] += px;
+      if (fge) {
+        if (s.fog_min >= 255) fog_all255_px += px;
+        else fog_some_px += px;
+      }
+      frame_psm_px[s.frame_psm == kGpuPsmCt32 ? 0
+                   : s.frame_psm == kGpuPsmCt24 ? 1
+                   : s.frame_psm == kGpuPsmCt16 ? 2
+                   : s.frame_psm == kGpuPsmCt16s ? 3 : 4] += px;
+      if (is_tri) iip_px[((s.prim >> 3) & 1u) ? 1 : 0] += px;
+      if (tme) {
+        tfx_px[s.tex_tfx & 3u] += px;
+        tcc_px[s.tex_tcc ? 1 : 0] += px;
+        tex_psm_px[s.tex_psm == kGpuPsmCt32 ? 0 : s.tex_psm == kGpuPsmCt24 ? 1
+                   : s.tex_psm == kGpuPsmCt16 ? 2 : s.tex_psm == kGpuPsmCt16s ? 3
+                   : s.tex_psm == kGpuPsmT8 ? 4 : s.tex_psm == kGpuPsmT4 ? 5
+                   : s.tex_psm == kGpuPsmT8H ? 6 : s.tex_psm == kGpuPsmT4Hl ? 7
+                   : s.tex_psm == kGpuPsmT4Hh ? 8 : 9] += px;
+        if (gpu_detail::tex_indexed(s.tex_psm)) {
+          clut_cpsm_px[s.tex_cpsm == 0 ? 0 : s.tex_cpsm == kGpuPsmCt16 ? 1
+                       : s.tex_cpsm == kGpuPsmCt16s ? 2 : 3] += px;
+          if (!s.clut_loaded) clut_missing_px += px;
+          if (s.tex_csm) csm_px += px;
+        }
+        if (s.tex_fb_overlap) feedback_px += px;
+        if (s.tex_fb_overlap_whole) {
+          feedback_whole_px += px;
+          if (!s.tex_fb_overlap) feedback_whole_only_px += px;
+        }
+        const uint32_t mmag = uint32_t((s.tex1_reg >> 5) & 1u);
+        const uint32_t mmin = uint32_t((s.tex1_reg >> 6) & 7u);
+        const uint32_t mxl = uint32_t((s.tex1_reg >> 2) & 7u);
+        if (mmag == 0 && mmin == 0) tex1_nearest_px += px;
+        else tex1_linear_px += px;
+        if (mxl > 0) tex1_mip_px += px;
+        clamp_wms_px[s.clamp_reg & 3u] += px;
+        clamp_wmt_px[(s.clamp_reg >> 2) & 3u] += px;
+        fst_px[((s.prim >> 8) & 1u) ? 1 : 0] += px;
+      }
+    }
+    if (d.eligible) {
+      ++eligible_prims;
+      eligible_bbox_px += px;
+      if (!d.ztest && !d.zwrite) {
+        ++eligible_noz_prims;
+        eligible_noz_bbox_px += px;
+      }
+    }
+    if (!d.eligible) { close_run(); return; }
+    if (cur_active && cur_key == d.state_key) {
+      ++cur_len; cur_bbox_px += px;
+    } else {
+      close_run();
+      cur_active = true; cur_key = d.state_key;
+      cur_len = 1; cur_bbox_px = px;
+    }
+  }
+};
+
+}  // namespace ur::gs
