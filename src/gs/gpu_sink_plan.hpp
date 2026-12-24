@@ -1582,47 +1582,48 @@ struct GpuTexAtlasT {
   struct Slot { uint64_t key = 0; int x = 0, y = 0, w = 0, h = 0;
                 uint64_t last_use = 0; bool uploaded = false; };
   std::vector<Slot> slots;
+  // rt17: shelf aposentada (campos mantidos p/ testes antigos;
+  // nao decidem mais alocacao). Allocator guillotine/free-rect:
+  // log rhv4 atlas 2048x2048 com 35% nao representado (vaos de
+  // shelf) evictando vivo com free=0. Invariante em uso normal:
+  // live_px + free_px == kW*kH (unrepresented == 0).
   int shelf_x = 0, shelf_y = 0, shelf_h = 0;
   uint64_t clock = 0;
-  uint64_t evictions = 0;  // rt9: slot LRU reusado (sem reset)
-  uint64_t splits = 0;     // rt11: resto do slot vira free slot
-  // rt14 telemetria: coalesce de free slots e motivo da falha
-  // do alloc_evict (protegido x nenhum slot cabe) -- o log
-  // ssnl nao separava protecao de fragmentacao.
+  uint64_t evictions = 0;
+  uint64_t splits = 0;
   uint64_t coalesces = 0, fail_protected = 0, fail_no_fit = 0;
-  // rt15: multi-eviction (log dn1d resets=306=fail 160+146:
-  // toda falha virava reset total e re-subia ~37 texturas).
   uint64_t multi_victims = 0, multi_max = 0, multi_calls = 0;
   Slot* find(uint64_t key) {
-    if (key == 0) return nullptr;  // key 0 = free slot (rt11)
+    if (key == 0) return nullptr;
     for (Slot& sl : slots)
       if (sl.key == key) { sl.last_use = ++clock; return &sl; }
     return nullptr;
   }
-  // rt11 split: resto a direita/abaixo de um slot reusado vira
-  // free slot (key=0) em vez de pegada orfa da shelf -- sem
-  // isso o evict so reusava slot >= crop e a fragmentacao
-  // forcava reset (log 77lx resets=804, evict=83).
+  // Split guillotine exato: resto SEMPRE representado (sem
+  // teto 32px que descartava area). Orientacao preserva o
+  // maior retangulo livre: sobra larga -> faixa direita alta;
+  // sobra alta -> faixa de baixo larga.
   void split_rest(Slot& sl, int w, int h) {
     const size_t idx = size_t(&sl - slots.data());
-    const int rx = sl.x + w, rw = sl.w - w;
-    const int by = sl.y + h, bh = sl.h - h;
-    const int ox = sl.x, oy = sl.y, ow = sl.w;
-    if (rw >= 32 && h >= 32) {
-      Slot f; f.key = 0; f.x = rx; f.y = oy; f.w = rw; f.h = h;
-      slots.push_back(f); ++splits;
+    const int ox = sl.x, oy = sl.y, ow = sl.w, oh = sl.h;
+    const int rw = ow - w, bh = oh - h;
+    std::vector<Slot> rests;
+    if (rw > 0 && bh > 0) {
+      if (rw >= bh) {
+        rests.push_back(Slot{0, ox + w, oy, rw, oh, 0, false});
+        rests.push_back(Slot{0, ox, oy + h, w, bh, 0, false});
+      } else {
+        rests.push_back(Slot{0, ox, oy + h, ow, bh, 0, false});
+        rests.push_back(Slot{0, ox + w, oy, rw, h, 0, false});
+      }
+    } else if (rw > 0) {
+      rests.push_back(Slot{0, ox + w, oy, rw, oh, 0, false});
+    } else if (bh > 0) {
+      rests.push_back(Slot{0, ox, oy + h, ow, bh, 0, false});
     }
-    if (bh >= 32 && ow >= 32) {
-      Slot f; f.key = 0; f.x = ox; f.y = by; f.w = ow; f.h = bh;
-      slots.push_back(f); ++splits;
-    }
-    slots[idx].w = w; slots[idx].h = h;  // push_back realoca
+    slots[idx].w = w; slots[idx].h = h;
+    for (const Slot& f : rests) { slots.push_back(f); ++splits; }
   }
-  // rt14: funde free slots exatamente adjacentes (mesma aresta
-  // e mesma altura/largura) ate nao sobrar par fundivel. So
-  // area livre muda de forma: nenhum slot vivo se move, bind
-  // nenhum muda. Sem isso splits=7324 no ssnl fragmentavam o
-  // atlas e area livre virava invisivel ate o reset.
   void coalesce_free() {
     bool merged = true;
     while (merged) {
@@ -1631,88 +1632,54 @@ struct GpuTexAtlasT {
         if (slots[i].key != 0) continue;
         for (size_t j = i + 1; j < slots.size(); ++j) {
           if (slots[j].key != 0) continue;
-          Slot& a = slots[i];
-          Slot& b = slots[j];
+          Slot& a = slots[i]; Slot& b = slots[j];
           const bool side = a.y == b.y && a.h == b.h &&
               (a.x + a.w == b.x || b.x + b.w == a.x);
           const bool stack = a.x == b.x && a.w == b.w &&
               (a.y + a.h == b.y || b.y + b.h == a.y);
           if (!side && !stack) continue;
-          if (side) {
-            a.x = std::min(a.x, b.x);
-            a.w += b.w;
-          } else {
-            a.y = std::min(a.y, b.y);
-            a.h += b.h;
-          }
+          if (side) { a.x = std::min(a.x, b.x); a.w += b.w; }
+          else { a.y = std::min(a.y, b.y); a.h += b.h; }
           slots.erase(slots.begin() + int(j));
-          ++coalesces;
-          merged = true;
-          break;
+          ++coalesces; merged = true; break;
         }
       }
     }
   }
-  // Aloca slot w x h; nullptr = sem espaco na shelf.
   Slot* alloc(uint64_t key, int w, int h) {
-    if (w > kW || h > kH) return nullptr;
-    // rt11: free slot (split) que cabe, menor area primeiro.
-    Slot* free_best = nullptr;
-    for (Slot& sl : slots) {
+    if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
+    if (slots.empty())
+      slots.push_back(Slot{0, 0, 0, kW, kH, 0, false});
+    // Best-fit: menor desperdicio; desempate encaixe exato de
+    // dimensao (preserva retangulos grandes p/ crops grandes).
+    size_t best = slots.size();
+    int64_t best_score = INT64_MAX;
+    for (size_t i = 0; i < slots.size(); ++i) {
+      const Slot& sl = slots[i];
       if (sl.key != 0 || sl.w < w || sl.h < h) continue;
-      if (!free_best ||
-          int64_t(sl.w) * sl.h < int64_t(free_best->w) * free_best->h)
-        free_best = &sl;
+      int64_t score = int64_t(sl.w) * sl.h - int64_t(w) * h;
+      if (sl.w == w) score -= int64_t(h);
+      if (sl.h == h) score -= int64_t(w);
+      if (score < best_score) {
+        best_score = score; best = i;
+      }
     }
-    if (free_best) {
-      split_rest(*free_best, w, h);
-      // split_rest pode realocar slots: re-acha pelo ponteiro nao
-      // vale; o slot usado e o de key==0 com dims w/h na posicao.
-      for (Slot& sl : slots)
-        if (sl.key == 0 && sl.w == w && sl.h == h &&
-            sl.x + w <= kW && sl.y + h <= kH) {
-          // pode haver outro free igual: qualquer um serve, mas
-          // precisa ser um que nao foi o resto recem-criado com
-          // dims coincidentes -- ambos sao area livre valida.
-          sl.key = key; sl.uploaded = false;
-          sl.last_use = ++clock;
-          return &sl;
-        }
-    }
-    // rt10: transacional -- falha nao destroi a shelf atual
-    // (antes avancava shelf_y e alloc pequeno posterior que
-    // cabia passava a falhar, forcando evict/reset).
-    int x = shelf_x, y = shelf_y, sh = shelf_h;
-    if (x + w > kW) { y += sh; x = 0; sh = 0; }
-    if (y + h > kH) return nullptr;
-    Slot sl; sl.key = key; sl.x = x; sl.y = y;
-    sl.w = w; sl.h = h; sl.last_use = ++clock;
-    shelf_x = x + w;
-    shelf_y = y;
-    shelf_h = std::max(sh, h);
-    slots.push_back(sl);
-    return &slots.back();
+    if (best == slots.size()) return nullptr;
+    const int bx = slots[best].x, by = slots[best].y;
+    split_rest(slots[best], w, h);
+    Slot& sl = slots[best];
+    (void)bx; (void)by;
+    sl.key = key; sl.uploaded = false; sl.last_use = ++clock;
+    return &sl;
   }
-  // rt9: sem espaco na shelf, reusa o slot LRU que cabe e nao
-  // esta protegido (pend do agregado / chave corrente) em vez
-  // de resetar o atlas inteiro -- reset invalidava TODAS as
-  // residentes e o working set re-subia a cada ~144 uploads
-  // (log tf5o resets=294). Slot reusado nasce nao-subido; a
-  // chave evictada re-sobe sob demanda se voltar (nunca bind
-  // de textura velha: find() nao acha a chave evictada).
   Slot* alloc_evict(uint64_t key, int w, int h,
                     const std::vector<uint64_t>& protect) {
+    if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
     if (Slot* sl = alloc(key, w, h)) return sl;
-    // rt14: fragmentos livres adjacentes podem caber juntos.
     coalesce_free();
     if (Slot* sl = alloc(key, w, h)) return sl;
-    // rt14 best-fit com teto: entre slots que cabem sem
-    // desperdicio grande (area <= 2x o pedido), o mais antigo;
-    // senao o LRU puro. LRU puro evictava slot enorme p/ crop
-    // pequeno e o resto virava fragmento (splits ssnl).
     const int64_t need = int64_t(w) * h;
-    Slot* best = nullptr;
-    Slot* lru = nullptr;
+    Slot* best = nullptr; Slot* lru = nullptr;
     bool any_fit = false;
     for (Slot& sl : slots) {
       if (sl.key == 0 || sl.w < w || sl.h < h) continue;
@@ -1722,48 +1689,22 @@ struct GpuTexAtlasT {
       if (prot) continue;
       if (!lru || sl.last_use < lru->last_use) lru = &sl;
       if (int64_t(sl.w) * sl.h <= 2 * need &&
-          (!best || sl.last_use < best->last_use))
-        best = &sl;
+          (!best || sl.last_use < best->last_use)) best = &sl;
     }
     if (!best) best = lru;
     if (!best) {
-      if (any_fit) ++fail_protected;
-      else ++fail_no_fit;
+      if (any_fit) ++fail_protected; else ++fail_no_fit;
       return nullptr;
     }
-    // rt11: split do resto (rt10 mantinha a pegada inteira e o
-    // slot grande ficava preso a crop pequeno; shelf fragmentava
-    // ate reset). Resto vira free slot reusavel; upload cobre o
-    // crop novo na origem do slot.
-    const int bx = best->x, by = best->y;
-    split_rest(*best, w, h);
+    best->key = 0; best->uploaded = false;
     ++evictions;
-    for (Slot& sl : slots)
-      if (sl.x == bx && sl.y == by && sl.w == w && sl.h == h &&
-          sl.key != key) {
-        sl.key = key;
-        sl.uploaded = false; sl.last_use = ++clock;
-        return &sl;
-      }
-    return nullptr;  // inalcancavel: split mantem o slot origem
+    coalesce_free();
+    return alloc(key, w, h);
   }
-  // rt15: evict de VARIOS slots. alloc_evict so reusava um
-  // slot >= crop; fragmentado em L (split resto direita+abaixo
-  // nao coalesce) ele desistia com area evictavel de sobra e o
-  // sink resetava o atlas inteiro (dn1d: fail_nofit=146).
-  // Aqui: alloc_evict normal primeiro; se falhar, libera a
-  // vitima LRU nao-protegida mais antiga (key=0), coalesce e
-  // tenta de novo, ate caber ou acabarem as vitimas. Cada
-  // iteracao libera um slot vivo => termina. Protegido nunca
-  // e liberado. Sem vitima e tudo livre (vaos de shelf nao
-  // representados): limpa a shelf vazia e aloca -- nada
-  // residente se perde. Crop <= atlas + protecao vazia =>
-  // sempre aloca. Pior caso evicta o que o reset evictaria,
-  // preservando protegidos e o uploaded dos sobreviventes.
   Slot* alloc_evict_multi(uint64_t key, int w, int h,
                           const std::vector<uint64_t>& protect,
                           uint64_t victim_budget = ~0ull) {
-    if (w > kW || h > kH) return nullptr;
+    if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
     if (Slot* sl = alloc_evict(key, w, h, protect)) return sl;
     ++multi_calls;
     uint64_t victims = 0;
@@ -1779,31 +1720,23 @@ struct GpuTexAtlasT {
         bool prot = false;
         for (uint64_t k : protect) prot = prot || sl.key == k;
         if (prot) continue;
-        if (!victim || sl.last_use < victim->last_use)
-          victim = &sl;
+        if (!victim || sl.last_use < victim->last_use) victim = &sl;
       }
       if (!victim || victims >= victim_budget) break;
-      victim->key = 0;
-      victim->uploaded = false;
-      ++victims;
-      ++multi_victims;
-      ++evictions;
+      victim->key = 0; victim->uploaded = false;
+      ++victims; ++multi_victims; ++evictions;
     }
     multi_max = std::max(multi_max, victims);
     bool any_live = false;
     for (const Slot& sl : slots) any_live = any_live || sl.key != 0;
-    if (!any_live) {
-      reset();
-      return alloc(key, w, h);
-    }
+    if (!any_live) { reset(); return alloc(key, w, h); }
     return nullptr;
   }
   void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
-  bool empty() const { return slots.empty(); }
-  // rt16 telemetria de ocupacao (O(slots), so no format_stats):
-  // slots/px vivos, px em free slots, maior free slot (cabe
-  // crop de ate esse tamanho sem evict) e px nao representados
-  // (vaos de shelf + cauda: total - vivos - free).
+  bool empty() const {
+    for (const Slot& sl : slots) if (sl.key != 0) return false;
+    return true;
+  }
   struct Occupancy {
     uint64_t live_slots = 0, live_px = 0, free_px = 0;
     uint64_t largest_free_px = 0, unrepresented_px = 0;

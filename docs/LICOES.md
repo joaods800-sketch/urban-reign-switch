@@ -1833,3 +1833,38 @@ strings rt16 no ELF. Eden nao rodado (MemAvailable ~0,4-1GB
 < 4,5GB). NRO entrega-jogo/urban-gpu-rt16.nro sha256
 62352322710a0dbaa9871bb414024e40d7bfd67f8437e16990d30bc15a7d37ad
 (90791992 B), substitui o 52f249f3, NAO entregue ao Joao.
+
+## rt17 (24/12/2026) — log rhv4: medir/hipotese/delta/validar (visao GPT)
+
+Log rhv4 rt16b present 33/250/251 direct 166, clock
+1581/460/1600. Janela comparavel 180 presents desde inicio
+direct: 143,1ms/present vs rt15 149,7 (-4,4%), direct ~78%,
+submit_prims/p igual (cena mesma). rt16 cumpriu textura
+(tex_up 44,9->22,0/p, mat 17,5->12,1ms/p) mas replay
+348->507/p, refuse_small 7->185 prims/p, refuse_mat
+198->1037 prims/p: ganho trocou de bolso. Sink contabiliza
+~1/3 do frame; ~90ms/p do GS worker invisiveis
+(plan/add_plan/barrier/refuse/direct sem timer).
+Atlas rhv4: vivo 51%, free 13%, NAO REPRESENTADO 35%
+(vaos de shelf), snapshots free=0 evictando vivo;
+evict~tex_up, decode acerta 95,6% -- residencia, nao decode.
+
+Hipotese verificavel: fragmentacao shelf + fatia invisivel
+sao o teto; delta minimo sem tocar shader/HUD/fallback:
+1. Atlas guillotine/free-rect best-fit, split sempre
+   representado, invariante live+free==total.
+2. Timers inclusivos por batch plan/add/refuse/barrier/
+   direct (aninhados, dupla contagem declarada) +
+   histograma refuse_small + censo imagens/variantes
+   (imagem+params) p/ decidir cache-imagem vs paleta-shader
+   e threshold small com dado.
+Revisao independente BLOQUEOU 1a versao: sentinel best-fit
+(score negativo de exact-fit anulava best-fit); corrigido
+INT64_MAX + teste exact-fit + censo com break/params_key.
+Host -O1 sink_plan/classifier/gif rc0 golden D1195719;
+ASan+UBSan sink_plan rc0. Eden nao rodado.
+Gate proximo log (mesmo clock/cena, janela 180 desde
+direct, tela manda): tex_up/p<10, evict/multi/retry ~0,
+unrepresented=0, rt17_us somando a fatia invisivel,
+ms/present caindo >=15 sem replay subir, direct>=78%,
+HUD 100%, barra segmentada, zero artefato.

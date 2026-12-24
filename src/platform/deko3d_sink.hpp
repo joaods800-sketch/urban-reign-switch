@@ -164,6 +164,22 @@ struct Deko3dSinkStats {
   uint64_t rt16_fb_refuse_psm = 0;  // frame_psm | tex_psm<<8
   int64_t rt16_fb_refuse_bbox[4] = {};
   int64_t rt16_fb_refuse_crop[4] = {};
+  // rt17 (log rhv4 + visao GPT medir/hipotese/delta/validar):
+  // timers inclusivos por batch das fatias antes invisiveis
+  // (~90ms/present fora do sink contabilizado). Aninhados:
+  // add inclui flush/mat aninhados; refuse inclui mat; NAO
+  // somar com submit_us/mat_us (dupla contagem declarada).
+  uint64_t rt17_plan_us = 0, rt17_add_us = 0;
+  uint64_t rt17_refuse_us = 0, rt17_barrier_us = 0;
+  uint64_t rt17_direct_us = 0;
+  uint64_t rt17_plan_n = 0, rt17_add_n = 0;
+  // Histograma refuse_small por prims do batch (1,2-3,4-7,8+):
+  // decide threshold com dado, nao chute (rhv4 185 prims/p).
+  uint64_t rt17_small_hist[4] = {};
+  // Censo p/ proximo delta: imagens distintas e variantes
+  // (imagem+CLUT) vistas na sessao -- decide cache-por-imagem
+  // vs paleta-no-shader sem chute.
+  uint64_t rt17_img_distinct = 0, rt17_img_clut_distinct = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

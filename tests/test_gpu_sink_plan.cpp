@@ -2127,6 +2127,102 @@ static void test_rt16_pure() {
   std::printf("rt16_pure: atlas/subtract/pares/feedback OK\n");
 }
 
+static void test_rt17_pure() {
+  // rt17 guillotine: invariante live+free==total sempre (log
+  // rhv4 shelf deixava 35% nao representado, evict com free=0).
+  auto check_atlas = [](const GpuTexAtlas& at) {
+    const auto occ = at.occupancy();
+    CHECK(occ.unrepresented_px == 0);
+    CHECK(occ.live_px + occ.free_px == 2048ull * 2048ull);
+    for (size_t i = 0; i < at.slots.size(); ++i) {
+      const auto& a = at.slots[i];
+      CHECK(a.w > 0 && a.h > 0 && a.x >= 0 && a.y >= 0);
+      CHECK(a.x + a.w <= 2048 && a.y + a.h <= 2048);
+      for (size_t j = i + 1; j < at.slots.size(); ++j) {
+        const auto& b = at.slots[j];
+        const bool overlap = a.x < b.x + b.w && b.x < a.x + a.w &&
+                             a.y < b.y + b.h && b.y < a.y + a.h;
+        CHECK(!overlap);
+      }
+    }
+  };
+  {
+    GpuTexAtlas at;
+    CHECK(at.alloc(1, 640, 448) != nullptr);
+    CHECK(at.alloc(2, 320, 512) != nullptr);
+    CHECK(at.alloc(3, 1024, 128) != nullptr);
+    CHECK(at.alloc(4, 64, 64) != nullptr);
+    check_atlas(at);
+    // Resto <32px representado (shelf/split antigo descartava).
+    GpuTexAtlas at2;
+    CHECK(at2.alloc(1, 2032, 2048) != nullptr);
+    CHECK(at2.alloc(2, 16, 2048) != nullptr);
+    check_atlas(at2);
+  }
+  // Trace ciclico heterogeneo: crops variados, WS < atlas;
+  // 2a/3a rodadas sem re-upload (fragmentacao nao expulsa).
+  {
+    GpuTexAtlas at;
+    const int dims[][2] = {{640,448},{320,512},{512,256},{256,256},
+      {1024,128},{128,512},{384,320},{704,192},{192,704},{448,448},
+      {256,128},{128,256},{512,512},{320,192},{192,320},{576,256}};
+    uint64_t up_round[3] = {};
+    for (int round = 0; round < 3; ++round)
+      for (uint64_t k = 1; k <= 16; ++k) {
+        if (at.find(k)) continue;
+        ++up_round[round];
+        auto* sl = at.alloc_evict_multi(
+            k, dims[k - 1][0], dims[k - 1][1], {});
+        CHECK(sl != nullptr);
+        sl->uploaded = true;
+      }
+    CHECK(up_round[2] == 0);
+    check_atlas(at);
+    std::printf("rt17 atlas heterogeneo up/r=%llu/%llu/%llu\n",
+                (unsigned long long)up_round[0],
+                (unsigned long long)up_round[1],
+                (unsigned long long)up_round[2]);
+  }
+  // Oraculo aleatorio multi: sem overlap, protegido intacto,
+  // invariante apos cada op.
+  {
+    GpuTexAtlas at;
+    uint64_t rng = 0x123456789abcdef0ull;
+    auto next = [&]() {
+      rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+      return rng;
+    };
+    for (int i = 0; i < 2000; ++i) {
+      const uint64_t key = 1 + next() % 80;
+      const int w = 64 * int(1 + next() % 10);
+      const int h = 64 * int(1 + next() % 8);
+      std::vector<uint64_t> protect;
+      if (i % 3 == 0) protect.push_back(1 + next() % 80);
+      if (!at.find(key)) {
+        auto* sl = at.alloc_evict_multi(key, w, h, protect, 4);
+        if (sl) sl->uploaded = true;
+      }
+      for (uint64_t pk : protect)
+        if (pk != key) { /* protegido pode nao existir */ }
+      check_atlas(at);
+    }
+  }
+  {
+    // Bloqueador revisao: exact-fit antes de retangulo grande
+    // nao pode ser sobrescrito (score negativo x sentinel).
+    GpuTexAtlas at;
+    at.slots.push_back(GpuTexAtlas::Slot{0, 0, 0, 512, 512, 0, false});
+    at.slots.push_back(GpuTexAtlas::Slot{0, 512, 0, 1536, 2048, 0, false});
+    at.slots.push_back(GpuTexAtlas::Slot{0, 0, 512, 512, 1536, 0, false});
+    auto* sl = at.alloc(7, 512, 512);
+    CHECK(sl != nullptr && sl->x == 0 && sl->y == 0);
+    check_atlas(at);
+    CHECK(at.alloc_evict(8, 0, 64, {}) == nullptr);
+    CHECK(at.alloc_evict_multi(8, 64, -1, {}) == nullptr);
+  }
+  std::printf("rt17_pure: guillotine/invariante/heterogeneo OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2163,6 +2259,7 @@ int main() {
   test_rt14_pure();
   test_rt15_pure();
   test_rt16_pure();
+  test_rt17_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

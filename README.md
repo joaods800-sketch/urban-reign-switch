@@ -10,8 +10,19 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt16b NAO entregue; rt15 testada log 57kd)
+## Estado em 24/12/2026 (snapshot rt17 NAO entregue; rt16b testada log rhv4)
 
+- **rt17 (este snapshot be7eb01 local, NAO entregue)**:
+  log rhv4 rt16b 33/250/251 direct 166; janela 180 presents
+  143,1ms/p vs rt15 149,7, direct ~78%, replay +46%,
+  refuse_small 185 prims/p, atlas 35% nao representado
+  (shelf), ~90ms/p invisiveis. Delta: atlas guillotine/
+  free-rect best-fit invariante live+free==total, timers
+  plan/add/refuse/barrier/direct, histograma small, censo
+  imagens/variantes. Revisao bloqueou sentinel best-fit,
+  corrigido+teste. Host/ASan rc0, golden D1195719.
+  Gate: tex_up/p<10, unrepresented=0, ms/p -15 sem replay
+  subir, HUD 100%, zero artefato, tela manda.
 - **rt15 testada (log 57kd)**: gameplay ~151ms/present
   (1581/460/1600), direct gameplay 78%, resets 306->0,
   inval 192->1, epoch 351->3 — mas WS ciclico ~1,85Mpx/p

@@ -15,6 +15,15 @@ namespace {
 using namespace ur::gs;
 using Clock = std::chrono::steady_clock;
 
+struct Rt17Timer {
+  uint64_t* dst; Clock::time_point t0;
+  explicit Rt17Timer(uint64_t* d) : dst(d), t0(Clock::now()) {}
+  ~Rt17Timer() {
+    *dst += uint64_t(std::chrono::duration_cast<
+                     std::chrono::microseconds>(Clock::now() - t0)
+                         .count());
+  }
+};
 uint64_t us_since(Clock::time_point t0) {
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                       Clock::now() - t0)
@@ -203,6 +212,7 @@ struct Deko3dSink::Impl {
     uint64_t last_use = 0;
   };
   std::vector<TexEntry> tex_cache;
+  std::vector<uint64_t> rt17_img_keys, rt17_img_clut_keys;
   size_t tex_cache_px = 0;  // soma pixels (teto de bytes rt14)
   uint64_t tex_clock = 0;
   uint64_t tex_cache_hits = 0;
@@ -919,7 +929,9 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt16_atlas=%llu/%llu/%llu/%llu rt16_chunk=%llu "
       "rt16_sub=%llu/%llu rt16_fbskip=%llu "
       "rt16_submit_us=%llu/%llu/%llu "
-      "rt16_fbref=%llu/%llu/0x%llx/%lld,%lld,%lld,%lld/%lld,%lld,%lld,%lld",
+      "rt16_fbref=%llu/%llu/0x%llx/%lld,%lld,%lld,%lld/%lld,%lld,%lld,%lld "
+      "rt17_us=%llu/%llu/%llu/%llu/%llu rt17_n=%llu/%llu "
+      "rt17_small=%llu/%llu/%llu/%llu rt17_img=%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1083,7 +1095,20 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (long long)s.rt16_fb_refuse_crop[0],
       (long long)s.rt16_fb_refuse_crop[1],
       (long long)s.rt16_fb_refuse_crop[2],
-      (long long)s.rt16_fb_refuse_crop[3]);
+      (long long)s.rt16_fb_refuse_crop[3],
+      (unsigned long long)s.rt17_plan_us,
+      (unsigned long long)s.rt17_add_us,
+      (unsigned long long)s.rt17_refuse_us,
+      (unsigned long long)s.rt17_barrier_us,
+      (unsigned long long)s.rt17_direct_us,
+      (unsigned long long)s.rt17_plan_n,
+      (unsigned long long)s.rt17_add_n,
+      (unsigned long long)s.rt17_small_hist[0],
+      (unsigned long long)s.rt17_small_hist[1],
+      (unsigned long long)s.rt17_small_hist[2],
+      (unsigned long long)s.rt17_small_hist[3],
+      (unsigned long long)s.rt17_img_distinct,
+      (unsigned long long)s.rt17_img_clut_distinct);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1355,8 +1380,11 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   const int other = epochs_ > 1 ? 1 - active_ : active_;
   const bool other_ok = epochs_ > 1 && key_match(other);
   if (!key_ok && !other_ok && dirty_batches_total() == 0 &&
-      !gpu_plan_worth_gpu(plan, useful_px))
+      !gpu_plan_worth_gpu(plan, useful_px)) {
+    const size_t nn = plan.tris.size();
+    ++stats.rt17_small_hist[nn <= 1 ? 0 : nn <= 3 ? 1 : nn <= 7 ? 2 : 3];
     return GpuSinkRefusal::SmallBatch;
+  }
   if (!key_ok) {
     ++stats.key_changes;
     if (!pend_segs.empty() && !flush_aggregate())
@@ -1429,10 +1457,10 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   // Caps do agregado: tris/segmentos (textura nao flush mais:
   // atlas multi-textura). Flush nao espera fence nem materializa.
   uint64_t tkey = 0;
+  uint64_t params_key = 0;  // rt17 censo (escopo)
   int tex_slot_x = 0, tex_slot_y = 0;
   if (plan.texture.present) {
-    const uint64_t params_key =
-        tex_key_of(plan, clut, vram.data(), false);
+    params_key = tex_key_of(plan, clut, vram.data(), false);
     bool memo_hit = false;
     for (const TexKeyMemo& m : tex_key_memo)
       if (m.params == params_key && memo_still_valid(m)) {
@@ -1454,6 +1482,30 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       if (tex_key_memo.size() > 128)
         tex_key_memo.erase(tex_key_memo.begin(),
                            tex_key_memo.begin() + 64);
+    }
+  }
+  if (plan.texture.present) {
+    const auto& tx = plan.texture;
+    uint64_t ik = 1469598103934665603ull;
+    auto mix17 = [&ik](uint64_t v) {
+      ik ^= v; ik *= 1099511628211ull;
+    };
+    mix17(tx.tex0.tbp0); mix17(tx.tex0.tbw); mix17(tx.tex0.psm);
+    mix17(tx.tex0.tw); mix17(tx.tex0.th);
+    bool seen = false;
+    for (uint64_t k : rt17_img_keys) if (k == ik) { seen = true; break; }
+    if (!seen && rt17_img_keys.size() < 4096) {
+      rt17_img_keys.push_back(ik);
+      stats.rt17_img_distinct = rt17_img_keys.size();
+    }
+    // Variante = imagem+params (crop/CLUT, sem conteudo):
+    // params_key ja e tex_key_of(with_content=false).
+    const uint64_t ck = ik ^ (params_key + 0x9E3779B97F4A7C15ull);
+    seen = false;
+    for (uint64_t k : rt17_img_clut_keys) if (k == ck) { seen = true; break; }
+    if (!seen && rt17_img_clut_keys.size() < 8192) {
+      rt17_img_clut_keys.push_back(ck);
+      stats.rt17_img_clut_distinct = rt17_img_clut_keys.size();
     }
   }
   if (!pend_segs.empty() &&
@@ -2564,7 +2616,7 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
   // subtrai as paginas escritas do valid dos dois: epoch segue
   // vivo, merge posterior nao sobrescreve o replay.
   gs::GpuDrawPlan plan;
-  auto refuse_fine = [&](gs::GpuSinkRefusal r) {
+  auto refuse_fine_inner = [&](gs::GpuSinkRefusal r) {
     // rt12c [ALTA]: capturar o touch ANTES de limpar e fundir
     // (gpu_refuse_touch_plan): dirty que cruza leitura/escrita
     // do prim CPU/xfer seguinte materializa parcial, escrita
@@ -2679,8 +2731,17 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
                           &cell_ranges);
     return im.refuse(r, batch.prims());
   };
+  auto refuse_fine = [&](gs::GpuSinkRefusal r) {
+    const auto t17 = Clock::now();
+    const bool ok17 = refuse_fine_inner(r);
+    im.stats.rt17_refuse_us += us_since(t17);
+    return ok17;
+  };
+  const auto t17_plan = Clock::now();
   const gs::GpuSinkRefusal gate =
       gs::gpu_plan_from_batch_gated(batch, plan);
+  im.stats.rt17_plan_us += us_since(t17_plan);
+  ++im.stats.rt17_plan_n;
   if (gate == gs::GpuSinkRefusal::BboxOutsideFb ||
       gate == gs::GpuSinkRefusal::Empty) {
     // Nada deste batch, mas barreira real ainda materializa o
@@ -2694,7 +2755,10 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
     for (int i = 0; i < 512; ++i) snapshot.e[i] = plan.clut[i];
     clut = &snapshot;
   }
+  const auto t17_add = Clock::now();
   const gs::GpuSinkRefusal r = im.add_plan(plan, clut);
+  im.stats.rt17_add_us += us_since(t17_add);
+  ++im.stats.rt17_add_n;
   if (r == gs::GpuSinkRefusal::BboxOutsideFb)
     return real ? barrier(reason) : true;
   if (r != gs::GpuSinkRefusal::None) return refuse_fine(r);
@@ -2768,6 +2832,7 @@ int Deko3dSink::dual_c128_ok() const {
 
 bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
   Impl& im = *impl_;
+  Rt17Timer t17_barrier(&im.stats.rt17_barrier_us);
   if (!im.stats.ready) return true;
   if (!gs::gpu_flush_is_real_barrier(reason))
     return !im.stats.dead;  // StateChange/BatchFull: agrega segue
@@ -2844,6 +2909,7 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
                                          uint32_t psm, int w, int h,
                                          void* view_out) {
   Impl& im = *impl_;
+  Rt17Timer t17_direct(&im.stats.rt17_direct_us);
   auto fallback = [&]() { ++im.stats.direct_fallbacks; return false; };
   if (!im.stats.ready || im.stats.dead || !view_out)
     return fallback();
