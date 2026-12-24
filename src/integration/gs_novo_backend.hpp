@@ -57,6 +57,7 @@ class GsNovoBackend final : public GSRasterBackend {
 
   void Initialize(uint8_t*, uint32_t) override {
     core_.reset_stats();  // materializa batch/copia antes de limpar
+    core_.flush_gpu_batch(GpuFlushReason::FlagOff);  // invalida epoch
     vram_.clear(0);
     stats_ = GsNovoBackendStats{};
     raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); cached_present_valid_=false; held_frame_.clear(); held_age_=0;
@@ -74,6 +75,7 @@ class GsNovoBackend final : public GSRasterBackend {
   void Reset() override {
     ++stats_.reset_count;
     core_.reset_stats();
+    core_.flush_gpu_batch(GpuFlushReason::FlagOff);
     vram_.clear(0);
     raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); cached_present_valid_=false; held_frame_.clear(); held_age_=0;
     dirty_ = true;
@@ -249,20 +251,21 @@ class GsNovoBackend final : public GSRasterBackend {
     // epoch e cai aqui p/ materialize+scanout com HUD. Flag
     // gs_gpu_direct_present_off no recomp desliga (callback nulo).
     if (direct_present_cb_ && core_.gpu_sink() &&
-        psm == sw::PSMCT32 && dbx == 0 && dby == 0 &&
-        !core_.pending_copy_valid()) {
+        (psm == sw::PSMCT32 || psm == sw::PSMCT16 ||
+         psm == sw::PSMCT16S) &&
+        dbx == 0 && dby == 0 && !core_.pending_copy_valid()) {
       core_.flush_gpu_batch(GpuFlushReason::StateChange);
       alignas(16) unsigned char view_buf[256];
-      if (core_.gpu_sink()->direct_present_prepare(
-              fbp, fbw, int(w), int(h), view_buf) &&
+      if (core_.gpu_sink()->direct_present_prepare2(
+              fbp, fbw, psm, int(w), int(h), view_buf) &&
           direct_present_cb_(view_buf, w, h)) {
         dirty_ = false;
         if (stats_.present_count <= 3 ||
             (stats_.present_count % 300u) == 0) {
           char dl[512];
           std::snprintf(dl, sizeof(dl),
-            "GS-DIRECT present=%llu fbp=%u fbw=%u w=%u h=%u div=%llu submit_prims=%llu replay=%llu\n",
-            (unsigned long long)stats_.present_count, fbp, fbw, w, h,
+            "GS-DIRECT rt8 present=%llu fbp=%u fbw=%u psm=%u w=%u h=%u div=%llu submit_prims=%llu replay=%llu\n",
+            (unsigned long long)stats_.present_count, fbp, fbw, psm, w, h,
             (unsigned long long)core_.stats().gpu_diverted_tris,
             (unsigned long long)core_.stats().gpu_submit_tier_prims[3],
             (unsigned long long)core_.stats().gpu_fallback_tris);
@@ -605,7 +608,7 @@ class GsNovoBackend final : public GSRasterBackend {
         { // P0 encaminhamento: family/eligible/diverted/submit/
           // replay por tier, sempre (survey OFF nao zera mais).
           char fwl[1024]; std::snprintf(fwl,sizeof(fwl),
-            "GS-FWD present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu\n",
+            "GS-FWD rt8 present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu\n",
             (unsigned long long)stats_.present_count,
             (unsigned long long)gs2.gpu_family_prims[0],
             (unsigned long long)gs2.gpu_family_prims[1],
@@ -911,7 +914,9 @@ class GsNovoBackend final : public GSRasterBackend {
   }
 
   void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override {
-    core_.flush_gpu_batch(GpuFlushReason::Materialize);  // ordem
+    // Escrita externa: materializa e INVALIDA epoch (keep
+    // deixaria valid stale sobre o pixel escrito, rt8).
+    core_.flush_gpu_batch(GpuFlushReason::FlagOff);
     ++stats_.write_vram_calls;
     core_.invalidate_dedup();
     const uint32_t eff_psm = sw::psm_known(psm) ? psm : sw::PSMCT32;

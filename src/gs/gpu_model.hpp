@@ -63,23 +63,32 @@ class GpuModelSink final : public GpuDrawSink {
     // Feedback auto-cruzado: decode snapshot != amostra CPU
     // prim a prim; recusa p/ replay (mesma regra do sink).
     if (b.st.tme && (!b.tris.empty() || !b.sprites.empty())) {
-      GpuTextureUpload t;
-      t.present = true;
-      t.tex0.tbp0 = uint16_t(b.st.tex_tbp0);
-      t.tex0.tbw = uint16_t(std::max<uint32_t>(1, b.st.tex_tbw));
-      t.tex0.psm = uint8_t(b.st.tex_psm);
-      t.tex0.tw = uint8_t(b.st.tex_tw); t.tex0.th = uint8_t(b.st.tex_th);
+      // Footprint do crop amostrado (plano gated), nao textura
+      // inteira; paginas do bbox com altura do PSM dono (rt8:
+      // CT16/Z16 pagina 64x64, o >>5 antigo errava a pagina).
+      GpuDrawPlan plan;
+      if (gpu_plan_from_batch_gated(b, plan) != GpuSinkRefusal::None &&
+          !plan.texture.present) {
+        ++refused;
+        return false;
+      }
       uint32_t lo, hi;
-      gpu_tex_footprint_pages(t, lo, hi);
+      gpu_tex_footprint_pages(plan.texture, lo, hi);
       const uint32_t fbw = std::max<uint32_t>(1, b.fbw);
-      auto page_of = [&](uint32_t base, int32_t x, int32_t y) {
-        return base + uint32_t(std::max(0, y) >> 5) * fbw +
+      auto page_of = [&](uint32_t base, uint32_t psm, int32_t x,
+                         int32_t y) {
+        const int ph = (psm == sw::PSMCT16 || psm == sw::PSMCT16S ||
+                        psm == sw::PSMZ16 || psm == sw::PSMZ16S)
+                           ? 64 : 32;
+        return base + uint32_t(std::max(0, y) / ph) * fbw +
                uint32_t(std::max(0, x) >> 6);
       };
-      const uint32_t fb_lo = page_of(b.fbp, b.bx0, b.by0);
-      const uint32_t fb_hi = page_of(b.fbp, b.bx1 - 1, b.by1 - 1) + 1;
-      const uint32_t z_lo = page_of(b.zbp, b.bx0, b.by0);
-      const uint32_t z_hi = page_of(b.zbp, b.bx1 - 1, b.by1 - 1) + 1;
+      const uint32_t fb_lo = page_of(b.fbp, b.st.frame_psm, b.bx0, b.by0);
+      const uint32_t fb_hi =
+          page_of(b.fbp, b.st.frame_psm, b.bx1 - 1, b.by1 - 1) + 1;
+      const uint32_t z_lo = page_of(b.zbp, b.zpsm, b.bx0, b.by0);
+      const uint32_t z_hi =
+          page_of(b.zbp, b.zpsm, b.bx1 - 1, b.by1 - 1) + 1;
       if ((lo < fb_hi && fb_lo < hi) || (lo < z_hi && z_lo < hi)) {
         ++refused;
         return false;
@@ -154,12 +163,13 @@ class GpuModelSink final : public GpuDrawSink {
         atest.enabled = true;
         atest.func = static_cast<AlphaTestFunc>(g.atest_func & 7u);
         atest.ref = uint8_t(g.atest_ref);
-        atest.fail_action = AlphaFailAction::Keep;  // tiers: so Keep
+        atest.fail_action = static_cast<AlphaFailAction>(
+            (g.test_reg >> 12) & 3u);  // dual-pass no sink (rt8)
       }
       return GsPixelPipe<DirtySink, OffsetDepth>{
           sink, dep, atest, g.abe, g.alpha_reg, b.st.pabe,
           b.st.colclamp, g.ztest, g.zwrite,
-          static_cast<DepthFunc>(g.zfunc & 3u), 0,
+          static_cast<DepthFunc>(g.zfunc & 3u), b.st.fbmsk,
           zmax_for_zpsm(b.zpsm)};
     };
     bool any_zwrite = b.zwrite;

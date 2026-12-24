@@ -334,36 +334,78 @@ class GsCore {
     if (gpu_sink_) gpu_sink_->set_barrier_touch(ranges);
     flush_gpu_batch(reason);
   }
+  void flush_gpu_batch_touch2(
+      GpuFlushReason reason,
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges) {
+    if (gpu_sink_)
+      gpu_sink_->set_barrier_touch2(write_ranges, read_ranges);
+    flush_gpu_batch(reason);
+  }
+  // Paginas [lo,hi) de um retangulo (x,y,w,h) num buffer psm/bw
+  // (base em paginas). Geometria por PSM (B3: y>>5 p/ todo PSM
+  // errava CT16/Z16 e o dsay do xfer sumia do range).
+  static std::pair<uint32_t, uint32_t> rect_pages(
+      uint32_t base_pages, uint32_t bw, uint32_t psm, int32_t x,
+      int32_t y, int32_t w, int32_t h) {
+    uint32_t page_w = 64, page_h = 32, stride = std::max(1u, bw);
+    if (psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max(1u, bw >> 1); }
+    else if (psm == sw::PSMT4) { page_w = 128; page_h = 128; stride = std::max(1u, bw >> 1); }
+    else if (psm == sw::PSMCT16 || psm == sw::PSMCT16S ||
+             psm == sw::PSMZ16 || psm == sw::PSMZ16S) page_h = 64;
+    const int32_t x0 = std::max(0, x), y0 = std::max(0, y);
+    const int32_t x1 = std::max(x0 + 1, x + w);
+    const int32_t y1 = std::max(y0 + 1, y + h);
+    return {base_pages + uint32_t(y0) / page_h * stride +
+                uint32_t(x0) / page_w,
+            base_pages + uint32_t(y1 - 1) / page_h * stride +
+                uint32_t(x1 - 1) / page_w + 1u};
+  }
   // Prim CPU: touch so importa com batch pendente ou epoch dirty;
   // sem isso nao calcula nem aloca (rt5 alocava vector por prim
   // CPU no caminho quente -- fps caiu no log 5dyj).
   void flush_gpu_batch_cpu_prim(int nv) {
     if (gpu_sink_ &&
-        (!gpu_batch_.empty() || gpu_sink_->resident_dirty()))
-      gpu_sink_->set_barrier_touch(cpu_prim_touch(nv));
+        (!gpu_batch_.empty() || gpu_sink_->resident_dirty())) {
+      std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
+      cpu_prim_touch(nv, wr, rd);
+      gpu_sink_->set_barrier_touch2(wr, rd);
+    }
     flush_gpu_batch(GpuFlushReason::CpuPrim);
   }
-  std::vector<std::pair<uint32_t, uint32_t>> cpu_prim_touch(int nv) {
+  void cpu_prim_touch(
+      int nv, std::vector<std::pair<uint32_t, uint32_t>>& write_out,
+      std::vector<std::pair<uint32_t, uint32_t>>& read_out) {
     const int c = ctx();
-    std::vector<std::pair<uint32_t, uint32_t>> out;
     int32_t bx0, by0, bx1, by1;
     prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
     const uint32_t fbw = std::max<uint32_t>(1, fbw_[c]);
-    auto bbox_pages = [&](uint32_t base) {
-      const int32_t x0 = std::max(0, bx0), y0 = std::max(0, by0);
-      const int32_t x1 = std::max(x0 + 1, bx1), y1 = std::max(y0 + 1, by1);
-      out.emplace_back(base + uint32_t(y0 >> 5) * fbw + uint32_t(x0 >> 6),
-                       base + uint32_t((y1 - 1) >> 5) * fbw +
-                           uint32_t((x1 - 1) >> 6) + 1);
-    };
-    bbox_pages(fbp_[c]);
-    bbox_pages(zbp_[c]);
+    write_out.push_back(rect_pages(fbp_[c], fbw, psm_[c], bx0, by0,
+                                   bx1 - bx0, by1 - by0));
+    write_out.push_back(rect_pages(zbp_[c], fbw, zpsm_[c], bx0, by0,
+                                   bx1 - bx0, by1 - by0));
     if ((prim_ >> 4) & 1u) {  // footprint amostrado (leitura)
-      const uint32_t lo = tex0_[c].tbp0 / 32u;
-      const uint32_t rows = (tex0_[c].height() + 31u) / 32u;
-      out.emplace_back(lo, lo + std::max<uint32_t>(1, tex0_[c].tbw) * rows + 1);
+      int u_lo = vq_[0].u16 >> 16, u_hi = u_lo;
+      int v_lo = vq_[0].v16 >> 16, v_hi = v_lo;
+      for (int i = 1; i < nv; ++i) {
+        u_lo = std::min(u_lo, vq_[i].u16 >> 16);
+        u_hi = std::max(u_hi, vq_[i].u16 >> 16);
+        v_lo = std::min(v_lo, vq_[i].v16 >> 16);
+        v_hi = std::max(v_hi, vq_[i].v16 >> 16);
+      }
+      int su_lo, su_hi, sv_lo, sv_hi;
+      sampled_interval(u_lo, u_hi + 1, int(clamp_[c] & 3u),
+                       int((clamp_[c] >> 4) & 0x3FFu),
+                       int((clamp_[c] >> 14) & 0x3FFu),
+                       int(tex0_[c].width()), su_lo, su_hi);
+      sampled_interval(v_lo, v_hi + 1, int((clamp_[c] >> 2) & 3u),
+                       int((clamp_[c] >> 24) & 0x3FFu),
+                       int((clamp_[c] >> 34) & 0x3FFu),
+                       int(tex0_[c].height()), sv_lo, sv_hi);
+      read_out.push_back(rect_pages(
+          tex0_[c].tbp0 / 32u, std::max<uint16_t>(1, tex0_[c].tbw),
+          tex0_[c].psm, su_lo, sv_lo, su_hi - su_lo, sv_hi - sv_lo));
     }
-    return out;
   }
   void set_pal_slots(int n) { pal_slots_ = n < 1 ? 1 : n > 64 ? 64 : n; }
   bool sprite_fast_enabled() const { return sprite_fast_enabled_; }
@@ -611,13 +653,14 @@ class GsCore {
           psm_n == sw::PSMT4 || psm_n == sw::PSMT4HL || psm_n == sw::PSMT4HH;
       const uint32_t fb1 = gpu_batch_.fbp + gpu_batch_.fbw * 16u;
       const uint32_t z1 = gpu_batch_.zbp + gpu_batch_.fbw * 16u;
+      // CLUT desalinhado cruza pagina (B3): 256 entradas CT32 a
+      // partir de cbp blocos podem passar da pagina do cbp.
+      const uint32_t cbp_hi = cbp_n + 2u;
       if (indexed_n && cld_n >= 1 && cld_n <= 5 &&
-          ((cbp_n >= gpu_batch_.fbp && cbp_n < fb1) ||
-           (cbp_n >= gpu_batch_.zbp && cbp_n < z1) ||
-           // RT dirty residente sem batch pendente: CLUT leria
-           // VRAM velha se o cbp cruza o dirty (rt7, bug visual).
+          ((cbp_n < fb1 && gpu_batch_.fbp < cbp_hi) ||
+           (cbp_n < z1 && gpu_batch_.zbp < cbp_hi) ||
            (gpu_sink_ && gpu_sink_->resident_dirty() &&
-            gpu_sink_->resident_overlaps(cbp_n, cbp_n + 1u))))
+            gpu_sink_->resident_overlaps(cbp_n, cbp_hi))))
         flush_gpu_batch(GpuFlushReason::Materialize);
     }
     if (pending_valid_ && (a == R_TEX0_1 || a == R_TEX0_2 ||
@@ -877,16 +920,31 @@ class GsCore {
   }
 
   void xfer_begin(uint32_t dir) {
-    {  // paginas src/dst do xfer: disjunto do epoch = sem readback
+    {  // paginas src(le)/dst(escreve) do xfer, retangulo exato
+      // com ssax/ssay/dsax/dsay e geometria do PSM (B3 rt8).
       const uint32_t sbp = static_cast<uint32_t>(bb_ & 0x3FFFu);
       const uint32_t sbw = std::max<uint32_t>(1u, static_cast<uint32_t>((bb_ >> 16) & 0x3Fu));
+      const uint32_t spsm = static_cast<uint32_t>((bb_ >> 24) & 0x3Fu);
       const uint32_t dbp = static_cast<uint32_t>((bb_ >> 32) & 0x3FFFu);
       const uint32_t dbw = std::max<uint32_t>(1u, static_cast<uint32_t>((bb_ >> 48) & 0x3Fu));
-      const uint32_t rrh = static_cast<uint32_t>((trxreg_ >> 32) & 0xFFFu);
-      const uint32_t rows = (rrh + 31u) / 32u + 1u;
-      flush_gpu_batch_touch(GpuFlushReason::Xfer,
-                            {{sbp / 32u, sbp / 32u + sbw * rows},
-                             {dbp / 32u, dbp / 32u + dbw * rows}});
+      const uint32_t dpsm = static_cast<uint32_t>((bb_ >> 56) & 0x3Fu);
+      const int32_t ssax = int32_t(trxpos_ & 0x7FFu);
+      const int32_t ssay = int32_t((trxpos_ >> 16) & 0x7FFu);
+      const int32_t dsax = int32_t((trxpos_ >> 32) & 0x7FFu);
+      const int32_t dsay = int32_t((trxpos_ >> 48) & 0x7FFu);
+      const int32_t rrw = int32_t(trxreg_ & 0xFFFu);
+      const int32_t rrh = int32_t((trxreg_ >> 32) & 0xFFFu);
+      std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
+      if (dir == 0 || dir == 2)
+        wr.push_back(rect_pages(dbp / 32u, dbw, dpsm, dsax, dsay,
+                                rrw, rrh));
+      if (dir == 2)
+        rd.push_back(rect_pages(sbp / 32u, sbw, spsm, ssax, ssay,
+                                rrw, rrh));
+      if (dir == 1)  // LOCAL->HOST: leitura do src
+        rd.push_back(rect_pages(sbp / 32u, sbw, spsm, ssax, ssay,
+                                rrw, rrh));
+      flush_gpu_batch_touch2(GpuFlushReason::Xfer, wr, rd);
     }
     st_.survey.barrier();
     flush_pending_copy();  // xfer le/escreve VRAM
@@ -966,7 +1024,7 @@ class GsCore {
 
   int ctx() const { return static_cast<int>((prim_ >> 9) & 1); }
 
-  bool supported() {
+  uint32_t supported_mask() const {
     const int c = ctx();
     uint32_t m = 0;
     if ((prim_ >> 4) & 1) {
@@ -997,6 +1055,10 @@ class GsCore {
       m |= U_ABE;
     if ((zte_[c] || !zmsk_[c]) && !z_psm_supported(zpsm_[c])) m |= U_DEPTH;
     if ((test_[c] & 0xFFF80000u) != 0) m |= U_TEST;
+    return m;
+  }
+  bool supported() {
+    const uint32_t m = supported_mask();
     if (m != 0) {
       st_.unsupported_mask |= m;
       st_.last_skip_mask = m;
@@ -1303,6 +1365,8 @@ class GsCore {
     s.bbox_px = prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
     s.bbox_w = std::max(0, bx1 - bx0);
     s.bbox_h = std::max(0, by1 - by0);
+    for (int i = 0; i < nv; ++i)
+      s.z_vmax = std::max(s.z_vmax, vq_[i].z);
     if (((prim_ >> 4) & 1u) && nv > 0) {
       // Feedback: paginas da regiao AMOSTRADA (UV dos vertices +
       // wrap) x paginas FB/Z. A estimativa antiga (textura
@@ -1508,10 +1572,15 @@ class GsCore {
     // (~50ms/materialize, hits=0) pelo que o const_fill CPU
     // faz por pagina em bandas. Contado; chamador segue CPU e
     // o flush CpuPrim materializa o diferido antes (ordem).
-    if (dec.family == GpuFamily::SpriteConst) {
+    if (dec.family == GpuFamily::SpriteConst &&
+        !(gpu_sink_ && gpu_sink_->resident_dirty())) {
+      // Epoch frio: const_fill CPU (rt3). Epoch vivo/dirty: quad
+      // residente sem seed/readback extra (rt8); barreira fina
+      // mantem o epoch entre HUD/clear e o combate.
       if (dec.eligible && !gpu_replaying_) ++st_.gpu_const_sprite_cpu;
       return false;
     }
+    if (supported_mask() != 0) return false;  // B2: CPU pularia
     if (!gpu_divert_gate(dec)) return false;
     const int c = ctx();
     gpu_batch_union_bbox(2);

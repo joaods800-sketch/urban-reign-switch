@@ -76,6 +76,16 @@ struct Deko3dSinkStats {
   uint64_t barrier_skips = 0;    // barreira disjunta: sem readback
   uint64_t direct_presents = 0;  // RT->swapchain sem materializar
   uint64_t direct_fallbacks = 0; // gate recusou: scanout CPU
+  // rt8: 2 epochs, atlas, feedback-aceita, barreira fina, hash.
+  uint64_t epoch2_hits = 0, epoch_evictions = 0;
+  uint64_t feedback_materialized = 0;  // dirty-only: mat+aceita
+  uint64_t barrier_keeps = 0;          // mat keep+subtract valid
+  uint64_t valid_subtract_px = 0;
+  uint64_t atlas_resets = 0, atlas_upload_skips = 0;
+  uint64_t tex_hash_skips = 0, tex_hash_full = 0;
+  uint64_t dual_pass_segs = 0, ct16_blend_segs = 0;
+  uint64_t direct_skip_psm = 0, direct_skip_epoch = 0;
+  uint64_t readback_chunks = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -133,6 +143,13 @@ class Deko3dSink final : public gs::GpuDrawSink {
   bool barrier(gs::GpuFlushReason reason) override;
   void set_barrier_touch(
       const std::vector<std::pair<uint32_t, uint32_t>>& ranges) override;
+  void set_barrier_touch2(
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges)
+      override;
+  bool direct_present_prepare2(uint32_t fbp, uint32_t fbw,
+                               uint32_t psm, int w, int h,
+                               void* view_out) override;
   bool resident_dirty() const override;
   bool resident_overlaps(uint32_t lo, uint32_t hi) const override;
   bool direct_present_prepare(uint32_t fbp, uint32_t fbw, int w, int h,

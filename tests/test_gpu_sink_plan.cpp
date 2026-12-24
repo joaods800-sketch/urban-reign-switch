@@ -182,7 +182,9 @@ static void test_fog_and_validate() {
   CHECK(gpu_plan_validate(q) == GpuSinkRefusal::ZFunc);
   q = p; q.atest_enable = true;
   CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Atest);
-  q = p; q.fbmsk = 0xFF000000u;
+  q = p; q.fbmsk = 0xFF000000u;  // byte-mask: color write mask
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
+  q.fbmsk = 0x0F000000u;  // mascara parcial de bits recusa
   CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Fbmsk);
   q = p; q.abe = true; q.pabe = true;
   q.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
@@ -360,12 +362,14 @@ void test_ports_tricks() {
   p.tris.resize(16);
   CHECK(gpu_plan_worth_gpu(p, 256 * 256));
   CHECK(gpu_plan_worth_gpu(p, 128 * 128));
-  // Tiras const do clear: 20 tris fullscreen, tier2 sem textura.
+  // Const residente (rt8): clear grande vale (core so desvia
+  // com epoch vivo); const miudo segue CPU.
   p.tier = 2;
   p.tris.resize(20);
-  CHECK(!gpu_plan_worth_gpu(p, 640 * 448));
-  p.tris.resize(128);  // nem com muitos tris: const e CPU
-  CHECK(!gpu_plan_worth_gpu(p, 640 * 448));
+  CHECK(gpu_plan_worth_gpu(p, 640 * 448));
+  CHECK(!gpu_plan_worth_gpu(p, 64 * 64));
+  p.tris.resize(128);
+  CHECK(gpu_plan_worth_gpu(p, 640 * 448));
   p.texture.present = true;  // texop com batch grande pode
   CHECK(gpu_plan_worth_gpu(p, 640 * 448));
   // FB/Z alias com zwrite recusa (merge depth clobbera cor);
@@ -514,12 +518,13 @@ static void test_rect_lists() {
   CHECK(gpu_rects_cover(have, GpuRect{0, 0, 100, 448}));
   CHECK(!gpu_rects_cover(have, GpuRect{0, 0, 640, 448}));
   CHECK(gpu_rects_cover(have, GpuRect{}));
-  // Teto: colapsa p/ uniao (correto, so maior).
+  // B1 rt8: NUNCA colapsa p/ uniao (gap nao vira dirty/valid).
   std::vector<GpuRect> many;
   for (int i = 0; i < 200; ++i)
     gpu_rects_add(many, GpuRect{i * 3, 0, i * 3 + 1, 1}, 8);
-  CHECK(many.size() <= 8);
+  CHECK(many.size() == 200);
   CHECK(gpu_rects_cover(many, GpuRect{0, 0, 1, 1}));
+  CHECK(!gpu_rects_cover(many, GpuRect{1, 0, 3, 1}));  // gap
   // Residente por subrects: dirty/valid so nas bboxes, uniao
   // fullscreen nao conta como hit no meio vazio.
   GpuResidentState rt;
@@ -538,6 +543,59 @@ static void test_rect_lists() {
   rt.invalidate();
   CHECK(rt.color_valid_rects.empty() && !rt.key_valid);
   std::printf("rect_lists: seed/merge so nas bboxes OK\n");
+}
+
+static void test_rt8_pure() {
+  // FBMSK byte-mask -> color write mask (R=bit0..A=bit3).
+  CHECK(gpu_fbmsk_byte_mask(0xFF000000u));
+  CHECK(!gpu_fbmsk_byte_mask(0x0F000000u));
+  CHECK(gpu_fbmsk_color_mask(0xFF000000u) == 0x7u);
+  CHECK(gpu_fbmsk_color_mask(0x000000FFu) == 0xEu);
+  CHECK(gpu_fbmsk_color_mask(0) == 0xFu);
+  // Atest invert (dual-pass fail).
+  CHECK(gpu_atest_invert(0) == 1 && gpu_atest_invert(1) == 0);
+  CHECK(gpu_atest_invert(2) == 5 && gpu_atest_invert(5) == 2);
+  CHECK(gpu_atest_invert(3) == 6 && gpu_atest_invert(6) == 3);
+  CHECK(gpu_atest_invert(4) == 7 && gpu_atest_invert(7) == 4);
+  // Rect subtract exato (sem inventar gap).
+  std::vector<GpuRect> v = {GpuRect{0, 0, 128, 64}};
+  gpu_rects_subtract(v, GpuRect{64, 0, 128, 64});
+  CHECK(gpu_rects_area(v) == 64 * 64);
+  CHECK(gpu_rects_cover(v, GpuRect{0, 0, 64, 64}));
+  CHECK(!gpu_rects_cover(v, GpuRect{64, 0, 128, 64}));
+  // Merge adjacente area igual.
+  std::vector<GpuRect> m;
+  gpu_rects_add(m, GpuRect{0, 0, 64, 32});
+  gpu_rects_add(m, GpuRect{64, 0, 128, 32});
+  CHECK(m.size() == 1 && m[0].area() == 128 * 32);
+  // subtract_write_pages: escrita CPU numa pagina CT32 subtrai
+  // so aquela pagina do valid; CT16 pagina 64x64.
+  GpuResidentState rt;
+  rt.begin_epoch(10, 10, 20, 0x31, 0);
+  const GpuRect full{0, 0, 640, 448};
+  rt.note_draw_rects(&full, 1, true, true);
+  rt.after_materialize(true);
+  const int64_t sub = rt.subtract_write_pages({{10, 11}});
+  CHECK(sub == 64 * 32);
+  CHECK(!gpu_rects_cover(rt.color_valid_rects, GpuRect{0, 0, 64, 32}));
+  CHECK(gpu_rects_cover(rt.color_valid_rects, GpuRect{64, 0, 128, 32}));
+  GpuResidentState rt16;
+  rt16.begin_epoch(10, 10, 20, 0x32, 0x02);  // CT16S/Z16S
+  rt16.note_draw_rects(&full, 1, true, true);
+  rt16.after_materialize(true);
+  CHECK(rt16.subtract_write_pages({{10, 11}}) == 64 * 64);
+  // Atlas shelf: slots disjuntos, find, reset, sem espaco.
+  GpuTexAtlas at;
+  auto* a = at.alloc(11, 256, 256);
+  const int ax = a ? a->x : -1, ay = a ? a->y : -1;
+  auto* b = at.alloc(22, 256, 256);
+  CHECK(a && b && (ax != b->x || ay != b->y));
+  CHECK(at.find(11) && at.find(11)->x == ax);
+  CHECK(at.alloc(33, 1024, 1024) == nullptr);  // nao cabe c/ ocupados
+  at.reset();
+  CHECK(at.find(11) == nullptr);
+  CHECK(at.alloc(33, 1024, 1024) != nullptr);
+  std::printf("rt8_pure: fbmsk/atest/subtract/atlas OK\n");
 }
 
 int main() {
@@ -565,6 +623,7 @@ int main() {
     std::printf("tex_content_hash: estavel/muda com fonte OK\n");
   }
   test_resident_rt();
+  test_rt8_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

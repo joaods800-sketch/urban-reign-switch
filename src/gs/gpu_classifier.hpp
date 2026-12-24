@@ -167,6 +167,7 @@ struct GpuPrimState {
   int32_t sc_x0 = 0, sc_y0 = 0, sc_x1 = 0, sc_y1 = 0;  // scissor [x0,x1)
   uint64_t bbox_px = 0;  // bbox clipado no scissor (proxy de custo)
   int32_t bbox_w = 0, bbox_h = 0;
+  uint32_t z_vmax = 0;  // maior Z dos vertices (Z16 exato rt8)
 };
 
 struct GpuDecision {
@@ -272,13 +273,29 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
     const uint32_t bb = uint32_t((s.alpha_reg >> 2) & 3u);
     const uint32_t bc = uint32_t((s.alpha_reg >> 4) & 3u);
     const uint32_t bd = uint32_t((s.alpha_reg >> 6) & 3u);
+    // C=DstAlpha com FRAME CT24: dst da CPU e 0x80 constante
+    // (VramPsmSink get CT24 forca alfa 0x80) = FIX 128 exato.
     const bool dual_ok = (is_tri || is_sprite) && alpha_valid(s.alpha_reg) &&
-                         bc != 1u /*C=DstAlpha*/ && !(ba == 1u && bb != 1u && bd == 1u);
+                         (bc != 1u || s.frame_psm == kGpuPsmCt24) &&
+                         !(ba == 1u && bb != 1u && bd == 1u);
     if (!dual_ok) r |= kRejBlendEq;
   }
   if (abe && (s.pabe || !s.colclamp)) r |= kRejBlendEq;  // CPU pula
-  if (atest && afail != 0) r |= kRejAtestFail;
-  if (s.fbmsk != 0) r |= kRejFbmsk;
+  if (atest && afail != 0) r |= kRejAtestFail;  // dual-pass rt8
+  // FBMSK byte-mask (cada byte 00/FF): color write mask do
+  // Tegra por canal, exato. Mascara parcial de bits segue fora.
+  if (s.fbmsk != 0) {
+    bool byte_mask = true;
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t b = (s.fbmsk >> (8 * i)) & 0xFFu;
+      if (b != 0 && b != 0xFFu) byte_mask = false;
+    }
+    if (!byte_mask) r |= kRejFbmsk;
+  }
+  // FBA/DATE/AA1/FIX: a CPU ignora os quatro (FBA/DATE so
+  // armazenados, AA1 desenha aliased fora do strict, FIX nem
+  // lido) -- GPU ignorar igual e pixel-identico ao caminho
+  // atual. Bit segue contado no survey, nao e bloqueio (rt8).
   if (s.fba) r |= kRejFba;
   if (date) r |= kRejDate;
   if (aa1) r |= kRejAa1;
@@ -303,8 +320,21 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
   // Com depth, so Z24 (ZF32 exato); Z32/Z16 recusados aqui p/
   // nao desviar+replayar em ciclo no sink.
   const bool depth_needed = !s.zmsk || (s.zte && s.ztst != 1u);
-  if (depth_needed && s.zpsm != kGpuPsmZ24) r |= kRejZ;
+  // Z24 exato em ZF32; Z16/Z16S exato se todo vertice cabe em
+  // 16 bits (interpolacao/mascara da CPU nao enrola; seed/merge
+  // por read_px/write_px do zpsm no sink, rt8).
+  if (depth_needed && s.zpsm != kGpuPsmZ24 &&
+      !((s.zpsm == kGpuPsmZ16 || s.zpsm == kGpuPsmZ16S) &&
+        s.z_vmax <= 0xFFFFu))
+    r |= kRejZ;
   if (s.zte && s.ztst == 0) r |= kRejZ;  // NEVER nao escreve nada
+  // B2: zpsm invalido com zte||!zmsk = CPU pula a prim
+  // (supported U_DEPTH); GPU nao pode desenhar o que CPU pulou
+  // (zte ALWAYS+zmsk com zpsm lixo desenhava no rt7).
+  if ((s.zte || !s.zmsk) && s.zpsm != kGpuPsmZ32 &&
+      s.zpsm != kGpuPsmZ24 && s.zpsm != kGpuPsmZ16 &&
+      s.zpsm != kGpuPsmZ16S)
+    r |= kRejZ;
   d.reject = r;
 
   // Forma do tier (risco crescente). Sem bloqueio = elegivel.
@@ -317,7 +347,11 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
   // footprint amostrado x dirty do RT/bbox do batch e recusa
   // contado (replay apos materializar) so se cruza de verdade.
   d.feedback = (is_tri || is_sprite) && (r & kRejFeedback) != 0;
-  const uint32_t r_hard = d.feedback ? (r & ~kRejFeedback) : r;
+  // Nao-bloqueios contados: feedback (sink decide), atest fail
+  // (dual-pass no sink), FBA/DATE/AA1/FIX (CPU ignora).
+  const uint32_t r_soft = kRejFeedback | kRejAtestFail | kRejFba |
+                          kRejDate | kRejAa1 | kRejFix;
+  const uint32_t r_hard = r & ~r_soft;
   d.tier = (shape > 0 && r_hard == kRejNone) ? shape : 0;
   d.eligible = d.tier > 0;
   d.ztest = s.zte;

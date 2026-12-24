@@ -198,10 +198,14 @@ struct GpuTriBatch {
   bool empty() const { return tris.empty() && sprites.empty(); }
   void clear() {
     feedback = false;
+    state_key = 0;
     tris.clear(); sprites.clear();
     tri_segs.clear(); sprite_segs.clear();
     bx0 = by0 = bx1 = by1 = 0;
     st = GpuBatchState{};
+    fbp = 0; fbw = 1; zbp = 0; zpsm = 0x30;  // espelhos (B6)
+    ztest = zwrite = false; zfunc = 1;
+    scissor = Scissor{0, 0, 0, 0};
   }
   // Sincroniza espelhos a partir de st (core chama na captura).
   void sync_mirrors() {
@@ -325,7 +329,7 @@ inline GpuRectStrips gpu_rect_minus(GpuRect need, GpuRect have) {
 // colapsa p/ uniao (correto, so maior). Overlap em seed/merge e
 // idempotente (mesmo valor fonte/RT), entao lista nao precisa
 // ser disjunta; coalesce so p/ nao explodir.
-inline constexpr size_t kGpuRectListCap = 128;
+inline constexpr size_t kGpuRectListCap = 1024;  // rt8: era 128 (uniao inventava gap)
 inline int64_t gpu_rects_area(const std::vector<GpuRect>& rs) {
   int64_t a = 0;
   for (const GpuRect& r : rs) a += r.area();
@@ -336,22 +340,56 @@ inline GpuRect gpu_rects_union(const std::vector<GpuRect>& rs) {
   for (const GpuRect& r : rs) u = u.united(r);
   return u;
 }
-inline void gpu_rects_add(std::vector<GpuRect>& rs, GpuRect r,
+// Retorna true se colapsou p/ uniao (aproximacao: gaps dentro da
+// uniao nao estao na lista; chamador residente marca approx e
+// seed/direct tratam com seguranca -- rt8, hazard do cap 128).
+inline bool gpu_rects_add(std::vector<GpuRect>& rs, GpuRect r,
                           size_t cap = kGpuRectListCap) {
-  if (r.empty()) return;
+  if (r.empty()) return false;
   for (const GpuRect& e : rs)
-    if (e.contains(r)) return;
+    if (e.contains(r)) return false;
   rs.erase(std::remove_if(rs.begin(), rs.end(),
                           [&](const GpuRect& e) {
                             return r.contains(e);
                           }),
            rs.end());
-  rs.push_back(r);
-  if (rs.size() > cap) {
-    const GpuRect u = gpu_rects_union(rs);
-    rs.clear();
-    rs.push_back(u);
+  // Merge exato de vizinhos alinhados (tiras/quad rows do HUD e
+  // do sprite const): uniao == soma, sem gap inventado.
+  bool merged = true;
+  while (merged) {
+    merged = false;
+    for (size_t i = 0; i < rs.size(); ++i) {
+      const GpuRect e = rs[i];
+      const bool same_x = e.x0 == r.x0 && e.x1 == r.x1 &&
+                          e.y0 <= r.y1 && r.y0 <= e.y1;
+      const bool same_y = e.y0 == r.y0 && e.y1 == r.y1 &&
+                          e.x0 <= r.x1 && r.x0 <= e.x1;
+      if (same_x || same_y) {
+        r = r.united(e);
+        rs.erase(rs.begin() + int(i));
+        merged = true;
+        break;
+      }
+    }
   }
+  rs.push_back(r);
+  (void)cap;  // B1 rt8: NUNCA colapsa p/ uniao (gap vira lixo
+              // no merge); lista exata, readback em chunks.
+  return false;
+}
+// Subtrai `cut` de cada retangulo (valid apos escrita CPU/xfer
+// nas paginas tocadas: epoch sobrevive, seed so do subtraido).
+inline void gpu_rects_subtract(std::vector<GpuRect>& rs, GpuRect cut) {
+  if (cut.empty() || rs.empty()) return;
+  std::vector<GpuRect> out;
+  out.reserve(rs.size() + 4);
+  for (const GpuRect& r : rs) {
+    // minus inline (gpu_rect_minus esta acima; lista p/ nao
+    // depender de ordem de declaracao de minus_list).
+    const GpuRectStrips st = gpu_rect_minus(r, cut);
+    for (int i = 0; i < st.n; ++i) out.push_back(st.r[i]);
+  }
+  rs.swap(out);
 }
 // Partes de `need` fora de todos os `have` (seed que falta).
 inline std::vector<GpuRect> gpu_rect_minus_list(
@@ -398,6 +436,11 @@ struct GpuResidentState {
   // Listas autoritativas: seed/merge/hit usam estas, nao a uniao.
   std::vector<GpuRect> color_valid_rects, depth_valid_rects;
   std::vector<GpuRect> dirty_rects, dirty_z_rects;
+  // Lista colapsou p/ uniao (cap): gaps nao sao valid/dirty de
+  // verdade. Seed trata valid approx como vazio, direct cai p/
+  // scanout se dirty approx, materialize semeia gaps do dirty.
+  bool color_valid_approx = false, depth_valid_approx = false;
+  bool dirty_approx = false, dirty_z_approx = false;
 
   bool key_matches(uint32_t f, uint32_t w, uint32_t z,
                    uint32_t zp, uint32_t fpsm = 0) const {
@@ -410,6 +453,8 @@ struct GpuResidentState {
     color_valid = depth_valid = dirty = dirty_z = GpuRect{};
     color_valid_rects.clear(); depth_valid_rects.clear();
     dirty_rects.clear(); dirty_z_rects.clear();
+    color_valid_approx = depth_valid_approx = false;
+    dirty_approx = dirty_z_approx = false;
   }
   void begin_epoch(uint32_t f, uint32_t w, uint32_t z, uint32_t zp,
                    uint32_t fpsm = 0) {
@@ -438,15 +483,16 @@ struct GpuResidentState {
     for (size_t i = 0; i < n; ++i) {
       color_valid = color_valid.united(rs[i]);
       dirty = dirty.united(rs[i]);
-      gpu_rects_add(color_valid_rects, rs[i]);
-      gpu_rects_add(dirty_rects, rs[i]);
+      color_valid_approx |= gpu_rects_add(color_valid_rects, rs[i]);
+      dirty_approx |= gpu_rects_add(dirty_rects, rs[i]);
       if (depth_ensured) {
         depth_valid = depth_valid.united(rs[i]);
-        gpu_rects_add(depth_valid_rects, rs[i]);
+        depth_valid_approx |=
+            gpu_rects_add(depth_valid_rects, rs[i]);
       }
       if (zwrite) {
         dirty_z = dirty_z.united(rs[i]);
-        gpu_rects_add(dirty_z_rects, rs[i]);
+        dirty_z_approx |= gpu_rects_add(dirty_z_rects, rs[i]);
       }
     }
   }
@@ -455,7 +501,49 @@ struct GpuResidentState {
   void after_materialize(bool keep_epoch) {
     dirty = dirty_z = GpuRect{};
     dirty_rects.clear(); dirty_z_rects.clear();
+    dirty_approx = dirty_z_approx = false;
     if (!keep_epoch) invalidate();
+  }
+  // Escrita CPU/xfer nas paginas [lo,hi): subtrai os retangulos
+  // de pagina do valid (cor e/ou depth conforme a base). Epoch
+  // e dirty sobrevivem; proximo seed repoe so o subtraido da
+  // VRAM ja escrita (rt8: HUD/xfer nao matam mais a residencia).
+  // Retorna px subtraidos (telemetria). Pagina CT16/Z16 = 64x64,
+  // resto 64x32; pagina p da base = col p%fbw, row p/fbw.
+  int64_t subtract_write_pages(
+      const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+    if (!key_valid) return 0;
+    int64_t px = 0;
+    const uint32_t w = std::max<uint32_t>(1, fbw);
+    auto sub = [&](std::vector<GpuRect>& valid, bool& approx,
+                   uint32_t base, uint32_t psm) {
+      const int32_t ph = (psm == 0x02u || psm == 0x0Au ||
+                          psm == 0x32u || psm == 0x3Au) ? 64 : 32;
+      for (const auto& rg : ranges) {
+        if (rg.second <= base) continue;
+        const uint32_t lo = std::max(rg.first, base) - base;
+        const uint32_t hi = rg.second - base;
+        if (hi <= lo || lo >= w * 64u) continue;
+        // Intervalo de paginas pode cruzar linhas: subtrai por
+        // linha de paginas (retangulo exato por trecho).
+        for (uint32_t p = lo; p < hi;) {
+          const uint32_t row = p / w, col = p % w;
+          const uint32_t take = std::min(hi - p, w - col);
+          const GpuRect cut{int32_t(col * 64u), int32_t(row) * ph,
+                            int32_t((col + take) * 64u),
+                            int32_t(row + 1) * ph};
+          const int64_t before = gpu_rects_area(valid);
+          gpu_rects_subtract(valid, cut);
+          px += before - gpu_rects_area(valid);
+          p += take;
+          if (row >= 64u) break;
+        }
+      }
+      if (valid.empty()) approx = false;
+    };
+    sub(color_valid_rects, color_valid_approx, fbp, frame_psm);
+    sub(depth_valid_rects, depth_valid_approx, zbp, zpsm);
+    return px;
   }
 };
 
@@ -505,6 +593,27 @@ struct GpuDrawSink {
   }
   // Telemetria GS-GPU-SINK (0 = sem linha; sink deko3d implementa).
   virtual int format_stats(char*, int) const { return 0; }
+  // rt8 (append-only, ABI): barreira com paginas de ESCRITA e de
+  // LEITURA separadas. Escrita disjunta do dirty subtrai valid e
+  // mantem epoch; leitura disjunta nao materializa. Default:
+  // junta tudo no hint antigo (sink legado materializa igual).
+  virtual void set_barrier_touch2(
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges) {
+    std::vector<std::pair<uint32_t, uint32_t>> all = write_ranges;
+    all.insert(all.end(), read_ranges.begin(), read_ranges.end());
+    set_barrier_touch(all);
+  }
+  // rt8 (append-only): direct present com PSM do DISPFB (epoch
+  // CT16/CT16S do HUD/copy tambem apresenta direto se o epoch e
+  // o buffer exibido; CT32 de outro buffer NUNCA substitui o
+  // CT16S exibido -- HUD/copy ficaria de fora). Default: so CT32.
+  virtual bool direct_present_prepare2(uint32_t fbp, uint32_t fbw,
+                                       uint32_t psm, int w, int h,
+                                       void* view_out) {
+    if (psm != 0u) return false;
+    return direct_present_prepare(fbp, fbw, w, h, view_out);
+  }
 };
 
 }  // namespace ur::gs

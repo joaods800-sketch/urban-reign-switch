@@ -66,13 +66,32 @@ static void test_classifier() {
   }
   flip([](GpuPrimState& s) { s.prim |= 1u << 6; s.alpha_reg = 0x54; },
        kRejBlendEq);  // C=DstAlpha sem forma dual
-  flip([](GpuPrimState& s) { s.test_reg |= 1 | (1ull << 12); },
+  // rt8 estados gratis (CPU ignora / dual-pass / byte-mask):
+  // elegivel, bit segue contado no survey.
+  auto soft = [&](auto fn, uint32_t bit) {
+    GpuPrimState s = base; fn(s);
+    GpuDecision dd = gpu_classify(s);
+    CHECK(dd.eligible);
+    CHECK((dd.reject & bit) != 0);
+  };
+  soft([](GpuPrimState& s) { s.test_reg |= 1 | (1ull << 12); },
        kRejAtestFail);
-  flip([](GpuPrimState& s) { s.fbmsk = 0xFF000000u; }, kRejFbmsk);
-  flip([](GpuPrimState& s) { s.fba = true; }, kRejFba);
-  flip([](GpuPrimState& s) { s.test_reg |= 1ull << 14; }, kRejDate);
-  flip([](GpuPrimState& s) { s.prim |= 1u << 7; }, kRejAa1);
-  flip([](GpuPrimState& s) { s.prim |= 1u << 10; }, kRejFix);
+  { GpuPrimState s = base; s.fbmsk = 0xFF000000u;  // byte-mask
+    CHECK(gpu_classify(s).eligible); }
+  soft([](GpuPrimState& s) { s.fba = true; }, kRejFba);
+  soft([](GpuPrimState& s) { s.test_reg |= 1ull << 14; }, kRejDate);
+  soft([](GpuPrimState& s) { s.prim |= 1u << 7; }, kRejAa1);
+  soft([](GpuPrimState& s) { s.prim |= 1u << 10; }, kRejFix);
+  flip([](GpuPrimState& s) { s.fbmsk = 0x0F000000u; }, kRejFbmsk);
+  // Z16 exato so com z_vmax <= 0xFFFF; zpsm invalido c/ zte recusa.
+  { GpuPrimState s = base; s.zpsm = kGpuPsmZ16; s.z_vmax = 0xFFFF;
+    CHECK(gpu_classify(s).eligible); }
+  flip([](GpuPrimState& s) { s.zpsm = kGpuPsmZ16; s.z_vmax = 0x10000; },
+       kRejZ);
+  flip([](GpuPrimState& s) { s.zpsm = 0x20; }, kRejZ);
+  { GpuPrimState s = base; s.prim |= 1u << 6;
+    s.alpha_reg = 0x54; s.frame_psm = kGpuPsmCt24;  // C=Ad CT24
+    CHECK(gpu_classify(s).eligible); }
   // rt7: FRAME CT24/CT16 elegivel (seed/merge por PSM);
   // PSM de textura/Z no FRAME segue fora.
   { GpuPrimState s = base; s.frame_psm = kGpuPsmCt24;
@@ -80,7 +99,7 @@ static void test_classifier() {
   { GpuPrimState s = base; s.frame_psm = kGpuPsmCt16s;
     CHECK(gpu_classify(s).eligible); }
   flip([](GpuPrimState& s) { s.frame_psm = kGpuPsmT8; }, kRejFramePsm);
-  flip([](GpuPrimState& s) { s.zpsm = kGpuPsmZ16; }, kRejZ);
+  flip([](GpuPrimState& s) { s.zpsm = kGpuPsmZ32; }, kRejZ);
   flip([](GpuPrimState& s) { s.ztst = 0; }, kRejZ);
   // rt7: SCANMSK/DTHE ignorados pela CPU = elegivel.
   { GpuPrimState s = base; s.scanmsk = 1; s.dthe = true;
@@ -274,8 +293,8 @@ static void test_survey() {
   CHECK(sv.fam_prims[int(GpuFamily::OpaqueTriFlat)] == 15);
   CHECK(sv.fam_prims[int(GpuFamily::BlendTri)] == 2);
   CHECK(sv.tier_prims[1] == 15 && sv.tier_prims[2] == 1);
-  CHECK(sv.tier_prims[3] == 2 && sv.tier_prims[0] == 1);
-  CHECK(sv.eligible_prims == 18);
+  CHECK(sv.tier_prims[3] == 3 && sv.tier_prims[0] == 0);
+  CHECK(sv.eligible_prims == 19);
   CHECK(sv.reject_px[3] == 0);  // blend real dual nao recusa
   CHECK(sv.reject_px[4] == 1000);  // atestfail
   CHECK(sv.abe_prims == 2 && sv.blend_id_px == 1000);
@@ -297,7 +316,7 @@ static void test_survey() {
   CHECK(sv.fge_px[1] == 1000 && sv.fog_some_px == 1000);
   CHECK(sv.tex1_linear_px == 1000 && sv.tex1_nearest_px == 1000);
   CHECK(sv.frame_psm_px[0] == 19000);
-  CHECK(sv.runs == 5 && sv.max_run == 10);
+  CHECK(sv.runs == 6 && sv.max_run == 10);
   CHECK(sv.run_prims_ge8 == 10 && sv.run_prims_ge32 == 0);
   CHECK(sv.run_bbox_px_ge8 == 10000);
   std::printf("gpu_survey: tiers/subfamilias/recusa/runs OK\n");

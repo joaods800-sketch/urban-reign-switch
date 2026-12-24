@@ -277,10 +277,12 @@ struct GpuDrawPlan {
   // Fog (PRIM.FGE + FOGCOL). Default OFF: core ignora fog hoje.
   bool fog_enable = false;
   uint32_t fogcol = 0;  // 0x00BBGGRR
-  // Atest fail=Keep (tiers T2/T3): discard no shader, FB/Z intactos.
-  // Qualquer outro fail continua recusa (atest_enable generico).
-  bool atest_keep = false;
+  // Atest (tiers T2/T3): fail=Keep discard; FbOnly/ZbOnly/
+  // RgbOnly dual-pass por prim no sink (rt8, ordem preservada).
+  bool atest_keep = false;  // algum segmento com atest ligado
   uint32_t atest_func = 1, atest_ref = 0;
+  uint32_t atest_fail = 0;  // afail do 1o segmento com atest
+  bool sprite_quads = false;  // subrects = cobertura exata (seed-skip)
   // CLUT snapshot do batch (T3 indexado): decode usa esta, nao a
   // CLUT vigente do core (que pode ter recarregado apos a captura).
   bool clut_present = false;
@@ -571,8 +573,17 @@ inline constexpr size_t kGpuManyTris = 64;
 // tris pequenos (combate) vale mesmo com area util menor;
 // area grande com poucos tris segue fora (merge/px > raster).
 inline bool gpu_plan_worth_gpu(const GpuDrawPlan& p, int64_t region_px) {
-  if (p.tier == 2 && !p.texture.present) return false;  // const: CPU
+  // Sprite const: CPU const_fill quando epoch frio (core nem
+  // desvia); com epoch vivo o sink aceita pelo hit/dirty, e
+  // tira grande vale mesmo fria (quad sem seed, rt8).
+  if (p.tier == 2 && !p.texture.present)
+    return region_px >= 32768;
   const size_t n = p.tris.size();
+  // B5: copia fullscreen de poucos sprites (decode+upload do
+  // crop) perde p/ linear/defer CPU; lote de sprites vale.
+  if (p.tier == 2 && p.texture.present && n < 16 &&
+      region_px > 32768)
+    return false;
   // rt7 (log 4hrq refuse_small=19531 batches ~2 prims): com
   // crop de textura o submit nao paga mais 4MB; batch denso
   // pequeno e sprite grande unico valem. Recusa so o batch
@@ -601,8 +612,32 @@ inline bool gpu_plan_full_cover_quad(const GpuDrawPlan& p, int rx0,
 }
 inline bool gpu_plan_seed_color_needed(const GpuDrawPlan& p, int rx0,
                                        int ry0, int rx1, int ry1) {
-  if (p.abe || p.atest_keep) return true;  // dst importa / discard
+  if (p.abe || p.atest_keep || p.fbmsk != 0) return true;
+  if (p.sprite_quads) return false;  // quad cobre o subrect todo
   return !gpu_plan_full_cover_quad(p, rx0, ry0, rx1, ry1);
+}
+// Mascara de escrita por canal do FBMSK byte-mask (bit=escreve).
+inline uint32_t gpu_fbmsk_color_mask(uint32_t fbmsk) {
+  uint32_t m = 0;
+  for (int i = 0; i < 4; ++i)
+    if (((fbmsk >> (8 * i)) & 0xFFu) == 0) m |= 1u << i;
+  return m;
+}
+inline bool gpu_fbmsk_byte_mask(uint32_t fbmsk) {
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t b = (fbmsk >> (8 * i)) & 0xFFu;
+    if (b != 0 && b != 0xFFu) return false;
+  }
+  return true;
+}
+// Func de atest invertida (dual-pass fail rt8).
+inline uint32_t gpu_atest_invert(uint32_t f) {
+  switch (f & 7u) {
+    case 0: return 1; case 1: return 0;
+    case 2: return 5; case 5: return 2;
+    case 3: return 6; case 6: return 3;
+    default: return f ^ 3u;  // 4<->7
+  }
 }
 inline bool gpu_plan_seed_depth_needed(const GpuDrawPlan& p, int rx0,
                                        int ry0, int rx1, int ry1) {
@@ -621,11 +656,12 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
   if (w <= 0 || h <= 0) return GpuSinkRefusal::BboxOutsideFb;
   if (w > kGpuRtMaxW || h > kGpuRtMaxH) return GpuSinkRefusal::BboxTooBig;
   if (p.atest_enable && !p.atest_keep) return GpuSinkRefusal::Atest;
-  if (p.fbmsk != 0) return GpuSinkRefusal::Fbmsk;
+  if (!gpu_fbmsk_byte_mask(p.fbmsk)) return GpuSinkRefusal::Fbmsk;
   if (gpu_plan_depth_needed(p)) {
-    // ZF32 guarda z/2^24: exato p/ Z24 (inteiro <2^24), nao p/ Z32.
-    // Z32 com depth irrelevante (ALWAYS sem escrita) nao entra aqui.
-    if (p.zpsm != 0x31u) return GpuSinkRefusal::Z32;
+    // ZF32 guarda z/2^24: exato p/ Z24 e Z16 (classifier exige
+    // vertice <=0xFFFF p/ Z16), nao p/ Z32.
+    if (p.zpsm != 0x31u && p.zpsm != 0x32u && p.zpsm != 0x3Au)
+      return GpuSinkRefusal::Z32;
     if (p.zfunc < 1 || p.zfunc > 3) return GpuSinkRefusal::ZFunc;
   }
   // FB/Z alias com zwrite (log bqtd: tiras de clear fbp==zbp):
@@ -714,7 +750,12 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
   segs.reserve(n_prims);
   for (size_t i = 0; i < n_prims; ++i)
     segs.push_back(i < prim_segs.size() ? prim_segs[i] : seg_of_st());
-  for (const GpuSegState& g : segs) {
+  for (GpuSegState& g : segs) {
+    // C=DstAlpha + FRAME CT24 == FIX 128 (dst alfa CPU = 0x80).
+    if (g.abe && ((g.alpha_reg >> 4) & 3u) == 1u &&
+        st.frame_psm == sw::PSMCT24)
+      g.alpha_reg = (g.alpha_reg & ~0x30ull & ~(0xFFull << 32)) |
+                    (2ull << 4) | (128ull << 32);
     // Blend: tiers so aceitam ABE ausente ou identidade (A==B,D=Src).
     const bool blend_identity =
         g.abe && (g.alpha_reg & 3u) == ((g.alpha_reg >> 2) & 3u) &&
@@ -725,9 +766,7 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
       return GpuSinkRefusal::BlendReal;  // dual-source +-1LSB
     if (g.abe && (st.pabe || !st.colclamp))
       return GpuSinkRefusal::BlendReal;
-    // Atest: so off ou fail=Keep (discard). Outro fail = recusa.
-    if (g.atest && ((g.test_reg >> 12) & 3u) != 0)
-      return GpuSinkRefusal::Atest;
+    // Atest: fail qualquer (Keep discard; resto dual-pass).
     if (g.zfunc < 1 || g.zfunc > 3) return GpuSinkRefusal::ZFunc;
     // tfx qualquer: shader == apply_tfx (HIGHLIGHT incluso).
   }
@@ -736,7 +775,11 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
       p.atest_keep = true;
       p.atest_func = g.atest_func & 7u;
       p.atest_ref = g.atest_ref & 0xFFu;
+      p.atest_fail = uint32_t((g.test_reg >> 12) & 3u);
     }
+  p.fbmsk = st.fbmsk;
+  if (!gpu_fbmsk_byte_mask(p.fbmsk)) return GpuSinkRefusal::Fbmsk;
+  p.sprite_quads = st.tier == 2;
   p.fbp = b.fbp; p.fbw = b.fbw; p.zbp = b.zbp; p.zpsm = b.zpsm;
   p.frame_psm = st.frame_psm;
   p.ztest = false; p.zwrite = false; p.zfunc = b.zfunc;
@@ -946,6 +989,44 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
   }
   return gpu_plan_validate(p);
 }
+
+// --- Atlas de texturas do agregado (rt8) -----------------------
+// tex_image 1024x1024 vira atlas shelf: varias texturas do
+// agregado residentes ao mesmo tempo (troca de textura nao
+// flush mais o agregado nem re-sobe A/B/A). Slot por chave de
+// conteudo; shelf rows de altura do crop; sem espaco = reset
+// (sink flush o pend antes e re-sobe sob demanda, contado).
+// Shader nao muda: offset do slot entra no uniform crop
+// (pad = crop - slot_origem, tc cai dentro do slot).
+struct GpuTexAtlas {
+  static constexpr int kW = kGpuTexMaxW, kH = kGpuTexMaxH;
+  struct Slot { uint64_t key = 0; int x = 0, y = 0, w = 0, h = 0;
+                uint64_t last_use = 0; bool uploaded = false; };
+  std::vector<Slot> slots;
+  int shelf_x = 0, shelf_y = 0, shelf_h = 0;
+  uint64_t clock = 0;
+  Slot* find(uint64_t key) {
+    for (Slot& sl : slots)
+      if (sl.key == key) { sl.last_use = ++clock; return &sl; }
+    return nullptr;
+  }
+  // Aloca slot w x h; nullptr = sem espaco (reset necessario).
+  Slot* alloc(uint64_t key, int w, int h) {
+    if (w > kW || h > kH) return nullptr;
+    if (shelf_x + w > kW) {  // nova shelf
+      shelf_y += shelf_h; shelf_x = 0; shelf_h = 0;
+    }
+    if (shelf_y + h > kH) return nullptr;
+    Slot sl; sl.key = key; sl.x = shelf_x; sl.y = shelf_y;
+    sl.w = w; sl.h = h; sl.last_use = ++clock;
+    shelf_x += w;
+    shelf_h = std::max(shelf_h, h);
+    slots.push_back(sl);
+    return &slots.back();
+  }
+  void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
+  bool empty() const { return slots.empty(); }
+};
 
 // --- Anel de fence de 3 frames ----------------------------------
 // Slot s=seq%3 (staging+cmd+fence) so e reescrito depois do fence

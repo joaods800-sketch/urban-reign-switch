@@ -1129,3 +1129,77 @@ provou boot; prova é o Switch do Victor.
   test_gpu_sink_plan rc0 host ASan/UBSan, golden D1195719.
   Build entrega-jogo/urban-gpu-rt7.nro sha256 02f98cf3
   (90738744 B). NAO entregue ao Victor.
+
+## rt8 (24/12/2026) — 2 epochs, atlas, barreira fina, estados gratis
+
+- Diagnostico: rt7 nao testada; log rt6 4hrq present 33/75/251
+  clock 1581/460 fps baixo+bug. Auditoria rt8 achou latentes:
+  B1 rect list colapsava p/ uniao >cap e merge da uniao podia
+  escrever lixo RT nos gaps; B2 sprite desviava sem supported
+  e zpsm invalido com zte ALWAYS desenhava prim CPU pulada;
+  B3 touch impreciso (xfer dsay/page_h, cpu_prim y>>5 todo
+  PSM, CLUT desalinhado cruza pagina); B6 scratch.assign
+  zerava 4MB por flush/materialize, direct seed uncached.
+- Cortes: B1 nunca colapsa (lista exata, merge adjacente area
+  igual, readback exato em chunks rt8_rbchunks); B2
+  supported_mask puro no gate sprite/const + zpsm valido se
+  zte||!zmsk; B3 touch write/read com retangulo/PSM exatos
+  (prim footprint amostrado, xfer ssax/dsay, CLUT cbp+2);
+  B6 scratch resize sem zerar, direct seed via scratch,
+  batch clear limpa espelhos.
+- Estrutural: 2 epochs RT residentes (cena CT32 + copy/HUD
+  CT16S alternam sem materializar; evict do outro slot,
+  fallback 1 epoch se 2o RT nao aloca; rt8_ep2 hits/evicts).
+  Atlas multi-textura 1024x1024 shelf (sem flush por troca,
+  slot residente nao re-sobe rt8_atlas resets/skips; shader
+  intacto via pad=crop-slot). Barreira/recusa fina: dirty que
+  cruza leitura/escrita materializa KEEP, escrita subtrai do
+  valid (rt8_bkeep/rt8_subpx) — HUD CPU nao mata epoch nem
+  forca re-seed fullscreen. Feedback dirty-only materializa
+  keep e aceita (rt8_fbmat); auto-feedback segue recusa.
+  Xfer disjunto nao mata residencia; cruzando materializa
+  keep+subtrai dst (sem copy GPU nesta pilha).
+- Estados: FBA/DATE/AA1/FIX elegiveis (CPU ignora, bit
+  contado; strict segue fora), FBMSK byte-mask via color
+  write mask (parcial recusa), atest fail dual-pass por prim
+  (FbOnly/RgbOnly/ZbOnly, funcao invertida, rt8_dual),
+  Z16/Z16S exato se z_vmax<=0xFFFF (seed/merge read/write_px),
+  C=DstAlpha com FRAME CT24 = FIX128 (dst alfa CPU 0x80).
+  Recusados com motivo: PABE/COLCLAMP=0 (CPU pula a prim,
+  desenhar mudaria imagem), C=DstAlpha CT32/CT16 e beta
+  1+C/128 (sem fator fixed-function), Z32/ZTST NEVER.
+  Sprite const residente so com epoch vivo/dirty (frio =
+  const_fill CPU, sem repetir rt3), seed-skip quad opaco.
+  Copia fullscreen de poucos sprites nao desvia (B5: linear/
+  defer CPU ganha do decode+upload). Hash de textura memo
+  por geracao de escrita (rt8_hash skip/full).
+- Direct present2: epoch de qualquer slot == buffer exibido
+  CT32/CT16/CT16S, seed do fora-do-valido da VRAM (HUD
+  subtraido repoe no seed, nunca frame sem HUD); nunca epoch
+  de outro buffer no lugar do DISPFB (rt8_dskip psm/epoch).
+  WriteVram/Initialize/Reset invalidam epoch (keep deixava
+  valid stale). B4: HUD CT16 blend +-1 LSB pre-pack16 contado
+  (rt8_ct16blend); ping-pong epoch resolvido pelos 2 RTs.
+  Split parcial de feedback e sprite params SSBO ficam fora:
+  interface bool por batch duplicaria desenho no replay;
+  SSBO exige redesign shader/atributo (risco > ganho agora).
+- Prova host: test_gif rc0, golden_crc D1195719,
+  test_gpu_classifier + test_gpu_sink_plan rc0 ASan/UBSan
+  (modelo==CPU==replay incl. atest fail/fbmsk; rt8_pure
+  fbmsk/atest-invert/subtract/atlas/subtract_write_pages).
+  Sink Switch compila+linka libdeko3d. NAO entregue ao Victor.
+- Gate log (mesmo clock/cena, tela manda): submit_prims
+  maioria, refuse_feedback so auto-feedback, rt8_fbmat>0,
+  barrier_skip+bkeep sobem, inval/keychg despencam,
+  rt8_ep2 hits>>evicts, rt8_atlas resets~0, tex_kb/submit
+  cai, rt8_hash skip>>full, mat/readback/merge caem,
+  direct ok com psm do DISPFB ou dskip contado, HUD 100%,
+  barra especial segmentada, sem artefato. Mediana nao prova.
+- NRO rt8 gerado (24/12/2026, relink no recomp): sync ur_novo
+  diff vazio, threaded/present -O3 + sink -O2 Switch, ar 74,
+  relink manual libdeko3d (nao debug), elf2nro --nacp, NRO0,
+  strings GS-FWD rt8/GS-GPU-SINK rt8_*/GS-DIRECT rt8 no ELF;
+  test_gif+test_gpu_classifier+test_gpu_sink_plan rc0 host
+  ASan/UBSan, golden D1195719. Build
+  entrega-jogo/urban-gpu-rt8.nro sha256 90f754fc
+  (90759224 B). NAO entregue ao Victor.
