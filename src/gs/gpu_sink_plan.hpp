@@ -46,6 +46,13 @@ inline constexpr int kGpuRtMaxH = 512;
 // teto 1024x1024 cobre toda textura GS; staging tex 4MB/slot.
 inline constexpr int kGpuTexMaxW = 1024;
 inline constexpr int kGpuTexMaxH = 1024;
+// rt9: atlas residente maior que uma textura GS maxima: o
+// working set de combate (crops ~256x256, dezenas de chaves)
+// nao cabia em 1024x1024 e cada reset re-subia tudo (log tf5o:
+// tex_up=42366, atlas resets=294, tex_kb=9,9GB). 2048x1024
+// RGBA8 = 8MB; staging tex acompanha (sink).
+inline constexpr int kGpuAtlasW = 2048;
+inline constexpr int kGpuAtlasH = 1024;
 inline constexpr size_t kGpuPlanMaxTris = kGpuBatchMaxTris;
 
 // Vertice do plano estendido. x/y em pixels GS (12.4/16 exato em
@@ -176,6 +183,119 @@ inline void gpu_tex_footprint_pages(const GpuTextureUpload& t,
        cx0 / page_w;
   hi = uint32_t(t.tex0.tbp0) / 32u +
        ((cy1 - 1) / page_h) * stride + (cx1 - 1) / page_w + 1u;
+}
+
+// --- Paginas EXATAS (rt9) --------------------------------------
+// O teste de feedback/barreira rt8 comparava INTERVALOS de
+// paginas [lo,hi): um dirty fullscreen vira [fbp,fbp+140) e o
+// footprint da textura idem, entao quase tudo "cruzava" e
+// materializava (log tf5o: fbmat=2431 de mat=2473, readback
+// 5,4GB, merge+rb ~64s). Pagina GS = 64 x page_h texels; o
+// conjunto exato de um retangulo e por linha de paginas, sem
+// os gaps de stride que o intervalo inventava.
+inline int gpu_page_h(uint32_t psm) {
+  return (psm == sw::PSMCT16 || psm == sw::PSMCT16S ||
+          psm == sw::PSMZ16 || psm == sw::PSMZ16S) ? 64 : 32;
+}
+// Anexa as paginas exatas de `r` (base=fbp/zbp em paginas).
+inline void gpu_rect_pages(GpuRect r, uint32_t base, uint32_t fbw,
+                           uint32_t psm,
+                           std::vector<uint32_t>& out) {
+  if (r.empty()) return;
+  const int ph = gpu_page_h(psm);
+  const uint32_t w = std::max<uint32_t>(1, fbw);
+  const int x0 = std::max(0, r.x0), y0 = std::max(0, r.y0);
+  const int c0 = x0 >> 6, c1 = (std::max(x0 + 1, r.x1) - 1) >> 6;
+  const int r0 = y0 / ph, r1 = (std::max(y0 + 1, r.y1) - 1) / ph;
+  for (int row = r0; row <= r1; ++row)
+    for (int col = c0; col <= c1; ++col)
+      out.push_back(base + uint32_t(row) * w + uint32_t(col));
+}
+// `pages` ordenado sem duplicatas (footprint): r cruza alguma?
+inline bool gpu_rect_hits_pages(GpuRect r, uint32_t base,
+                                uint32_t fbw, uint32_t psm,
+                                const std::vector<uint32_t>& pages) {
+  if (r.empty() || pages.empty()) return false;
+  const int ph = gpu_page_h(psm);
+  const uint32_t w = std::max<uint32_t>(1, fbw);
+  const int x0 = std::max(0, r.x0), y0 = std::max(0, r.y0);
+  const int c0 = x0 >> 6, c1 = (std::max(x0 + 1, r.x1) - 1) >> 6;
+  const int r0 = y0 / ph, r1 = (std::max(y0 + 1, r.y1) - 1) / ph;
+  for (int row = r0; row <= r1; ++row)
+    for (int col = c0; col <= c1; ++col)
+      if (std::binary_search(pages.begin(), pages.end(),
+                             base + uint32_t(row) * w +
+                                 uint32_t(col)))
+        return true;
+  return false;
+}
+// Footprint exato do crop (ordenado, unico): por linha de
+// paginas so as colunas amostradas, sem gap de stride.
+inline void gpu_tex_footprint_page_list(
+    const GpuTextureUpload& t, std::vector<uint32_t>& out) {
+  out.clear();
+  uint32_t page_w, page_h, stride;
+  gpu_tex_page_geom(t.tex0.psm, t.tex0.tbw, page_w, page_h, stride);
+  const uint32_t cx0 = uint32_t(std::max(0, t.crop_x));
+  const uint32_t cy0 = uint32_t(std::max(0, t.crop_y));
+  const uint32_t cx1 = cx0 + uint32_t(t.upload_w());
+  const uint32_t cy1 = cy0 + uint32_t(t.upload_h());
+  if (cx1 <= cx0 || cy1 <= cy0) return;
+  const uint32_t base = uint32_t(t.tex0.tbp0) / 32u;
+  for (uint32_t row = cy0 / page_h; row <= (cy1 - 1) / page_h; ++row)
+    for (uint32_t col = cx0 / page_w; col <= (cx1 - 1) / page_w; ++col)
+      out.push_back(base + row * stride + col);
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+
+// --- Direct present: alvo correto (rt9) ------------------------
+// Log tf5o (rt8): DISPFB=140/CT16S == ZBP ativo (depth alias,
+// nunca exibivel) e o direct apresentava o epoch 140 = tela
+// branca; o FRAME real 0/210 CT24 nem era aceito (gate sem
+// CT24). Regra: disp 16-bit == ZBP ativo NUNCA apresenta;
+// apresenta o FRAME ctx (fbp/fbw/psm, nao-zbp, CT32/CT24/
+// CT16/CT16S) ou nada (fallback scanout CPU, imagem correta).
+inline bool gpu_direct_psm_ok(uint32_t psm) {
+  return psm == sw::PSMCT32 || psm == sw::PSMCT24 ||
+         psm == sw::PSMCT16 || psm == sw::PSMCT16S;
+}
+inline bool gpu_is_z_alias(uint32_t fbp, uint32_t psm,
+                           uint32_t zbp0, uint32_t zbp1) {
+  return (psm == sw::PSMCT16 || psm == sw::PSMCT16S) &&
+         (fbp == zbp0 || fbp == zbp1);
+}
+struct GpuDirectCand { uint32_t fbp = 0, fbw = 0, psm = 0; };
+struct GpuDirectChoice {
+  bool ok = false;        // ha alvo direct
+  bool disp_is_z = false; // DISPFB e depth alias (skip_z se !ok)
+  int cand = -2;          // -1 = DISPFB, 0/1 = FRAME ctx
+  uint32_t fbp = 0, fbw = 0, psm = 0;
+};
+inline GpuDirectChoice gpu_direct_choose(
+    uint32_t disp_fbp, uint32_t disp_fbw, uint32_t disp_psm,
+    uint32_t zbp0, uint32_t zbp1, GpuDirectCand c0,
+    GpuDirectCand c1) {
+  GpuDirectChoice ch;
+  ch.disp_is_z = gpu_is_z_alias(disp_fbp, disp_psm, zbp0, zbp1);
+  if (!ch.disp_is_z) {
+    if (disp_fbw > 0 && gpu_direct_psm_ok(disp_psm)) {
+      ch.ok = true; ch.cand = -1;
+      ch.fbp = disp_fbp; ch.fbw = disp_fbw; ch.psm = disp_psm;
+    }
+    return ch;
+  }
+  const GpuDirectCand cands[2] = {c0, c1};
+  for (int i = 0; i < 2; ++i) {
+    const GpuDirectCand c = cands[i];
+    if (c.fbw == 0 || !gpu_direct_psm_ok(c.psm)) continue;
+    if (gpu_is_z_alias(c.fbp, c.psm, zbp0, zbp1)) continue;
+    if (c.fbp == disp_fbp && c.psm == disp_psm) continue;
+    ch.ok = true; ch.cand = i;
+    ch.fbp = c.fbp; ch.fbw = c.fbw; ch.psm = c.psm;
+    return ch;
+  }
+  return ch;  // sem FRAME: fallback CPU (direct_skip_z)
 }
 
 // Intervalo amostrado de um eixo UV apos wrap (mesma logica do
@@ -999,18 +1119,19 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
 // Shader nao muda: offset do slot entra no uniform crop
 // (pad = crop - slot_origem, tc cai dentro do slot).
 struct GpuTexAtlas {
-  static constexpr int kW = kGpuTexMaxW, kH = kGpuTexMaxH;
+  static constexpr int kW = kGpuAtlasW, kH = kGpuAtlasH;
   struct Slot { uint64_t key = 0; int x = 0, y = 0, w = 0, h = 0;
                 uint64_t last_use = 0; bool uploaded = false; };
   std::vector<Slot> slots;
   int shelf_x = 0, shelf_y = 0, shelf_h = 0;
   uint64_t clock = 0;
+  uint64_t evictions = 0;  // rt9: slot LRU reusado (sem reset)
   Slot* find(uint64_t key) {
     for (Slot& sl : slots)
       if (sl.key == key) { sl.last_use = ++clock; return &sl; }
     return nullptr;
   }
-  // Aloca slot w x h; nullptr = sem espaco (reset necessario).
+  // Aloca slot w x h; nullptr = sem espaco na shelf.
   Slot* alloc(uint64_t key, int w, int h) {
     if (w > kW || h > kH) return nullptr;
     if (shelf_x + w > kW) {  // nova shelf
@@ -1023,6 +1144,30 @@ struct GpuTexAtlas {
     shelf_h = std::max(shelf_h, h);
     slots.push_back(sl);
     return &slots.back();
+  }
+  // rt9: sem espaco na shelf, reusa o slot LRU que cabe e nao
+  // esta protegido (pend do agregado / chave corrente) em vez
+  // de resetar o atlas inteiro -- reset invalidava TODAS as
+  // residentes e o working set re-subia a cada ~144 uploads
+  // (log tf5o resets=294). Slot reusado nasce nao-subido; a
+  // chave evictada re-sobe sob demanda se voltar (nunca bind
+  // de textura velha: find() nao acha a chave evictada).
+  Slot* alloc_evict(uint64_t key, int w, int h,
+                    const std::vector<uint64_t>& protect) {
+    if (Slot* sl = alloc(key, w, h)) return sl;
+    Slot* best = nullptr;
+    for (Slot& sl : slots) {
+      if (sl.w < w || sl.h < h) continue;
+      bool prot = sl.key == key;
+      for (uint64_t k : protect) prot = prot || sl.key == k;
+      if (prot) continue;
+      if (!best || sl.last_use < best->last_use) best = &sl;
+    }
+    if (!best) return nullptr;
+    best->key = key; best->w = w; best->h = h;
+    best->uploaded = false; best->last_use = ++clock;
+    ++evictions;
+    return best;
   }
   void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
   bool empty() const { return slots.empty(); }

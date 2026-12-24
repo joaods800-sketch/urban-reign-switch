@@ -1203,3 +1203,58 @@ provou boot; prova é o Switch do Victor.
   ASan/UBSan, golden D1195719. Build
   entrega-jogo/urban-gpu-rt8.nro sha256 90f754fc
   (90759224 B). NAO entregue ao Victor.
+
+## rt9 (24/12/2026) — direct FRAME/CT24, feedback exato parcial, atlas LRU
+
+- Diagnostico provado (log tf5o rt8, tela branca, GPU 48,5%
+  768MHz, present 100/150/150): GS-DIRECT fbp=140 fbw=10
+  psm=10 (CT16S) direct=784/2 — DISPFB 140 e ZBP depth alias,
+  nunca exibivel; direct rt8 rodava antes da logica disp_is_z
+  do scanout CPU (FRAME 0/210 CT24) e so aceitava CT32/16/16S,
+  nunca a cena CT24. Maioria GPU ok (submit_prims tier3
+  131.480, replay=85, refuse_feedback=0), mas mat=2473
+  (fbmat=2431), readback 5,4GB, merge+rb ~64s, tex_kb 9,9GB,
+  tex_up=42366>submits, atlas resets=294, hash memo 1/45829.
+- Direct rt9: gpu_direct_choose puro — DISPFB 16-bit == ZBP
+  ativo nunca apresenta; apresenta epoch do FRAME ctx
+  (fbp/fbw/psm nao-zbp, CT24 aceito, seed strips CT24 da VRAM
+  alfa 0x80) ou fallback scanout CPU. Contadores
+  direct_frame/direct_skip_z/direct_skip_incomplete no
+  GS-DIRECT rt9 (+disp_fbp/psm, cand) e rt9_* no GS-GPU-SINK.
+  Flag gs_gpu_direct_present_off intacta. HUD nao tocado.
+- Materialize: feedback/barreira comparavam INTERVALOS de
+  paginas (gaps de stride inventados) — quase tudo cruzava.
+  rt9 paginas EXATAS (gpu_rect_pages/footprint_page_list);
+  feedback materializa SO dirty rects que cruzam o footprint
+  (parcial, resto segue dirty/residente, rt9_fbpartial/
+  fbexact_skip). Ordem/equivalencia: decode le footprint ja
+  mergeado; auto-feedback segue recusa.
+- Textura: atlas 2048x1024 (working set nao cabia em
+  1024x1024) + evict LRU de slot nao-protegido em vez de
+  reset total (rt9_atlas_evict; chave evictada some, nunca
+  bind velho). Hash memo por pagina escrita (page_write_gen
+  512) em vez de gen global que todo materialize derrubava;
+  escrita desconhecida (barreira sem touch/legado) invalida
+  tudo. CLUT segue na chave (so entradas usadas).
+- Prova host: test_gif rc0, golden_crc D1195719,
+  test_gpu_classifier rc0, test_gpu_sink_plan rc0 + ASan/UBSan
+  (rt9_pure: disp_is_z nao apresenta 140, apresenta FRAME
+  CT24 ou fallback; paginas exatas; atlas LRU). Sync ur_novo
+  diff vazio, threaded -O3 + sink -O2 Switch (build/switch),
+  ar 74, relink manual libdeko3d (nao debug), elf2nro --nacp,
+  NRO0, strings GS-DIRECT rt9/rt9_* no ELF. Eden nao rodado
+  (MemAvailable <4,5GB na sessao).
+- Gate log (mesmo clock/cena, tela manda): direct_frame>0,
+  GS-DIRECT fbp!=140 (FRAME 0/210 psm=1), submit_prims
+  maioria, replay baixo, readback_kb e tex_kb por present
+  despencando vs tf5o, rt9_fbexact_skip>0, rt8_hash skip>>full,
+  atlas resets~0, HUD 100%, barra especial segmentada, zero
+  artefato, present vs 100/150/150. Riscos p/ revisao: FRAME
+  ctx pode ser o buffer em desenho (paridade com scanout CPU
+  que apresentava o mesmo candidato; held so existia p/
+  0/CT32), alfa CT24 0x80 no present, atlas/staging maior
+  (tex 8MB, staging ~12MB/slot), evict de slot com draw em
+  fila (ordem da mesma queue protege).
+- NRO rt9 gerado (24/12/2026): entrega-jogo/urban-gpu-rt9.nro
+  sha256 f3fc398e (90771512 B). NAO entregue ao Victor;
+  revisao IA do pai antes.

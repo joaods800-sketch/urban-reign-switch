@@ -10,16 +10,25 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt8, aguardando teste)
+## Estado em 24/12/2026 (snapshot rt9, aguardando teste/revisao)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
   corrigida (causa: prims AA1 descartadas; `skip_aa1=0` no log).
 - Fluidez ainda fora da meta: entrega só a ≤33 ms/frame provado em combate
   (p95, não só mediana; 1080p depois). A tela do dono manda sobre a mediana.
-- **rt7 e rt8 ainda NÃO foram testadas no Switch nem liberadas em revisão
-  externa de verdade** — consultores só confirmaram recebimento e pediram o
-  pacote completo. Este snapshot existe justamente para essa revisão.
+- **rt8 foi testada (log tf5o): tela branca** — direct present apresentou
+  DISPFB=140/CT16S, que é o ZBP (depth alias, nunca exibível), e o FRAME
+  real 0/210 CT24 nem era aceito no gate. Maioria GPU ok
+  (submit_prims tier3 131.480, replay=85), mas mat=2473 (fbmat=2431),
+  readback 5,4GB, tex_kb 9,9GB, atlas resets=294, hash memo 1/45829.
+- **rt9 (este snapshot, NÃO testada nem liberada em revisão)**: direct
+  nunca apresenta DISPFB 16-bit == ZBP ativo — apresenta o epoch do FRAME
+  ctx (CT24 aceito) ou cai pro scanout CPU; feedback/barreira com páginas
+  exatas e materialize parcial (só rects do footprint); atlas 2048x1024
+  com evict LRU em vez de reset; hash memo por página escrita. Gate:
+  direct_frame>0, GS-DIRECT fbp!=140, readback/tex_kb por present
+  despencando, HUD 100%, zero artefato, present vs 100/150/150 ms.
 
 ### Linha do tempo GPU (logs reais no Switch)
 
@@ -32,7 +41,8 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 | rt5 | cobertura/blend dual/cache hash, readback zerado, present direto GPU; present 33/150/251 mas **fps caiu e bug visual na tela** — mediana enganou |
 | rt6 | batch feedback acumulando, flush de cópia antes do tri; present 33/75/251, submit 1.046 prims 66.064, replay 40.445 — dono: fps baixo, bug visual, GPU ainda não trabalha direito |
 | rt7 | sprite maioria GPU, crop de textura+cache, ordem replay/CLUT — **sem teste/log ainda** |
-| rt8 | 2 epochs RT residentes, atlas multi-textura, barreira/recusa fina por retângulo, feedback materializa-e-aceita, direct present CT16S — **sem teste/log ainda** |
+| rt8 | 2 epochs RT residentes, atlas multi-textura, barreira/recusa fina por retângulo, feedback materializa-e-aceita, direct present CT16S — **testada: tela branca (direct no depth 140), present 100/150/150** |
+| rt9 | direct FRAME/CT24 (depth nunca apresenta), feedback páginas exatas parcial, atlas 2048x1024 LRU, hash memo por página — **sem teste/log ainda** |
 
 ### O que a revisão precisa responder
 

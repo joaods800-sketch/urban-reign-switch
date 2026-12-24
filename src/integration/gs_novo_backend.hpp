@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "gs/clut.hpp"
+#include "gs/gpu_sink_plan.hpp"
 #include "gs/gs_core.hpp"
 #include "gs/raw_gif_batch.hpp"
 #include "gs/scanout.hpp"
@@ -45,6 +46,9 @@ struct GsNovoBackendStats {
   uint64_t nz_log_lines = 0; uint32_t last_nz_pixels = 0, last_nz_vram_words = 0;
   uint32_t last_presented_fbp = 0, last_presented_psm = 0;
   uint64_t present_frame_fallbacks = 0;
+  // rt9 direct present: FRAME quando DISPFB=ZBP alias.
+  uint64_t direct_frame = 0, direct_skip_z = 0;
+  uint64_t direct_skip_incomplete = 0;
   uint64_t nz_buf_log_lines = 0;
 };
 
@@ -245,46 +249,65 @@ class GsNovoBackend final : public GSRasterBackend {
     stats_.last_present_fbp = fbp;
     stats_.last_pmode = pmode;
     stats_.last_present_used_fb0_fallback = used_fb0_fallback;
-    // Present direto GPU (rt5): RT residente -> swapchain sem
-    // readback/scanout CPU. Gate no sink (epoch=frame, draw GPU
-    // no epoch, fence watchdog); HUD CPU no frame invalida o
-    // epoch e cai aqui p/ materialize+scanout com HUD. Flag
+    // Present direto GPU (rt9): RT residente -> swapchain sem
+    // readback/scanout CPU. DISPFB 16-bit == ZBP ativo e depth
+    // alias, NUNCA exibivel (log tf5o rt8: direct fbp=140/CT16S
+    // = tela branca); nesse caso apresenta o epoch do FRAME
+    // real ctx (0/210 CT24 incluso) via gpu_direct_choose, ou
+    // cai p/ scanout CPU (imagem correta sempre). Flag
     // gs_gpu_direct_present_off no recomp desliga (callback nulo).
     if (direct_present_cb_ && core_.gpu_sink() &&
-        (psm == sw::PSMCT32 || psm == sw::PSMCT16 ||
-         psm == sw::PSMCT16S) &&
         dbx == 0 && dby == 0 && !core_.pending_copy_valid()) {
-      core_.flush_gpu_batch(GpuFlushReason::StateChange);
-      alignas(16) unsigned char view_buf[256];
-      if (core_.gpu_sink()->direct_present_prepare2(
-              fbp, fbw, psm, int(w), int(h), view_buf) &&
-          direct_present_cb_(view_buf, w, h)) {
-        dirty_ = false;
-        if (stats_.present_count <= 3 ||
-            (stats_.present_count % 300u) == 0) {
-          char dl[512];
-          std::snprintf(dl, sizeof(dl),
-            "GS-DIRECT rt8 present=%llu fbp=%u fbw=%u psm=%u w=%u h=%u div=%llu submit_prims=%llu replay=%llu\n",
-            (unsigned long long)stats_.present_count, fbp, fbw, psm, w, h,
-            (unsigned long long)core_.stats().gpu_diverted_tris,
-            (unsigned long long)core_.stats().gpu_submit_tier_prims[3],
-            (unsigned long long)core_.stats().gpu_fallback_tris);
+      const GpuDirectChoice choice = gpu_direct_choose(
+          fbp, fbw, psm, core_.active_zbp(0), core_.active_zbp(1),
+          GpuDirectCand{core_.active_fbp(0), core_.active_fbw(0),
+                        core_.active_psm(0)},
+          GpuDirectCand{core_.active_fbp(1), core_.active_fbw(1),
+                        core_.active_psm(1)});
+      if (!choice.ok) {
+        if (choice.disp_is_z) ++stats_.direct_skip_z;
+      } else {
+        core_.flush_gpu_batch(GpuFlushReason::StateChange);
+        alignas(16) unsigned char view_buf[256];
+        if (core_.gpu_sink()->direct_present_prepare2(
+                choice.fbp, choice.fbw, choice.psm, int(w), int(h),
+                view_buf) &&
+            direct_present_cb_(view_buf, w, h)) {
+          dirty_ = false;
+          if (choice.cand >= 0) ++stats_.direct_frame;
+          stats_.last_presented_fbp = choice.fbp;
+          stats_.last_presented_psm = choice.psm;
+          if (stats_.present_count <= 3 ||
+              (stats_.present_count % 300u) == 0) {
+            char dl[640];
+            std::snprintf(dl, sizeof(dl),
+              "GS-DIRECT rt9 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu\n",
+              (unsigned long long)stats_.present_count, fbp, psm,
+              choice.fbp, choice.fbw, choice.psm, choice.cand, w, h,
+              (unsigned long long)stats_.direct_frame,
+              (unsigned long long)stats_.direct_skip_z,
+              (unsigned long long)stats_.direct_skip_incomplete,
+              (unsigned long long)core_.stats().gpu_diverted_tris,
+              (unsigned long long)core_.stats().gpu_submit_tier_prims[3],
+              (unsigned long long)core_.stats().gpu_fallback_tris);
 #ifdef UR_NOVO_HAS_LOG
-          urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
-          if (gpu_sink_owned_) { char gsl[1024];
-            if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0)
-              urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl); }
+            urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
+            if (gpu_sink_owned_) { char gsl[2048];
+              if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0)
+                urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl); }
 #else
-          std::fprintf(stderr, "%s", dl);
+            std::fprintf(stderr, "%s", dl);
 #endif
+          }
+          PresentationFrame frame;
+          frame.width = w; frame.height = h;
+          frame.displayFbp = fbp; frame.sourceFbp = choice.fbp;
+          frame.usedPreferred = request.hasPreferredSource;
+          frame.gpuPresented = true; frame.newContent = true;
+          frame.contentSeq = content_seq_;
+          return frame;
         }
-        PresentationFrame frame;
-        frame.width = w; frame.height = h;
-        frame.displayFbp = fbp; frame.sourceFbp = fbp;
-        frame.usedPreferred = request.hasPreferredSource;
-        frame.gpuPresented = true; frame.newContent = true;
-        frame.contentSeq = content_seq_;
-        return frame;
+        ++stats_.direct_skip_incomplete;  // epoch ausente/invalido
       }
     }
     // Fallback: materializa RT na VRAM e scanout CPU (ordem).
@@ -740,7 +763,7 @@ class GsNovoBackend final : public GSRasterBackend {
         std::fprintf(stderr, "%s", s2l);
 #endif
       }
-      if (gpu_sink_owned_) { char gsl[1024];
+      if (gpu_sink_owned_) { char gsl[2048];
         if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0) {
 #ifdef UR_NOVO_HAS_LOG
           urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl);

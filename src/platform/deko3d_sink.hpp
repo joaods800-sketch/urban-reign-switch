@@ -86,6 +86,13 @@ struct Deko3dSinkStats {
   uint64_t dual_pass_segs = 0, ct16_blend_segs = 0;
   uint64_t direct_skip_psm = 0, direct_skip_epoch = 0;
   uint64_t readback_chunks = 0;
+  // rt9: direct FRAME/CT24, feedback parcial exato, atlas LRU.
+  uint64_t direct_ct24 = 0;         // direct present CT24
+  uint64_t direct_skip_z = 0;       // alvo 16-bit == ZBP epoch
+  uint64_t direct_skip_incomplete = 0;  // sem epoch/valido
+  uint64_t feedback_partial = 0;    // mat so rects do footprint
+  uint64_t feedback_exact_skip = 0; // intervalo cruzava, pagina nao
+  uint64_t atlas_evictions = 0;     // slot LRU reusado sem reset
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

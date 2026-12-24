@@ -591,11 +591,72 @@ static void test_rt8_pure() {
   auto* b = at.alloc(22, 256, 256);
   CHECK(a && b && (ax != b->x || ay != b->y));
   CHECK(at.find(11) && at.find(11)->x == ax);
-  CHECK(at.alloc(33, 1024, 1024) == nullptr);  // nao cabe c/ ocupados
+  CHECK(at.alloc(33, 2048, 1024) == nullptr);  // nao cabe c/ ocupados
   at.reset();
   CHECK(at.find(11) == nullptr);
-  CHECK(at.alloc(33, 1024, 1024) != nullptr);
+  CHECK(at.alloc(33, 2048, 1024) != nullptr);  // atlas rt9 2048x1024
   std::printf("rt8_pure: fbmsk/atest/subtract/atlas OK\n");
+}
+
+static void test_rt9_pure() {
+  // Direct present: DISPFB=140/CT16S == ZBP nunca apresenta;
+  // FRAME ctx CT24 (0/210) apresenta; sem FRAME = fallback.
+  const GpuDirectCand frame210{210, 10, sw::PSMCT24};
+  const GpuDirectCand frame0{0, 10, sw::PSMCT24};
+  const GpuDirectCand z140{140, 10, sw::PSMCT16S};
+  GpuDirectChoice ch = gpu_direct_choose(
+      140, 10, sw::PSMCT16S, 140, 140, frame210, frame210);
+  CHECK(ch.ok && ch.disp_is_z && ch.cand == 0 &&
+        ch.fbp == 210 && ch.psm == sw::PSMCT24);
+  ch = gpu_direct_choose(140, 10, sw::PSMCT16S, 140, 210,
+                         z140, frame0);
+  CHECK(ch.ok && ch.cand == 1 && ch.fbp == 0);
+  ch = gpu_direct_choose(140, 10, sw::PSMCT16S, 140, 140,
+                         z140, z140);
+  CHECK(!ch.ok && ch.disp_is_z);  // direct_skip_z -> scanout CPU
+  ch = gpu_direct_choose(0, 10, sw::PSMCT24, 140, 140,
+                         frame210, frame210);
+  CHECK(ch.ok && !ch.disp_is_z && ch.cand == -1 && ch.fbp == 0);
+  ch = gpu_direct_choose(140, 10, sw::PSMCT16S, 210, 210,
+                         frame0, frame0);
+  CHECK(ch.ok && ch.cand == -1 && ch.fbp == 140);  // HUD legit
+  ch = gpu_direct_choose(0, 10, sw::PSMT8, 140, 140,
+                         frame210, frame210);
+  CHECK(!ch.ok && !ch.disp_is_z);
+  // Paginas exatas: fullscreen CT24 fbw10 = 140 paginas, sem gap.
+  std::vector<uint32_t> pages;
+  gpu_rect_pages(GpuRect{0, 0, 640, 448}, 0, 10, sw::PSMCT24, pages);
+  CHECK(pages.size() == 140u && pages.front() == 0 &&
+        pages.back() == 139);
+  // Rect estreito nao cruza pagina vizinha (intervalo cruzava).
+  const std::vector<uint32_t> foot = {5u};
+  CHECK(!gpu_rect_hits_pages(GpuRect{0, 0, 64, 32}, 0, 10,
+                             sw::PSMCT24, foot));
+  CHECK(gpu_rect_hits_pages(GpuRect{320, 0, 384, 32}, 0, 10,
+                            sw::PSMCT24, foot));
+  // Footprint exato sem gap de stride: crop 64x32 tbw=8 (stride
+  // T8=4) so pagina base, nao [base, base+stride).
+  GpuTextureUpload t;
+  t.present = true; t.tex0.tbp0 = 300 * 32; t.tex0.tbw = 8;
+  t.tex0.psm = sw::PSMT8; t.tex0.tw = 8; t.tex0.th = 8;
+  t.crop_x = 0; t.crop_y = 0; t.crop_w = 64; t.crop_h = 32;
+  std::vector<uint32_t> fp;
+  gpu_tex_footprint_page_list(t, fp);
+  CHECK(fp.size() == 1u && fp[0] == 300u);
+  // Atlas LRU: cheio, evict reusa LRU nao protegido; chave
+  // evictada some (nunca bind velho), protegido fica.
+  GpuTexAtlas at;
+  CHECK(at.alloc(1, 1024, 1024) != nullptr);
+  CHECK(at.alloc(2, 1024, 1024) != nullptr);
+  CHECK(at.find(1) != nullptr);  // 1 vira MRU, 2 e LRU
+  auto* sl = at.alloc_evict(3, 512, 512, std::vector<uint64_t>{});
+  CHECK(sl != nullptr && !sl->uploaded && at.evictions == 1);
+  CHECK(at.find(2) == nullptr && at.find(1) != nullptr &&
+        at.find(3) != nullptr);
+  sl = at.alloc_evict(4, 512, 512, std::vector<uint64_t>{1, 3});
+  CHECK(sl == nullptr);  // tudo protegido: reset e do sink
+  std::printf("rt9_pure: direct z-alias/CT24, paginas exatas, "
+              "atlas LRU OK\n");
 }
 
 int main() {
@@ -624,6 +685,7 @@ int main() {
   }
   test_resident_rt();
   test_rt8_pure();
+  test_rt9_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();
