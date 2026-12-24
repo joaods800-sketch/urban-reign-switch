@@ -23,6 +23,10 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   corrigido+teste. Host/ASan rc0, golden D1195719.
   Gate: tex_up/p<10, unrepresented=0, ms/p -15 sem replay
   subir, HUD 100%, zero artefato, tela manda.
+  NRO gerado (fora do repo) sha256
+  44469e196fcd6f7e23a3f7882e86ea3cdc3f41bc3d7bcfa7a6815901dc01a7ba
+  (90791992 B); revisao independente LIBERA; host fresco
+  sink_plan/classifier/gif + ASan rc0. NAO entregue.
 - **rt15 testada (log 57kd)**: gameplay ~151ms/present
   (1581/460/1600), direct gameplay 78%, resets 306->0,
   inval 192->1, epoch 351->3 — mas WS ciclico ~1,85Mpx/p

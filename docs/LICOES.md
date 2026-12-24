@@ -1868,3 +1868,17 @@ direct, tela manda): tex_up/p<10, evict/multi/retry ~0,
 unrepresented=0, rt17_us somando a fatia invisivel,
 ms/present caindo >=15 sem replay subir, direct>=78%,
 HUD 100%, barra segmentada, zero artefato.
+
+Build rt17 (24/12/2026, aprovacao Joao "aprovo sempre"):
+devkitpro restaurado do backup p/ /opt, sync ur_novo diff
+vazio (3 arquivos rt17), threaded -O3 + sink -O2, ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp, HOMEBREW/NRO0,
+strings rt17_us/rt17_img no ELF. Host fresco -O1
+sink_plan/classifier/gif rc0, ASan+UBSan sink_plan rc0.
+Revisao independente read-only LIBERA (oraculo 3x4000 ops
+ASan: zero overlap, protegido nunca evictado, invariante
+live+free; format_stats 176=176; ressalvas: censo polui
+add_us, hist conta tris, check protegido do teste vazio).
+NRO entrega-jogo/urban-gpu-rt17.nro sha256
+44469e196fcd6f7e23a3f7882e86ea3cdc3f41bc3d7bcfa7a6815901dc01a7ba
+(90791992 B), NAO entregue ao Joao. Eden nao rodado.
