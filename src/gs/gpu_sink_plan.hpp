@@ -579,6 +579,22 @@ inline GpuDirectEpochPick gpu_direct_epoch_pick(
       pick.slot >= 0 && old_pick >= 0 && old_pick != pick.slot;
   return pick;
 }
+// rt13: classe do nokey (log tbb2: 872 nokey, 796 pre-GPU
+// sem epoch -- contador global diluia o gameplay 322/404).
+// 0=noepoch (nenhum slot valido) 1=wrongkey (epoch valido,
+// fbp alvo ausente) 2=wrongpsm (fbp casa, psm incompativel).
+inline int gpu_direct_nokey_class(uint32_t fbp, uint32_t psm,
+                                  const GpuDirectEpochCand* cands,
+                                  int n) {
+  bool any_valid = false, fbp_hit = false;
+  for (int i = 0; i < n; ++i) {
+    if (!cands[i].key_valid) continue;
+    any_valid = true;
+    if (cands[i].fbp == fbp) fbp_hit = true;
+  }
+  if (!any_valid) return 0;
+  return fbp_hit ? 2 : 1;
+}
 // rt12 fence GPU%: delta submit->fence so conta com ts valido e
 // capado no timeout do fence (slot sem submit somava desde a
 // epoch do Clock: 1,4e16 us no log tpv6).

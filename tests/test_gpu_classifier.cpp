@@ -266,9 +266,9 @@ static void test_classifier() {
     // feedback suspeito elegivel (sink decide).
     s = t; s.alpha_reg = 0x44;  // (Src-Dst)*As+Dst
     CHECK(gpu_classify(s).eligible);
-    // rt12c state_key por classe blend: identidade (0), dual
-    // C>128 (1) e outro real (2) nao dividem batch -- recusa
-    // dual nao arrasta os outros p/ replay.
+    // rt12c/rt13 state_key: so dual C>128 (1) separa batch;
+    // identidade (0) e outro real (2) dividem (alpha por
+    // segmento) -- separar 0/2 fragmentou batches no tbb2.
     {
       GpuPrimState id = t;  // alpha 0xa identidade
       GpuPrimState du = t; du.alpha_reg = 0x44;
@@ -279,7 +279,7 @@ static void test_classifier() {
       CHECK(gpu_classify(du).blend_class == 1);
       CHECK(gpu_classify(ot).blend_class == 2);
       CHECK(gpu_classify(du).state_key != gpu_classify(id).state_key);
-      CHECK(gpu_classify(ot).state_key != gpu_classify(id).state_key);
+      CHECK(gpu_classify(ot).state_key == gpu_classify(id).state_key);
       CHECK(gpu_classify(ot).state_key != gpu_classify(du).state_key);
       CHECK(gpu_classify(ot).eligible);
       // Premul nocivo (Src-Dst)*As+Src: inelegivel contado.

@@ -1292,6 +1292,19 @@ static void test_rt12c_pure() {
               "outro OK\n");
 }
 
+static void test_rt13_pure() {
+  // nokey class: noepoch / wrongkey / wrongpsm
+  GpuDirectEpochCand c[2];
+  CHECK(gpu_direct_nokey_class(0, sw::PSMCT32, c, 2) == 0);
+  c[0].key_valid = true; c[0].fbp = 140; c[0].fbw = 10;
+  c[0].frame_psm = sw::PSMCT16S; c[0].zbp = 140;
+  CHECK(gpu_direct_nokey_class(0, sw::PSMCT32, c, 2) == 1);
+  c[1].key_valid = true; c[1].fbp = 0; c[1].fbw = 10;
+  c[1].frame_psm = sw::PSMCT16S; c[1].zbp = 210;
+  CHECK(gpu_direct_nokey_class(0, sw::PSMCT32, c, 2) == 2);
+  std::printf("rt13_pure: nokey class OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -1324,6 +1337,7 @@ int main() {
   test_rt12_pure();
   test_rt12b_pure();
   test_rt12c_pure();
+  test_rt13_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

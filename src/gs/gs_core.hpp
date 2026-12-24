@@ -372,6 +372,36 @@ class GsCore {
     return {(base_word + first_cell * 2048u) / 2048u,
             (base_word + (last_cell + 1u) * 2048u + 2047u) / 2048u};
   }
+  // rt13: ranges EXATOS por linha de pagina. rect_pages linear
+  // incluia os gaps de stride (fbw=10, bbox estreito: intervalo
+  // ~5x as paginas reais) -- touch do rt12c materializava/
+  // subtraia pagina que o prim nem tocava (log tbb2:
+  // refuse_mat 1642 vs 77, subpx 248M vs 25M, p95 250 vs 100
+  // mesmo com clock maior). Mesmo erro de gap que a rt9 tirou
+  // do materialize, reintroduzido pelo touch.
+  static void rect_page_ranges(
+      uint32_t base_blocks, uint32_t bw, uint32_t psm, int32_t x,
+      int32_t y, int32_t w, int32_t h,
+      std::vector<std::pair<uint32_t, uint32_t>>& out) {
+    uint32_t page_w = 64, page_h = 32, stride = std::max(1u, bw);
+    if (psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max(1u, bw >> 1); }
+    else if (psm == sw::PSMT4) { page_w = 128; page_h = 128; stride = std::max(1u, bw >> 1); }
+    else if (psm == sw::PSMCT16 || psm == sw::PSMCT16S ||
+             psm == sw::PSMZ16 || psm == sw::PSMZ16S) page_h = 64;
+    const int32_t x0 = std::max(0, x), y0 = std::max(0, y);
+    const int32_t x1 = std::max(x0 + 1, x + w);
+    const int32_t y1 = std::max(y0 + 1, y + h);
+    const uint32_t base_word = base_blocks * 64u;
+    const uint32_t cx0 = uint32_t(x0) / page_w;
+    const uint32_t cx1 = uint32_t(x1 - 1) / page_w;
+    for (uint32_t ry = uint32_t(y0) / page_h;
+         ry <= uint32_t(y1 - 1) / page_h; ++ry) {
+      const uint32_t c0 = ry * stride + cx0;
+      const uint32_t c1 = ry * stride + cx1;
+      out.push_back({(base_word + c0 * 2048u) / 2048u,
+                     (base_word + (c1 + 1u) * 2048u + 2047u) / 2048u});
+    }
+  }
   // Prim CPU: touch so importa com batch pendente ou epoch dirty;
   // sem isso nao calcula nem aloca (rt5 alocava vector por prim
   // CPU no caminho quente -- fps caiu no log 5dyj).
@@ -391,10 +421,10 @@ class GsCore {
     int32_t bx0, by0, bx1, by1;
     prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
     const uint32_t fbw = std::max<uint32_t>(1, fbw_[c]);
-    write_out.push_back(rect_pages(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
-                                   bx1 - bx0, by1 - by0));
-    write_out.push_back(rect_pages(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
-                                   bx1 - bx0, by1 - by0));
+    rect_page_ranges(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
+                     bx1 - bx0, by1 - by0, write_out);
+    rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
+                     bx1 - bx0, by1 - by0, write_out);
     if ((prim_ >> 4) & 1u) {  // footprint amostrado (leitura)
       int u_lo = vq_[0].u16 >> 16, u_hi = u_lo;
       int v_lo = vq_[0].v16 >> 16, v_hi = v_lo;
@@ -413,9 +443,10 @@ class GsCore {
                        int((clamp_[c] >> 24) & 0x3FFu),
                        int((clamp_[c] >> 34) & 0x3FFu),
                        int(tex0_[c].height()), sv_lo, sv_hi);
-      read_out.push_back(rect_pages(
+      rect_page_ranges(
           tex0_[c].tbp0, std::max<uint16_t>(1, tex0_[c].tbw),
-          tex0_[c].psm, su_lo, sv_lo, su_hi - su_lo, sv_hi - sv_lo));
+          tex0_[c].psm, su_lo, sv_lo, su_hi - su_lo, sv_hi - sv_lo,
+          read_out);
     }
   }
   void set_pal_slots(int n) { pal_slots_ = n < 1 ? 1 : n > 64 ? 64 : n; }
@@ -947,14 +978,11 @@ class GsCore {
       const int32_t rrh = int32_t((trxreg_ >> 32) & 0xFFFu);
       std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
       if (dir == 0 || dir == 2)
-        wr.push_back(rect_pages(dbp, dbw, dpsm, dsax, dsay,
-                                rrw, rrh));
+        rect_page_ranges(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, wr);
       if (dir == 2)
-        rd.push_back(rect_pages(sbp, sbw, spsm, ssax, ssay,
-                                rrw, rrh));
+        rect_page_ranges(sbp, sbw, spsm, ssax, ssay, rrw, rrh, rd);
       if (dir == 1)  // LOCAL->HOST: leitura do src
-        rd.push_back(rect_pages(sbp, sbw, spsm, ssax, ssay,
-                                rrw, rrh));
+        rect_page_ranges(sbp, sbw, spsm, ssax, ssay, rrw, rrh, rd);
       flush_gpu_batch_touch2(GpuFlushReason::Xfer, wr, rd);
     }
     st_.survey.barrier();

@@ -391,7 +391,10 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
   // rt12c: classe de blend na chave (0 sem/identidade, 1 dual
   // C>128, 2 outro real): recusa dual do sink (sonda) nao
   // arrasta prim de outra classe no mesmo batch p/ replay.
-  h = mix(h, uint64_t(d.blend_class) + 0xB1E4Dull);
+  // rt13: so a classe 1 separa -- 0 e 2 submetem igual (alpha
+  // por segmento no sink); separar 0/2 fragmentou batches
+  // 11257->22876 no log tbb2 sem ganho (colateral ja era 0).
+  h = mix(h, uint64_t(d.blend_class == 1 ? 1 : 0) + 0xB1E4Dull);
   h = mix(h, s.prim & (1u << 4));  // tme
   if (tme && is_tri) h = mix(h, iip ? 1u : 0u);
   h = mix(h, uint64_t(s.fbp) | (uint64_t(s.fbw) << 16) |

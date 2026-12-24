@@ -879,7 +879,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt12b_direct_fresh=%llu "
       "rt12c_refuse_touch=%llu/%llu rt12c_premul=%llu/0x%llx "
       "rt12c_dual_refused_prims=%llu/%llu rt12c_probe_px=0x%x/0x%x "
-      "rt12c_direct_other_mat=%llu refuse_premul=%llu/%llu",
+      "rt12c_direct_other_mat=%llu refuse_premul=%llu/%llu "
+      "rt13_nokey=%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1004,7 +1005,10 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       s.rt12c_blend_probe_px, s.rt12c_blend_probe2_px,
       (unsigned long long)s.rt12c_direct_other_mat,
       (unsigned long long)s.refusals[int(GpuSinkRefusal::PremulClamp)],
-      (unsigned long long)s.refusal_prims[int(GpuSinkRefusal::PremulClamp)]);
+      (unsigned long long)s.refusal_prims[int(GpuSinkRefusal::PremulClamp)],
+      (unsigned long long)s.rt13_nokey_noepoch,
+      (unsigned long long)s.rt13_nokey_wrongkey,
+      (unsigned long long)s.rt13_nokey_wrongpsm);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -2320,23 +2324,24 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
       ++im.stats.rt12c_premul_refused;
       im.stats.rt12c_premul_alpha_reg = plan.alpha_reg;
     }
-    auto pages = [&](uint32_t base, uint32_t psm) {
-      const int ph = (psm == sw::PSMCT16 || psm == sw::PSMCT16S ||
-                      psm == sw::PSMZ16 || psm == sw::PSMZ16S)
-                         ? 64 : 32;
-      const int x0 = std::max(0, batch.bx0);
-      const int y0 = std::max(0, batch.by0);
-      const int x1 = std::max(x0 + 1, batch.bx1);
-      const int y1 = std::max(y0 + 1, batch.by1);
-      const uint32_t bw = std::max<uint32_t>(1, batch.fbw);
-      return std::pair<uint32_t, uint32_t>{
-          base + uint32_t(y0 / ph) * bw + uint32_t(x0 >> 6),
-          base + uint32_t((y1 - 1) / ph) * bw +
-              uint32_t((x1 - 1) >> 6) + 1u};
-    };
-    const std::vector<std::pair<uint32_t, uint32_t>> wr = {
-        pages(batch.fbp, batch.st.frame_psm),
-        pages(batch.zbp, batch.st.zpsm)};
+    // rt13: wr EXATO (paginas do bbox FB+Z coalescidas), nao
+    // intervalo linear com gaps de stride -- subtract linear
+    // matava valid de pagina nao escrita (subpx 248M no tbb2)
+    // e forcava re-seed/readback a toa.
+    std::vector<std::pair<uint32_t, uint32_t>> wr;
+    {
+      std::vector<uint32_t> pg;
+      const GpuRect bb{std::max(0, batch.bx0), std::max(0, batch.by0),
+                       std::max(1, batch.bx1), std::max(1, batch.by1)};
+      gpu_rect_pages(bb, batch.fbp, batch.fbw, batch.st.frame_psm, pg);
+      gpu_rect_pages(bb, batch.zbp, batch.fbw, batch.st.zpsm, pg);
+      std::sort(pg.begin(), pg.end());
+      pg.erase(std::unique(pg.begin(), pg.end()), pg.end());
+      for (uint32_t p : pg) {
+        if (!wr.empty() && wr.back().second == p) ++wr.back().second;
+        else wr.push_back({p, p + 1u});
+      }
+    }
     // rt11: replay CPU LE a textura e ESCREVE o bbox. Dirty que
     // cruza footprint u bbox materializa (parcial, ordem
     // cronologica) ANTES do replay -- senao le texel velho da
@@ -2578,7 +2583,14 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
     }
     ++im.stats.direct_skip_incomplete;
     if (pick.stale_blocked) ++im.stats.rt11_direct_empty;
-    if (!pick.key_found) ++im.stats.rt11_direct_nokey;
+    if (!pick.key_found) {
+      ++im.stats.rt11_direct_nokey;
+      const int nk = gpu_direct_nokey_class(fbp, psm, cands,
+                                            im.epochs_);
+      if (nk == 0) ++im.stats.rt13_nokey_noepoch;
+      else if (nk == 1) ++im.stats.rt13_nokey_wrongkey;
+      else ++im.stats.rt13_nokey_wrongpsm;
+    }
     return fallback();
   }
   if (pick.overrode_exact_first) ++im.stats.rt12b_direct_fresh;

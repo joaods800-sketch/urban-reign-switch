@@ -135,6 +135,8 @@ struct Deko3dSinkStats {
   uint32_t rt12c_blend_probe_px = 0xDEADBEEFu;
   uint32_t rt12c_blend_probe2_px = 0xDEADBEEFu;
   uint64_t rt12c_direct_other_mat = 0;
+  uint64_t rt13_nokey_noepoch = 0, rt13_nokey_wrongkey = 0,
+           rt13_nokey_wrongpsm = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

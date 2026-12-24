@@ -1562,3 +1562,42 @@ colateral~0, refuse_premul/survey premul so equacao nociva,
 rt12c_refuse_touch>0 sem artefato, rt12c_direct_other_mat
 sem frame velho, census drop sao (sem underflow), HUD 100%,
 zero artefato, direct maioria, present vs 33/100/250.
+
+## rt13 (24/12/2026) — log tbb2 piorou: touch linear com gaps
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+Log rt12 tbb2 present 33/250/250 vs rt11 tpv6 33/100/250,
+mesmo com clock MAIOR (1785/768 vs 1581/460). Diagnostico:
+1. Touch do rt12c entrava como intervalo LINEAR de paginas
+(rect_pages first..last cell) incluindo gaps de stride
+(fbw=10, bbox estreito ~5x paginas reais): refuse_mat
+1642 vs 77, fbpartial 1309 vs 7, subpx 248M vs 25M,
+readback 1.115GB vs 0.881, merge 6.70s vs 5.72. Mesmo erro
+de gap que a rt9 tirou do materialize. Correcao:
+rect_page_ranges exato por linha de pagina (cpu_prim_touch +
+xfer) e wr exato coalescido no refuse_fine.
+2. state_key por classe blend separava 0/2 sem ganho
+(colateral ja 0): batches 11257->22876, segs dobrou.
+Correcao: so classe 1 (dual C>128) separa; 0/2 dividem
+batch (alpha por segmento no sink).
+3. Direct 322/1200 e diluicao: presents 1-796 pre-GPU sem
+epoch (submits=0, nokey=796); gameplay 322/404=79.7%
+direct. psmflex=0 porque epoch cena era exato CT32.
+Telemetria rt13_nokey=noepoch/wrongkey/wrongpsm.
+Mantidos: HUD, golden D1195719, fallback/watchdog, dual
+C>128 recusado (probe 0xff7f7f7f/0xffffffff, 612876 prims
+replay = maior recusa restante, multipass proximo degrau),
+tex thrash (tex_up 16550, evict 2268) sem mudanca nesta
+pilha. Host -O1 rc0 test_gpu_sink_plan (rt13_pure),
+test_gpu_classifier, test_gif; ASan+UBSan sink_plan rc0.
+Sem Eden (memoria). Revisao independente read-only LIBERA.
+Build Switch: sync ur_novo diff vazio, threaded -O3 +
+sink -O2 (devkitpro do backup, /opt sumiu), ar 74, relink
+libdeko3d nao-debug, elf2nro --nacp. NRO
+entrega-jogo/urban-gpu-rt13.nro sha256
+952ab2b35634b1fef897cb71c51bf6687b5577f909881655fa3f83685cb95373
+(90767416 B, strings rt13_nokey no ELF).
+Gate proximo log (mesmo clock/cena, tela manda): p95 voltar
+<=100, refuse_mat/fbpartial/subpx despencando, batches
+caindo, direct gameplay >=80%, rt13_nokey noepoch so
+pre-GPU, HUD 100%, barra segmentada, zero artefato.

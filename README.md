@@ -10,9 +10,22 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt12c, aguardando revisao IA; rt11 testada log tpv6)
+## Estado em 24/12/2026 (snapshot rt13, aguardando revisao IA; rt12 testada log tbb2)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
+- **rt12 testada (log tbb2): present 33/250/250, pior que rt11
+  33/100/250 mesmo com clock maior (1785/768 vs 1581/460).**
+  Causa: touch do rt12c como intervalo linear de paginas com
+  gaps de stride (refuse_mat 1642 vs 77, subpx 248M vs 25M) +
+  state_key por classe blend fragmentando batches
+  (11257->22876). Direct 322/1200 e diluicao pre-GPU
+  (796 presents sem epoch); gameplay 322/404=79.7% direct.
+- **rt13 (este snapshot, NAO entregue)**: touch exato por
+  linha de pagina, wr exato no refuse_fine, so classe dual
+  separa batch, telemetria rt13_nokey. NRO 952ab2b3
+  (90767416 B). Host rc0 + ASan sink_plan, revisao
+  independente LIBERA. Gate: p95<=100, refuse_mat/subpx/
+  batches caindo, HUD 100%, zero artefato, tela manda.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
   corrigida (causa: prims AA1 descartadas; `skip_aa1=0` no log).
 - Fluidez ainda fora da meta: entrega só a ≤33 ms/frame provado em combate
