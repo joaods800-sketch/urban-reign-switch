@@ -1597,6 +1597,93 @@ static void test_rt14_pure() {
               "paginas, fence, subtract OK\n");
 }
 
+static void test_rt15_pure() {
+  // Multi-eviction fail_nofit em L: nenhum slot isolado cabe
+  // (1024x512 pedido, slots 512x512), liberar vizinhos LRU +
+  // coalesce aloca sem reset; protegido intacto.
+  {
+    GpuTexAtlas at;
+    at.slots.push_back(GpuTexAtlas::Slot{1, 0, 0, 512, 512, 1, true});
+    at.slots.push_back(GpuTexAtlas::Slot{2, 512, 0, 512, 512, 2, true});
+    at.slots.push_back(GpuTexAtlas::Slot{3, 1024, 0, 512, 512, 3, true});
+    at.slots.push_back(GpuTexAtlas::Slot{4, 1536, 0, 512, 512, 4, true});
+    at.shelf_x = 2048; at.shelf_y = 512; at.shelf_h = 512;
+    auto* sl = at.alloc_evict_multi(9, 1024, 512,
+                                    std::vector<uint64_t>{4});
+    CHECK(sl != nullptr && sl->w == 1024 && sl->h == 512);
+    CHECK(at.find(4) != nullptr);  // protegido nunca some
+    CHECK(at.multi_victims >= 1);
+  }
+  // fail_prot: so slot protegido cabe -> nullptr sem tocar;
+  // protecao limpa (pos-flush) -> sucesso sem reset.
+  {
+    GpuTexAtlas at;
+    CHECK(at.alloc(1, 2048, 1024) != nullptr);
+    CHECK(at.alloc_evict_multi(2, 512, 512,
+                               std::vector<uint64_t>{1}) == nullptr);
+    CHECK(at.find(1) != nullptr && at.multi_victims == 0);
+    auto* sl = at.alloc_evict_multi(2, 512, 512, {});
+    CHECK(sl != nullptr && at.find(2) != nullptr);
+  }
+  // Garantia: protecao vazia + crop <= atlas sempre aloca,
+  // mesmo com shelf fragmentada e slots livres em L.
+  {
+    GpuTexAtlas at;
+    at.slots.push_back(GpuTexAtlas::Slot{0, 0, 0, 512, 1024, 0, false});
+    at.slots.push_back(GpuTexAtlas::Slot{0, 512, 0, 1536, 256, 0, false});
+    at.shelf_x = 2048; at.shelf_y = 1024; at.shelf_h = 0;
+    CHECK(at.alloc_evict_multi(5, 2048, 1024, {}) != nullptr);
+  }
+  // Oraculo multi: ops aleatorias, protegido nunca some, sem
+  // overlap, chaves unicas; protecao vazia sempre aloca.
+  {
+    GpuTexAtlas at;
+    uint32_t rng = 0x15ABCDEFu;
+    auto rnd = [&rng](uint32_t n) {
+      rng = rng * 1664525u + 1013904223u;
+      return (rng >> 8) % n;
+    };
+    uint64_t next_key = 1;
+    for (int i = 0; i < 2000; ++i) {
+      const int w = 32 * int(1 + rnd(16));
+      const int h = 32 * int(1 + rnd(16));
+      std::vector<uint64_t> protect;
+      for (const auto& s : at.slots)
+        if (s.key != 0 && rnd(4) == 0) protect.push_back(s.key);
+      const uint64_t key = next_key++;
+      auto* sl = at.alloc_evict_multi(key, w, h, protect);
+      if (protect.empty()) CHECK(sl != nullptr);
+      for (uint64_t k : protect) CHECK(at.find(k) != nullptr);
+      for (size_t a = 0; a < at.slots.size(); ++a) {
+        const auto& sa = at.slots[a];
+        CHECK(sa.x >= 0 && sa.y >= 0 && sa.w > 0 && sa.h > 0 &&
+              sa.x + sa.w <= GpuTexAtlas::kW &&
+              sa.y + sa.h <= GpuTexAtlas::kH);
+        for (size_t b = a + 1; b < at.slots.size(); ++b) {
+          const auto& sb = at.slots[b];
+          const bool overlap =
+              sa.x < sb.x + sb.w && sb.x < sa.x + sa.w &&
+              sa.y < sb.y + sb.h && sb.y < sa.y + sa.h;
+          CHECK(!overlap);
+          if (sa.key != 0) CHECK(sa.key != sb.key);
+        }
+      }
+    }
+  }
+  // Z24 quantize vs lround (oraculo), incl. clamp/teto.
+  for (int i = 0; i <= 100000; ++i) {
+    const float f = float(i) / 100000.0f;
+    const uint32_t want = std::min<uint32_t>(
+        uint32_t(std::lround(f * 16777216.0f)), 0xFFFFFFu);
+    CHECK(gpu_z24_quantize(f) == want);
+  }
+  CHECK(gpu_z24_quantize(1.0f) == 0xFFFFFFu);
+  CHECK(gpu_z24_quantize(2.0f) == 0xFFFFFFu);
+  CHECK(gpu_z24_quantize(-1.0f) == 0u);
+  CHECK(gpu_z24_quantize(0.0f) == 0u);
+  std::printf("rt15_pure: multi-evict/oraculo, z24 quantize OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -1631,6 +1718,7 @@ int main() {
   test_rt12c_pure();
   test_rt13_pure();
   test_rt14_pure();
+  test_rt15_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

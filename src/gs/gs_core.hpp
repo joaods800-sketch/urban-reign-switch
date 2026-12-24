@@ -412,7 +412,8 @@ class GsCore {
   // CPU no caminho quente -- fps caiu no log 5dyj).
   void flush_gpu_batch_cpu_prim(int nv) {
     if (gpu_sink_ &&
-        (!gpu_batch_.empty() || gpu_sink_->resident_dirty())) {
+        (!gpu_batch_.empty() || gpu_sink_->resident_dirty() ||
+         gpu_sink_->resident_valid())) {
       std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
       cpu_prim_touch(nv, wr, rd);
       gpu_sink_->set_barrier_touch2(wr, rd);
@@ -426,10 +427,27 @@ class GsCore {
     int32_t bx0, by0, bx1, by1;
     prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
     const uint32_t fbw = std::max<uint32_t>(1, fbw_[c]);
-    rect_page_ranges(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
-                     bx1 - bx0, by1 - by0, write_out);
-    rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
-                     bx1 - bx0, by1 - by0, write_out);
+    // rt15 touch exato por plano: FB+Z incondicional em write
+    // subtraia valid de cor E depth a cada prim CPU (dn1d
+    // subpx ~110% do frame/present, ciclo seed->mat->subtract).
+    // Z so escreve sem zmsk; Z so le com zte e ztst!=ALWAYS;
+    // FB so nao escreve com fbmsk total; FB le com blend/pabe/
+    // fbmsk parcial/atest fail que preserva dst. Duvida mantem.
+    const AlphaTestConfig at = decode_alpha_test(test_[c]);
+    const bool abe = ((prim_ >> 6) & 1u) != 0;
+    if (fbmsk_[c] != 0xFFFFFFFFu)
+      rect_page_ranges(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
+                       bx1 - bx0, by1 - by0, write_out);
+    if (abe || pabe_ || fbmsk_[c] != 0 ||
+        (at.enabled && at.fail_action != AlphaFailAction::Keep))
+      rect_page_ranges(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
+                       bx1 - bx0, by1 - by0, read_out);
+    if (!zmsk_[c])
+      rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
+                       bx1 - bx0, by1 - by0, write_out);
+    if (zte_[c] && ztst_[c] != 1u)
+      rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
+                       bx1 - bx0, by1 - by0, read_out);
     if ((prim_ >> 4) & 1u) {  // footprint amostrado (leitura)
       int u_lo = vq_[0].u16 >> 16, u_hi = u_lo;
       int v_lo = vq_[0].v16 >> 16, v_hi = v_lo;
@@ -3917,7 +3935,8 @@ inline void GsCore::flush_pending_copy() {
   // que cruza fonte/destino, subtrai valid do destino e
   // registra a escrita no memo (touch2 write=dst read=src).
   if (gpu_sink_ &&
-      (!gpu_batch_.empty() || gpu_sink_->resident_dirty())) {
+      (!gpu_batch_.empty() || gpu_sink_->resident_dirty() ||
+       gpu_sink_->resident_valid())) {
     std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
     cpu_prim_touch(2, wr, rd);
     gpu_sink_->set_barrier_touch2(wr, rd);

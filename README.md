@@ -10,9 +10,30 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt14, aguardando revisao IA; rt13 testada log ssnl)
+## Estado em 24/12/2026 (snapshot rt15, aguardando revisao IA; rt14 testada log dn1d)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
+- **rt14 testada (log dn1d): present 33/150/250 (p95 250->150),
+  direct 198/1710 acumulado (1380 pre-GPU), gameplay direct
+  60%.** Decode/agregacao/mat corrigidos (tex_dec 1,2/p,
+  submits 3,6/p, mat 7,9/p), mas atlas resetou 306x
+  (=fail_prot160+fail_nofit146, ~0,93/p) re-subindo ~37
+  texturas/reset (tex_up 34,9/p, tex 5,45MB/p); mat_us
+  16,3ms/p (merge 80%), subpx ~110% frame/p, inval 0,64/p.
+- **rt15 (este snapshot 3c5d5c7 local, NAO entregue)**:
+  alloc_evict_multi (vitima LRU nao-protegida + coalesce +
+  retry, budget 4 com pend) + flush-retry sem protecao antes
+  do reset; resident_valid append-only (epoch limpo sobrevive
+  a prim CPU, direct noepoch); touch exato FB/Z por plano;
+  merge/seed branch PSM fora do loop + z24 quantize sem
+  lround; telemetria rt15_multi/retry/texcopy/barrier.
+  Revisao independente LIBEROU; host -O1 rc0
+  sink_plan/classifier/gif golden D1195719, ASan+UBSan
+  sink_plan rc0; sem Eden (memoria). NRO 67c7db5b
+  (90771512 B) fora do repo publico. Gate: resets ~0,
+  tex_up/tex MB por present caindo, mat/subpx caindo,
+  direct gameplay subindo, present vs 33/150/250, HUD 100%,
+  zero artefato, tela manda.
 - **rt13 testada (log ssnl): present 33/250/251, CPU 95% GPU 5%
   (1581/460/1600), direct 535/1380 acumulado = diluicao pre-GPU
   (nokey 845/0/0), gameplay direct ~78%.** Gargalo e vai-e-volta

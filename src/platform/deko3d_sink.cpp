@@ -893,7 +893,9 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt13_nokey=%llu/%llu/%llu "
       "rt14_atlas_coal=%llu rt14_atlas_fail=%llu/%llu "
       "rt14_barrier_partial=%llu/%llu rt14_fence_skip=%llu "
-      "rt14_cross_full=%llu",
+      "rt14_cross_full=%llu "
+      "rt15_multi=%llu/%llu rt15_retry=%llu rt15_texcopy_us=%llu "
+      "rt15_barrier=%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1028,7 +1030,14 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt14_barrier_partial,
       (unsigned long long)s.rt14_barrier_pages,
       (unsigned long long)s.rt14_fence_skip,
-      (unsigned long long)s.rt14_cross_full);
+      (unsigned long long)s.rt14_cross_full,
+      (unsigned long long)s.rt15_multi_victims,
+      (unsigned long long)s.rt15_multi_max,
+      (unsigned long long)s.rt15_flush_retry,
+      (unsigned long long)s.rt15_tex_copy_us,
+      (unsigned long long)s.rt15_barrier_reason[0],
+      (unsigned long long)s.rt15_barrier_reason[1],
+      (unsigned long long)s.rt15_barrier_reason[2]);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1440,16 +1449,33 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       // protecao recent da rt11 matava o evict (ver Impl).
       stats.rt11_recent_prot = std::max<uint64_t>(
           stats.rt11_recent_prot, pend_texes.size());
-      slot = atlas.alloc_evict(tkey, plan.texture.upload_w(),
-                               plan.texture.upload_h(), pend_texes);
+      // rt15: multi-eviction protegendo o pend; na falha,
+      // flush do pend (limpa a protecao; slots ja submetidos
+      // na mesma fila) e retry sem protecao ANTES de resetar.
+      // dn1d: resets=306=fail_prot160+fail_nofit146, cada
+      // reset re-subia ~37 texturas (tex_up 34,9/p).
+      // Budget de 4 vitimas com pend vivo: fail_prot destrutivo
+      // evictava todos os nao-protegidos antes do flush-retry
+      // (revisao rt15); acima do budget, flush preserva mais.
+      slot = atlas.alloc_evict_multi(tkey, plan.texture.upload_w(),
+                                     plan.texture.upload_h(),
+                                     pend_texes, 4);
+      if (!slot) {
+        if (!pend_segs.empty() && !flush_aggregate())
+          return GpuSinkRefusal::Dead;
+        ++stats.rt15_flush_retry;
+        slot = atlas.alloc_evict_multi(tkey,
+                                       plan.texture.upload_w(),
+                                       plan.texture.upload_h(), {});
+      }
       stats.atlas_evictions = atlas.evictions;
       stats.rt11_atlas_split = atlas.splits;
       stats.rt14_atlas_coalesce = atlas.coalesces;
       stats.rt14_atlas_fail_prot = atlas.fail_protected;
       stats.rt14_atlas_fail_nofit = atlas.fail_no_fit;
+      stats.rt15_multi_victims = atlas.multi_victims;
+      stats.rt15_multi_max = atlas.multi_max;
       if (!slot) {
-        if (!pend_segs.empty() && !flush_aggregate())
-          return GpuSinkRefusal::Dead;
         atlas.reset();
         ++stats.atlas_resets;
         slot = atlas.alloc(tkey, plan.texture.upload_w(),
@@ -1728,19 +1754,39 @@ bool Deko3dSink::Impl::flush_aggregate() {
   uint32_t* seed_color = scratch.data();
   float* seed_depth =
       reinterpret_cast<float*>(scratch.data() + kRegionBytes / 4);
+  // rt15: PSM fora do loop (seed_us 1,93s no dn1d).
   for (const GpuRect& r : strips_color) {
     color_strip_off.push_back(color_off);
-    for (int y = r.y0; y < r.y1; ++y)
-      for (int x = r.x0; x < r.x1; ++x) {
-        const uint32_t raw = sw::read_px(vram_words, rt_[active_].frame_psm,
-            rt_[active_].fbp * 32u, fbw, uint32_t(x), uint32_t(y));
-        seed_color[color_off++] =
-            (rt_[active_].frame_psm == sw::PSMCT16 ||
-             rt_[active_].frame_psm == sw::PSMCT16S)
-                ? expand16(raw, Texa{})
-            : rt_[active_].frame_psm == sw::PSMCT24 ? (raw | 0x80000000u)
-                                          : raw;
-      }
+    const uint32_t fpsm = rt_[active_].frame_psm;
+    if (fpsm == sw::PSMCT32) {
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          seed_color[color_off++] = vram_words[sw::ct32_word(
+              rt_[active_].fbp * 32u, fbw, uint32_t(x), uint32_t(y))];
+    } else if (fpsm == sw::PSMCT24) {
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          seed_color[color_off++] =
+              (vram_words[sw::ct32_word(rt_[active_].fbp * 32u, fbw,
+                                        uint32_t(x), uint32_t(y))] &
+               0xFFFFFFu) |
+              0x80000000u;
+    } else if (fpsm == sw::PSMCT16 || fpsm == sw::PSMCT16S) {
+      const bool s = fpsm == sw::PSMCT16S;
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          seed_color[color_off++] = expand16(
+              sw::rd16(vram_words,
+                       sw::ct16_half(rt_[active_].fbp * 32u, fbw,
+                                     uint32_t(x), uint32_t(y), s)),
+              Texa{});
+    } else {
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          seed_color[color_off++] = sw::read_px(
+              vram_words, fpsm, rt_[active_].fbp * 32u, fbw,
+              uint32_t(x), uint32_t(y));
+    }
   }
   for (const GpuRect& r : strips_depth) {
     depth_strip_off.push_back(depth_off);
@@ -1782,8 +1828,10 @@ bool Deko3dSink::Impl::flush_aggregate() {
       kill("deko3d sink tex cache lost (bind recusado)");
       return false;
     }
+    const auto t_texcopy = Clock::now();
     std::memcpy(staging + kOffTex + tex_off * 4, e->pixels.data(),
                 e->pixels.size() * sizeof(uint32_t));
+    stats.rt15_tex_copy_us += us_since(t_texcopy);
     stats.tex_upload_bytes += e->pixels.size() * sizeof(uint32_t);
     ++stats.tex_uploads;
     tex_ups.push_back(TexUp{sl, tex_off, e->w, e->h});
@@ -2142,21 +2190,45 @@ bool Deko3dSink::Impl::materialize_slot(
     const float* out_depth = reinterpret_cast<const float*>(
         scratch.data() + kRegionBytes / 4);
     uint32_t* vram_words = vram.data();
+    // rt15: PSM fora do loop interno (merge=80% do mat_us,
+    // dn1d). CT32/CT24 direto na palavra swizzle; CT16 pack16;
+    // resto generico. Mesma semantica do write_px.
     for (size_t i = ic0; i < ic; ++i) {
       const GpuRect& r = rects_c[i];
       const uint32_t* src = out_color + offs_c[i - ic0];
       const int w = r.x1 - r.x0;
-      for (int y = r.y0; y < r.y1; ++y)
-        for (int x = r.x0; x < r.x1; ++x) {
-          const uint32_t cval =
-              src[size_t(y - r.y0) * w + (x - r.x0)];
-          sw::write_px(vram_words, rt.frame_psm, rt.fbp * 32u, fbw,
-                       uint32_t(x), uint32_t(y),
-                       (rt.frame_psm == sw::PSMCT16 ||
-                        rt.frame_psm == sw::PSMCT16S)
-                           ? pack16(cval)
-                           : cval);
-        }
+      if (rt.frame_psm == sw::PSMCT32) {
+        for (int y = r.y0; y < r.y1; ++y)
+          for (int x = r.x0; x < r.x1; ++x)
+            vram_words[sw::ct32_word(rt.fbp * 32u, fbw,
+                                     uint32_t(x), uint32_t(y))] =
+                src[size_t(y - r.y0) * w + (x - r.x0)];
+      } else if (rt.frame_psm == sw::PSMCT24) {
+        // write_px CT24 preserva o byte alto da VRAM.
+        for (int y = r.y0; y < r.y1; ++y)
+          for (int x = r.x0; x < r.x1; ++x) {
+            uint32_t& word = vram_words[sw::ct32_word(
+                rt.fbp * 32u, fbw, uint32_t(x), uint32_t(y))];
+            word = (word & 0xFF000000u) |
+                   (src[size_t(y - r.y0) * w + (x - r.x0)] &
+                    0xFFFFFFu);
+          }
+      } else if (rt.frame_psm == sw::PSMCT16 ||
+                 rt.frame_psm == sw::PSMCT16S) {
+        const bool s = rt.frame_psm == sw::PSMCT16S;
+        for (int y = r.y0; y < r.y1; ++y)
+          for (int x = r.x0; x < r.x1; ++x)
+            sw::wr16(vram_words,
+                     sw::ct16_half(rt.fbp * 32u, fbw, uint32_t(x),
+                                   uint32_t(y), s),
+                     pack16(src[size_t(y - r.y0) * w + (x - r.x0)]));
+      } else {
+        for (int y = r.y0; y < r.y1; ++y)
+          for (int x = r.x0; x < r.x1; ++x)
+            sw::write_px(vram_words, rt.frame_psm, rt.fbp * 32u,
+                         fbw, uint32_t(x), uint32_t(y),
+                         src[size_t(y - r.y0) * w + (x - r.x0)]);
+      }
     }
     for (size_t i = iz0; i < iz; ++i) {
       const GpuRect& r = rects_z[i];
@@ -2164,12 +2236,10 @@ bool Deko3dSink::Impl::materialize_slot(
       const int w = r.x1 - r.x0;
       for (int y = r.y0; y < r.y1; ++y)
         for (int x = r.x0; x < r.x1; ++x) {
-          const float f = std::clamp(
-              src[size_t(y - r.y0) * w + (x - r.x0)], 0.0f, 1.0f);
-          // rt11b: clamp, nao & -- f=1.0 round=2^24 & mascara
-          // virava Z=0 (maximo mergeado = minimo na VRAM).
-          const uint32_t z = std::min<uint32_t>(
-              uint32_t(std::lround(f * 16777216.0f)), 0xFFFFFFu);
+          // rt15: quantize sem lround (oraculo host vs lround);
+          // clamp/teto rt11b preservados em gpu_z24_quantize.
+          const uint32_t z = gpu_z24_quantize(
+              src[size_t(y - r.y0) * w + (x - r.x0)]);
           if (rt.zpsm == sw::PSMZ24) {
             uint32_t& word = vram_words[sw::ct32_word(
                 rt.zbp * 32u, fbw, uint32_t(x), uint32_t(y), 0x18u)];
@@ -2503,6 +2573,19 @@ bool Deko3dSink::resident_dirty() const {
                    !impl_->pend_segs.empty());
 }
 
+bool Deko3dSink::resident_valid() const {
+  if (!impl_) return false;
+  for (int i = 0; i < impl_->epochs_; ++i) {
+    const GpuResidentState& rt = impl_->rt_[i];
+    // Valid vazio: direct semearia tudo mesmo; nao pagar touch
+    // por prim CPU (licao rt5) p/ preservar epoch oco.
+    if (rt.key_valid && (!rt.color_valid_rects.empty() ||
+                         !rt.depth_valid_rects.empty()))
+      return true;
+  }
+  return false;
+}
+
 bool Deko3dSink::resident_overlaps(uint32_t lo, uint32_t hi) const {
   const Impl& im = *impl_;
   const std::vector<std::pair<uint32_t, uint32_t>> rg{{lo, hi}};
@@ -2550,6 +2633,10 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
     any_mat = barrier_mats > 0;
     im.stats.barrier_keeps += uint64_t(barrier_mats);
     im.stats.rt14_barrier_partial += uint64_t(barrier_mats);
+    im.stats.rt15_barrier_reason[
+        reason == gs::GpuFlushReason::CpuPrim ? 0
+        : reason == gs::GpuFlushReason::Xfer ? 1 : 2] +=
+        uint64_t(barrier_mats);
     im.stats.rt14_barrier_pages +=
         pages.size() * uint64_t(barrier_mats);
     im.subtract_valid_all(wr);

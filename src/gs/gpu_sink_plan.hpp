@@ -1579,6 +1579,9 @@ struct GpuTexAtlas {
   // do alloc_evict (protegido x nenhum slot cabe) -- o log
   // ssnl nao separava protecao de fragmentacao.
   uint64_t coalesces = 0, fail_protected = 0, fail_no_fit = 0;
+  // rt15: multi-eviction (log dn1d resets=306=fail 160+146:
+  // toda falha virava reset total e re-subia ~37 texturas).
+  uint64_t multi_victims = 0, multi_max = 0, multi_calls = 0;
   Slot* find(uint64_t key) {
     if (key == 0) return nullptr;  // key 0 = free slot (rt11)
     for (Slot& sl : slots)
@@ -1733,9 +1736,72 @@ struct GpuTexAtlas {
       }
     return nullptr;  // inalcancavel: split mantem o slot origem
   }
+  // rt15: evict de VARIOS slots. alloc_evict so reusava um
+  // slot >= crop; fragmentado em L (split resto direita+abaixo
+  // nao coalesce) ele desistia com area evictavel de sobra e o
+  // sink resetava o atlas inteiro (dn1d: fail_nofit=146).
+  // Aqui: alloc_evict normal primeiro; se falhar, libera a
+  // vitima LRU nao-protegida mais antiga (key=0), coalesce e
+  // tenta de novo, ate caber ou acabarem as vitimas. Cada
+  // iteracao libera um slot vivo => termina. Protegido nunca
+  // e liberado. Sem vitima e tudo livre (vaos de shelf nao
+  // representados): limpa a shelf vazia e aloca -- nada
+  // residente se perde. Crop <= atlas + protecao vazia =>
+  // sempre aloca. Pior caso evicta o que o reset evictaria,
+  // preservando protegidos e o uploaded dos sobreviventes.
+  Slot* alloc_evict_multi(uint64_t key, int w, int h,
+                          const std::vector<uint64_t>& protect,
+                          uint64_t victim_budget = ~0ull) {
+    if (w > kW || h > kH) return nullptr;
+    if (Slot* sl = alloc_evict(key, w, h, protect)) return sl;
+    ++multi_calls;
+    uint64_t victims = 0;
+    for (;;) {
+      coalesce_free();
+      if (Slot* sl = alloc(key, w, h)) {
+        multi_max = std::max(multi_max, victims);
+        return sl;
+      }
+      Slot* victim = nullptr;
+      for (Slot& sl : slots) {
+        if (sl.key == 0 || sl.key == key) continue;
+        bool prot = false;
+        for (uint64_t k : protect) prot = prot || sl.key == k;
+        if (prot) continue;
+        if (!victim || sl.last_use < victim->last_use)
+          victim = &sl;
+      }
+      if (!victim || victims >= victim_budget) break;
+      victim->key = 0;
+      victim->uploaded = false;
+      ++victims;
+      ++multi_victims;
+      ++evictions;
+    }
+    multi_max = std::max(multi_max, victims);
+    bool any_live = false;
+    for (const Slot& sl : slots) any_live = any_live || sl.key != 0;
+    if (!any_live) {
+      reset();
+      return alloc(key, w, h);
+    }
+    return nullptr;
+  }
   void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
   bool empty() const { return slots.empty(); }
 };
+
+// rt15: quantizacao Z24 do merge sem lround por pixel
+// (merge_us=80% do mat_us no dn1d). f clampado [0,1]:
+// uint32(f*2^24+0.5) == lround(f*2^24) p/ f>=0 (round half
+// up; lround e half away from zero, igual p/ nao-negativo),
+// teto 0xFFFFFF (f=1 nao vira Z=0, licao rt11b).
+inline uint32_t gpu_z24_quantize(float f) {
+  const float c = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
+  // double: em float, +0.5 some acima de 2^23 (spacing 1).
+  const uint32_t z = uint32_t(double(c) * 16777216.0 + 0.5);
+  return z > 0xFFFFFFu ? 0xFFFFFFu : z;
+}
 
 // --- Anel de fence de 3 frames ----------------------------------
 // Slot s=seq%3 (staging+cmd+fence) so e reescrito depois do fence

@@ -728,6 +728,12 @@ struct GpuDrawSink {
   // direto, sem montar plano/refuse_fine p/ recusa conhecida),
   // 1 sonda ok (desvia). Pixel identico nos tres: CPU exata.
   virtual int dual_c128_ok() const { return -1; }
+  // rt15 (append-only, ABI): epoch valido mesmo limpo
+  // (pos-materialize). Prim CPU sem touch invalidava os dois
+  // epochs (dn1d inval 0,64/p, direct noepoch): com valid,
+  // core calcula touch e a barreira parcial so subtrai o que
+  // a CPU escreveu.
+  virtual bool resident_valid() const { return false; }
 };
 
 }  // namespace ur::gs

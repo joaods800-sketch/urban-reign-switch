@@ -1683,3 +1683,53 @@ skips/(skips+up) >>10%, tex_dec/tex_up e MB tex/p caindo,
 mat/readback/flush caindo, refuse_blendreal e
 dual_refused ~0 sem replay total subir, rt14_cross_full
 medido, present p95/p99 vs 33/250/251.
+
+## rt15 (24/12/2026) — log dn1d: p95 250->150, reset segue
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+Log rt14 dn1d present 33/150/250, CPU 1581 GPU 460 MEM 1600,
+direct 198/1710 acumulado (1380 pre-GPU); gameplay ~330
+presents, direct 60%. rt14 corrigiu decode (tex_dec 1,2/p),
+agregacao (submits 3,6/p) e mat (7,9/p), mas nao o reset do
+atlas: resets=306 = fail_prot160+fail_nofit146, ~0,93/p, cada
+reset re-sobe ~37 texturas (tex_up 34,9/p, tex 5,45MB/p,
+skips 15,9%). mat_us 16,3ms/p (merge 80%), seed 1,14MB/p,
+subpx ~110% do frame/p, inval 0,64/p, direct noepoch.
+Diagnostico em 3 auditorias read-only:
+1. Atlas: alloc_evict so reusava 1 slot >= crop; fragmento em
+L nao coalesce; na falha sink flushava o pend e resetava
+incondicional sem retry. Correcao: alloc_evict_multi (libera
+vitima LRU nao-protegida, coalesce, retry; budget 4 vitimas
+com pend vivo p/ nao evictar todos os nao-protegidos no
+fail_prot), flush+retry sem protecao antes do reset (reset
+so crop>atlas), telemetria rt15_multi/retry/texcopy/barrier.
+2. Epoch limpo morria: prim CPU sem batch/dirty nao setava
+touch e barrier(CpuPrim) invalidava os 2 epochs (direct
+noepoch, epoch_seed 0,59/p). Correcao: resident_valid
+append-only (ABI) com valid nao-vazio; core calcula touch
+tambem com epoch valido, barreira parcial so subtrai wr.
+3. Touch FB+Z incondicional em write subtraia valid cor+depth
+(ciclo seed->mat->subtract). Correcao: touch exato por plano
+(Z write so sem zmsk, Z read so zte+ztst!=ALWAYS, FB write
+so sem fbmsk total, FB read blend/pabe/fbmsk/atest-fail).
+4. Merge/seed: branch PSM fora do loop (CT32 direto, CT24
+preserva byte alto, CT16 pack/expand), z24 quantize double
+sem lround (oraculo vs lround; float +0.5 some acima 2^23).
+Revisao independente LIBEROU (multi/flush-retry seguro mesma
+fila, protegido intacto, touch sem omissao, seed/merge bit a
+bit, ABI append-only); ressalvas aplicadas: budget vitimas,
+resident_valid so valid nao-vazio. Host -O1 rc0 sink_plan
+(rt15_pure multi-oraculo 2000 ops + z24), classifier, gif
+golden D1195719; ASan+UBSan sink_plan rc0. Sem Eden.
+Build Switch: sync ur_novo diff vazio, threaded -O3 + sink
+-O2 (devkitpro do backup), ar 74, relink libdeko3d
+nao-debug, elf2nro --nacp, HOMEBREW, strings rt15 no ELF.
+NRO entrega-jogo/urban-gpu-rt15.nro sha256
+67c7db5b70651d14b86f5ab39b009227f8d39fa91b0233c6986d87c4c8d44485
+(90771512 B).
+Gate proximo log (mesmo clock/cena, tela manda): resets ~0,
+tex_up/p e tex MB/p caindo vs 34,9/5,45, mat/subpx caindo,
+direct gameplay subindo vs 60%, inval/epoch_seed caindo,
+present vs 33/150/250 sem regressao p50, HUD 100%, barra
+segmentada, zero artefato. rt14_atlas_fail agora conta
+tentativa resgatada pelo multi, nao reset.

@@ -145,6 +145,12 @@ struct Deko3dSinkStats {
   uint64_t rt14_barrier_partial = 0, rt14_barrier_pages = 0;
   uint64_t rt14_cross_full = 0;
   uint64_t rt14_fence_skip = 0;
+  // rt15 (log dn1d): multi-eviction + flush-retry do atlas,
+  // copia de textura/encode dentro do submit_us, barreira
+  // parcial por razao (cpuprim/xfer/materialize-clut).
+  uint64_t rt15_multi_victims = 0, rt15_multi_max = 0;
+  uint64_t rt15_flush_retry = 0, rt15_tex_copy_us = 0;
+  uint64_t rt15_barrier_reason[3] = {};
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -210,6 +216,7 @@ class Deko3dSink final : public gs::GpuDrawSink {
                                uint32_t psm, int w, int h,
                                void* view_out) override;
   bool resident_dirty() const override;
+  bool resident_valid() const override;
   bool resident_overlaps(uint32_t lo, uint32_t hi) const override;
   int dual_c128_ok() const override;
   bool direct_present_prepare(uint32_t fbp, uint32_t fbw, int w, int h,
