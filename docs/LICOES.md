@@ -1601,3 +1601,22 @@ Gate proximo log (mesmo clock/cena, tela manda): p95 voltar
 <=100, refuse_mat/fbpartial/subpx despencando, batches
 caindo, direct gameplay >=80%, rt13_nokey noepoch so
 pre-GPU, HUD 100%, barra segmentada, zero artefato.
+
+## rt13 bloqueio GPT (24/12/2026) — rect_page_ranges sem teste
+
+GPT bloqueou teste controlado da rt13: a correcao central
+(rect_page_ranges exato por linha de pagina) nao tinha teste
+proprio, so rt13_pure do nokey class. Resposta: teste novo
+test_rt13_rect_page_ranges em tests/test_gpu_sink_plan.cpp com
+oraculo independente pixel a pixel (uniao dos ranges ==
+conjunto exato de paginas tocadas, sem gap de stride e sem
+pagina faltando): caso tbb2 (bbox 64px fbw=10: exato 14
+paginas vs linear 131, gap pagina 5 fora), fullscreen
+contiguo [0,140), append FB+Z, spill base%32!=0, geometrias
+CT32/CT24/CT16/CT16S/T8/T4/Z32/Z16/Z16S, clip negativo,
+degenerado 1px, subconjunto do rect_pages linear e varredura
+deterministica 400 casos vs oraculo. ASan+UBSan -O1
+-fno-sanitize-recover=all: test_gpu_sink_plan rc0
+(rt13_rect_page_ranges OK) e test_gpu_classifier rc0.
+Sem mudanca de codigo de producao, NRO rt13 952ab2b3 segue o
+mesmo, NAO entregue; revisao IA do pai decide libera/bloqueia.

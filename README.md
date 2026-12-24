@@ -24,8 +24,16 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   linha de pagina, wr exato no refuse_fine, so classe dual
   separa batch, telemetria rt13_nokey. NRO 952ab2b3
   (90767416 B). Host rc0 + ASan sink_plan, revisao
-  independente LIBERA. Gate: p95<=100, refuse_mat/subpx/
-  batches caindo, HUD 100%, zero artefato, tela manda.
+  independente LIBERA. GPT bloqueou teste controlado:
+  rect_page_ranges sem teste proprio. Resposta neste
+  snapshot (b4b13f8 local): test_rt13_rect_page_ranges vs
+  oraculo pixel a pixel (uniao exata sem gap: bbox 64px
+  fbw=10 = 14 paginas vs 131 linear; fullscreen, append,
+  spill, geometrias PSM, clip, varredura 400 casos),
+  ASan+UBSan sink_plan/classifier rc0, sem mudanca de
+  producao. Aguardando re-revisao. Gate: p95<=100,
+  refuse_mat/subpx/batches caindo, HUD 100%, zero
+  artefato, tela manda.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
   corrigida (causa: prims AA1 descartadas; `skip_aa1=0` no log).
 - Fluidez ainda fora da meta: entrega só a ≤33 ms/frame provado em combate

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <vector>
 #include "check.hpp"
+#include "gs/gs_core.hpp"
 #include "gs/gpu_sink_plan.hpp"
 #include "gs/pixel_pipe.hpp"
 
@@ -1292,7 +1293,142 @@ static void test_rt12c_pure() {
               "outro OK\n");
 }
 
+// rt13 (bloqueio GPT): rect_page_ranges nao tinha teste proprio.
+// Oraculo independente: conjunto de paginas tocadas pixel a pixel
+// (celula = (y/page_h)*stride + x/page_w; pagina pelo endereco de
+// palavra real, com spill de base%32!=0). A uniao dos ranges tem
+// que ser EXATAMENTE esse conjunto -- nem gap de stride (o bug do
+// log tbb2), nem pagina faltando (touch incompleto = merge por
+// cima de prim CPU / leitura de texel velho).
+static std::vector<char> rect_pages_oracle(
+    uint32_t base_blocks, uint32_t bw, uint32_t psm, int32_t x,
+    int32_t y, int32_t w, int32_t h, uint32_t npages) {
+  uint32_t page_w = 64, page_h = 32, stride = std::max(1u, bw);
+  if (psm == sw::PSMT8) {
+    page_w = 128; page_h = 64; stride = std::max(1u, bw >> 1);
+  } else if (psm == sw::PSMT4) {
+    page_w = 128; page_h = 128; stride = std::max(1u, bw >> 1);
+  } else if (psm == sw::PSMCT16 || psm == sw::PSMCT16S ||
+             psm == sw::PSMZ16 || psm == sw::PSMZ16S) {
+    page_h = 64;
+  }
+  // Mesma semantica de clip do core: origem >= 0, pelo menos 1px.
+  const int32_t x0 = std::max(0, x), y0 = std::max(0, y);
+  const int32_t x1 = std::max(x0 + 1, x + w);
+  const int32_t y1 = std::max(y0 + 1, y + h);
+  const uint32_t base_word = base_blocks * 64u;
+  std::vector<char> want(npages, 0);
+  for (int32_t py = y0; py < y1; ++py)
+    for (int32_t px = x0; px < x1; ++px) {
+      const uint32_t cell = uint32_t(py) / page_h * stride +
+                            uint32_t(px) / page_w;
+      const uint32_t lo = (base_word + cell * 2048u) / 2048u;
+      const uint32_t hi =
+          (base_word + (cell + 1u) * 2048u + 2047u) / 2048u;
+      for (uint32_t p = lo; p < hi && p < npages; ++p) want[p] = 1;
+    }
+  return want;
+}
+
+static void check_rect_page_ranges(uint32_t base_blocks, uint32_t bw,
+                                   uint32_t psm, int32_t x, int32_t y,
+                                   int32_t w, int32_t h) {
+  constexpr uint32_t kPages = 8192;
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  GsCore::rect_page_ranges(base_blocks, bw, psm, x, y, w, h, out);
+  CHECK(!out.empty());
+  std::vector<char> got(kPages, 0);
+  uint32_t prev_lo = 0;
+  for (size_t i = 0; i < out.size(); ++i) {
+    CHECK(out[i].first < out[i].second);  // range nao-vazio
+    CHECK(out[i].second <= kPages);
+    if (i) CHECK(out[i].first >= prev_lo);  // linhas em ordem
+    prev_lo = out[i].first;
+    for (uint32_t p = out[i].first; p < out[i].second; ++p)
+      got[p] = 1;
+  }
+  const std::vector<char> want =
+      rect_pages_oracle(base_blocks, bw, psm, x, y, w, h, kPages);
+  CHECK(got == want);
+  // Subconjunto do intervalo linear antigo (rect_pages): exato
+  // nunca pode tocar pagina fora do envelope.
+  const auto lin = GsCore::rect_pages(base_blocks, bw, psm, x, y, w, h);
+  for (const auto& r : out) {
+    CHECK(r.first >= lin.first);
+    CHECK(r.second <= lin.second);
+  }
+}
+
+static void test_rt13_rect_page_ranges() {
+  // Caso do log tbb2: bbox estreito (64px) em fbw=10 CT32,
+  // altura cheia. Linear = [0,131) com gaps; exato = 14 paginas
+  // (uma por linha de pagina), pagina 5 (gap) fora.
+  {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    GsCore::rect_page_ranges(0, 10, sw::PSMCT32, 0, 0, 64, 448, out);
+    CHECK(out.size() == 14u);
+    uint32_t total = 0;
+    for (const auto& r : out) total += r.second - r.first;
+    CHECK(total == 14u);
+    CHECK(GsCore::rect_pages(0, 10, sw::PSMCT32, 0, 0, 64, 448)
+              .second == 131u);
+    for (const auto& r : out) CHECK(!(r.first <= 5u && 5u < r.second));
+  }
+  // Fullscreen 640x448 fbw=10: uniao contigua [0,140), igual ao
+  // linear (sem gap quando o rect cobre o stride inteiro).
+  {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    GsCore::rect_page_ranges(0, 10, sw::PSMCT32, 0, 0, 640, 448, out);
+    uint32_t total = 0;
+    for (const auto& r : out) total += r.second - r.first;
+    CHECK(total == 140u);
+    CHECK(out.front().first == 0u && out.back().second == 140u);
+  }
+  // Append: cpu_prim_touch acumula FB+Z no mesmo vetor.
+  {
+    std::vector<std::pair<uint32_t, uint32_t>> out{{999u, 1000u}};
+    GsCore::rect_page_ranges(140u * 32u, 10, sw::PSMCT32, 0, 0, 64,
+                             32, out);
+    CHECK(out.size() == 2u);
+    CHECK(out[0] == std::make_pair(999u, 1000u));
+    CHECK(out[1] == std::make_pair(140u, 141u));
+  }
+  // Casos dirigidos: offset, base com spill (tbp0 impar), cada
+  // familia de geometria, clip negativo e degenerado 1px.
+  check_rect_page_ranges(0, 10, sw::PSMCT32, 100, 40, 200, 100);
+  check_rect_page_ranges(140u * 32u, 10, sw::PSMZ24, 63, 31, 2, 2);
+  check_rect_page_ranges(33, 8, sw::PSMT8, 0, 0, 200, 200);
+  check_rect_page_ranges(1025, 4, sw::PSMT4, 127, 127, 300, 260);
+  check_rect_page_ranges(210u * 32u, 10, sw::PSMCT16S, 0, 0, 640, 448);
+  check_rect_page_ranges(0, 10, sw::PSMZ16, 10, 63, 130, 130);
+  check_rect_page_ranges(0, 10, sw::PSMCT32, -50, -20, 100, 50);
+  check_rect_page_ranges(0, 10, sw::PSMCT32, 10, 10, 0, 0);
+  check_rect_page_ranges(0, 1, sw::PSMCT32, 0, 0, 64, 448);
+  check_rect_page_ranges(0, 2, sw::PSMT8, 0, 0, 128, 64);  // stride 1
+  // Varredura deterministica contra o oraculo.
+  const uint32_t psms[] = {sw::PSMCT32, sw::PSMCT24, sw::PSMCT16,
+                           sw::PSMCT16S, sw::PSMT8, sw::PSMT4,
+                           sw::PSMZ32, sw::PSMZ16, sw::PSMZ16S};
+  uint32_t rng = 0x13579BDFu;
+  auto rnd = [&rng](uint32_t n) {
+    rng = rng * 1664525u + 1013904223u;
+    return (rng >> 8) % n;
+  };
+  for (int i = 0; i < 400; ++i) {
+    const uint32_t psm = psms[rnd(9)];
+    const uint32_t bw = 1 + rnd(16);
+    const uint32_t base = rnd(4096);
+    const int32_t x = int32_t(rnd(700)) - 60;
+    const int32_t y = int32_t(rnd(500)) - 40;
+    const int32_t w = int32_t(rnd(700));
+    const int32_t h = int32_t(rnd(500));
+    check_rect_page_ranges(base, bw, psm, x, y, w, h);
+  }
+  std::printf("rt13_rect_page_ranges: exato sem gap OK\n");
+}
+
 static void test_rt13_pure() {
+  test_rt13_rect_page_ranges();
   // nokey class: noepoch / wrongkey / wrongpsm
   GpuDirectEpochCand c[2];
   CHECK(gpu_direct_nokey_class(0, sw::PSMCT32, c, 2) == 0);
