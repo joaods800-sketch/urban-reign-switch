@@ -1368,7 +1368,7 @@ provou boot; prova é o Switch do Victor.
   threaded -O3 + sink/ipu -O2, ar 74, relink libdeko3d
   nao-debug, elf2nro --nacp, NRO0, strings GS-DIRECT rt11 +
   rt11_gpu_busy no NRO. Eden nao rodado.
-- NRO rt11: entrega-jogo/urban-gpu-rt11.nro sha256 6b2bff0e
+- NRO rt11: entrega-jogo/urban-gpu-rt11.nro sha256 fbb2c412 (relink com TUs cutscene ps2_runtime/ps2_memory/ps2_ipu_glue; MOVIE-END no NRO)
   (90775608 B). NAO entregue; revisao IA do pai antes (GPT
   libera/bloqueia, Claude 14:10, Gemini sem repo). Gate log
   mesmo clock/cena: direct_frame>0 sem fbp140, HUD 100%,
@@ -1376,3 +1376,18 @@ provou boot; prova é o Switch do Victor.
   readback/tex caindo vs 77lx, rt11_dual_c128 ok=1,
   present vs 33/150/250, tela manda. Filme: served nao morre
   no PIX, census IPU no log.
+- rt11 revisao GPT (24/12/2026): bloqueada por cutscene sem
+  commit, sem ASan, sem Eden. Resposta: snapshot da cutscene
+  commitado em recomp-cutscene/ipu/ (ps2_ipu.c Apache-2.0 +
+  native_mpeg2 MIT + licencas + README; census ps2_runtime/
+  ps2_memory descrito, fora do snapshot). ASan+UBSan -O1 host:
+  test_gpu_classifier rc0, test_gpu_sink_plan rc0 (rt11_pure),
+  test_gif rc0 golden D1195719 (2 UBSan pre-existentes no teste,
+  left shift negativo linhas 1470/1471), test_ipu_native_dup e
+  resync rc0. Eden NAO rodado: MemAvailable ~0,8-1,3GB na VM
+  (Eden precisa ~5GB), sem ffmpeg; prova visual segue pendente.
+  NRO regenerado do ELF rt11 (elf2nro --nacp): sha256
+  fbb2c412078595c778cb23ea39dae152b71ffe505a459d7e775617ebead0fab7
+  (90767416 B, NRO0, strings GS-DIRECT rt11 + MOVIE-END),
+  identico ao commitado em 520b57d. NAO entregue; revisao IA
+  do pai decide libera/bloqueia.

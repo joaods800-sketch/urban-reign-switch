@@ -1,0 +1,644 @@
+/* v15 M2 — native MPEG-2/IPU movie decode.
+ *
+ * The worker thread runs a vendored GT3 Revisited MPEG-2 decoder (MIT,
+ * see native_mpeg2/LICENSE-GT3-REVISITED-MIT.txt) fed with exactly the
+ * video-ES bits the emulated IPU consumed (the nf_pushed_bit tap in
+ * ps2_ipu.c). It queues one MbRecord per P/B with-blocks MB, in decode
+ * order, tagged with a BDEC sequence number. cmd_bdec (EE thread) peeks
+ * the record for the current BDEC index and either compares against it
+ * (COMPARE mode) or uses its precomputed IDCT output (SERVE mode), while
+ * still running the emulated VLC+dequant parse so bit consumption stays
+ * exact. See ps2_ipu_native.h and PROGRESS.md §8.76.
+ *
+ * A/B switch (GT4 model): a file named `movienative.off` next to the
+ * running binary (or in the current directory) disables the native supply
+ * for the whole run; env URBAN_MOVIE_NATIVE=0 disables it too (Linux
+ * testing only).
+ */
+#include "ps2_ipu_native.h"
+
+#include "native_mpeg2/mpeg2_decoder.h"
+
+#include <condition_variable>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using gt3r::video::Mpeg2Decoder;
+
+constexpr uint64_t kCompareFirst = PS2_IPU_NATIVE_COMPARE_FIRST;
+constexpr uint64_t kSpotInterval = 4096; /* every Nth BDEC is a spot-check */
+
+/* --- tap dump (diagnostic, env-gated) ---------------------------------- */
+FILE *g_tap_fp = nullptr;
+bool g_tap_tried = false;
+uint64_t g_tap_bits = 0;
+/* Dump accumulator (tap dump only): the committed video bits, joined
+ * MSB-first into bytes exactly as the engine accumulator does. */
+unsigned g_dump_acc_byte = 0;
+int g_dump_acc_bits = 0;
+/* Engine accumulator (worker feed only). */
+unsigned g_acc_byte = 0;
+int g_acc_bits = 0;
+
+FILE *tap_file() {
+    if (!g_tap_tried) {
+        g_tap_tried = true;
+        const char *p = getenv("PS2_IPU_TAP_DUMP");
+        if (p && *p) g_tap_fp = fopen(p, "wb");
+    }
+    return g_tap_fp;
+}
+
+/* --- A/B switch --------------------------------------------------------- */
+bool g_enabled_known = false;
+bool g_enabled = true;
+
+bool file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != nullptr;
+}
+
+/* --- engine state -------------------------------------------------------- */
+std::mutex g_mu;
+std::condition_variable g_cv_in;  /* input bytes available / stop */
+std::deque<uint8_t> g_input;      /* fed ES bytes, worker drains them */
+std::deque<ps2_ipu_native_mb> g_records; /* queued MB records (seq order) */
+uint64_t g_next_seq = 0;          /* seq of the next record to queue */
+uint64_t g_bdec_index = 0;        /* BDECs committed by the game */
+uint64_t g_compared = 0;          /* MBs actually compared clean */
+uint64_t g_served = 0;            /* MBs served natively (IDCT skipped) */
+uint64_t g_fallback = 0;          /* MBs that fell back to emulated */
+uint64_t g_mismatch = 0;          /* compare mismatches (disables native) */
+uint64_t g_worker_pushes = 0;     /* dec.push() calls (diagnostic) */
+uint64_t g_records_queued = 0;    /* records ever queued (diagnostic) */
+uint64_t g_worker_push_us = 0;    /* total us inside dec.push() (diagnostic) */
+uint64_t g_worker_push_max_us = 0; /* rt11 fatia0: maior push (chunk DMA) */
+uint64_t g_pix_tol = 0;           /* rt11: PIX diff<=1 tolerado */
+uint64_t g_pix_tol_max = 0;       /* maior max_abs_diff tolerado */
+uint64_t g_pix_tol_ndiff = 0;     /* amostras divergentes toleradas */
+uint64_t g_worker_bytes = 0;      /* total bytes pushed to the decoder */
+uint64_t g_dec_pictures = 0;      /* decoder pictures finished (diagnostic) */
+uint64_t g_dec_blocks = 0;        /* decoder coded_mbs_blocks (diagnostic) */
+uint64_t g_dec_slice_err = 0;     /* decoder slice errors (diagnostic) */
+bool g_disabled = false;          /* permanently off (mismatch) */
+uint64_t g_dup_dropped = 0;       /* phantom duplicate records dropped */
+uint64_t g_phantom_drops = 0;     /* HDR-resync drops (eff seq offset) */
+uint64_t g_resyncs = 0;           /* HDR resync drops */
+uint64_t g_refunds = 0;           /* resyncs proven by clean compares */
+uint64_t g_serve_after = kCompareFirst; /* compares needed for SERVE */
+bool g_pending_refund = false;    /* resync awaiting its proof */
+/* Sanity bound only (whole movie is 213623 records): the real guard
+ * is the mismatch budget, which only proven resyncs refund -- an
+ * unproven desync burns 8 and disables long before this. The old
+ * cap of 64 would itself have become the next permanent OFF
+ * (mkhy: 12 resyncs by idx 64535, phantom interval shrinking). */
+constexpr uint64_t kMaxResyncs = 262144;
+int g_last_pic = -1;              /* last queued record picture/pos */
+int g_last_pos = -1;
+/* Last mismatch detail (census; ps2_log never reaches the Switch log). */
+struct MmDetail {
+    int kind = 0; /* 1=HDR 2=pixel */
+    uint64_t idx = 0;
+    int b_intra = 0, b_cbp = 0, b_field = 0, qsc = 0;
+    int r_pic = '?', r_x = -1, r_y = -1, r_intra = 0, r_cbp = 0, r_field = 0;
+    int d_blk = -1, d_idx = -1, d_emu = 0, d_rec = 0;
+} g_mm;
+bool g_stop = false;
+bool g_worker_started = false;
+std::thread g_worker;
+Mpeg2Decoder *g_dec = nullptr;
+/* v15 M2 lookahead: host quant matrices (SETIQ values, raster order).
+ * The worker decodes nothing until both arrive (the decoder's own
+ * ES parse reads heap garbage for this stream); later updates are
+ * applied before the next push (no-op when unchanged). */
+uint8_t g_q_intra[64];
+uint8_t g_q_nonintra[64];
+bool g_q_have_intra = false;
+bool g_q_have_nonintra = false;
+bool g_q_pend = false;              /* matrices waiting to be applied */
+uint64_t g_q_updates = 0;           /* set_quant calls (diagnostic) */
+
+/* Record callback (worker thread, during dec.push()). Every with-blocks
+ * MB is queued: the game decodes I pictures with per-MB BDEC commands
+ * (mbi=1), not IDEC (the census shows IDEC:0 for this movie), so I
+ * records are BDEC records too and the sequence must include them. */
+void on_mb_record(const Mpeg2Decoder::MbRecord &r, void * /*ctx*/) {
+    /* TEMP-DIAG gate4: log picture transitions (seq of the first record
+     * of each picture) to locate the phantom record (online stream has
+     * one extra record before seq 10382 vs the offline tap decode). */
+    static char last_pic = 0;
+    if (r.pic_type != last_pic) {
+        if (g_next_seq < 200000)
+            fprintf(stderr, "[ipu] NATIVE PIC seq=%llu type=%c\n",
+                    (unsigned long long)g_next_seq, r.pic_type);
+        last_pic = r.pic_type;
+    }
+    /* TEMP-DIAG gate5: log picture-10/11 records (seq 9262..11300) with MB
+     * coordinates to locate the phantom records. */
+    if (g_next_seq >= 9262 && g_next_seq <= 11300)
+        fprintf(stderr, "[ipu] NATIVE REC seq=%llu pic=%c x=%d y=%d intra=%d cbp=%u\n",
+                (unsigned long long)g_next_seq, r.pic_type, r.mb_x, r.mb_y,
+                r.intra ? 1 : 0, r.cbp);
+    ps2_ipu_native_mb m;
+    std::memcpy(m.y, r.y, sizeof(m.y));
+    std::memcpy(m.cb, r.cb, sizeof(m.cb));
+    std::memcpy(m.cr, r.cr, sizeof(m.cr));
+    m.intra = r.intra ? 1 : 0;
+    m.cbp = r.cbp;
+    m.field_dct = r.field_dct ? 1 : 0;
+    m.pic_type = r.pic_type;
+    m.mb_x = r.mb_x;
+    m.mb_y = r.mb_y;
+    m.pic_index = r.pic_index;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        /* Phantom-duplicate suppression (see ps2_ipu_native_rec_dup):
+         * a re-decoded slice prefix re-emits MBs already queued; one
+         * extra record shifts every later seq and the HDR check then
+         * mismatches on every BDEC (8/8 in log 4pr0). Drop it before
+         * it takes a seq number. */
+        int pos = r.mb_y * 256 + r.mb_x;
+        if (ps2_ipu_native_rec_dup(g_last_pic, g_last_pos,
+                                   r.pic_index, pos)) {
+            g_dup_dropped++;
+            return;
+        }
+        g_last_pic = r.pic_index;
+        g_last_pos = pos;
+        m.seq = g_next_seq++;
+        g_records.push_back(m);
+        g_records_queued++;
+    }
+}
+
+void worker_main() {
+    /* v15 M2: the worker must stay ahead of the EE (records are consumed
+     * as fast as the EE issues BDECs). The emulator's threads otherwise
+     * starve it on the shared vCPUs, so raise its scheduling priority.
+     * Best-effort: setpriority on the thread id; failure is ignored. */
+#ifdef __linux__
+    {
+        long tid = (long)syscall(SYS_gettid);
+        if (tid > 0) setpriority(PRIO_PROCESS, (id_t)tid, -10);
+    }
+#endif
+    Mpeg2Decoder dec;
+    dec.set_mb_record_fn(on_mb_record, nullptr);
+    dec.set_records_only(true); /* v15 M2: IDCT records only, no MC/frames */
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_dec = &dec;
+    }
+    std::vector<uint8_t> buf;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(g_mu);
+            g_cv_in.wait(lk, [] { return g_stop || !g_input.empty(); });
+            if (g_stop) break;
+            /* v15 M2 lookahead: do not decode until the host quant
+             * matrices arrived (first SETIQ); the decoder's defaults
+             * are wrong for this stream and its ES parse reads heap
+             * garbage. Bytes stay queued meanwhile. If the queue grows
+             * large without matrices (non-movie IPU use), proceed with
+             * the defaults rather than stalling forever. */
+            if ((!g_q_have_intra || !g_q_have_nonintra) && g_input.size() < 65536) {
+                g_cv_in.wait_for(lk, std::chrono::milliseconds(100), [] {
+                    return g_stop || (g_q_have_intra && g_q_have_nonintra);
+                });
+                if (g_stop) break;
+                if ((!g_q_have_intra || !g_q_have_nonintra) && g_input.size() < 65536)
+                    continue;
+            }
+            /* Apply pending host matrices before decoding these bytes
+             * (no-op when unchanged: a repeated SETIQ of the same
+             * values must not disturb the stream). Only the matrices
+             * that arrived are applied; the other keeps the decoder's
+             * default until its SETIQ arrives. */
+            if (g_q_pend) {
+                dec.set_quant_matrices(g_q_have_intra ? g_q_intra : nullptr,
+                                       g_q_have_nonintra ? g_q_nonintra : nullptr);
+                g_q_pend = false;
+            }
+            if (g_disabled) { /* OFF: never decode for nobody (wwxf) */
+                g_input.clear();
+                continue;
+            }
+            buf.assign(g_input.begin(), g_input.end());
+            g_input.clear();
+        }
+        if (!buf.empty()) {
+            auto t0 = std::chrono::steady_clock::now();
+            dec.push(buf.data(), buf.size());
+            auto t1 = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_worker_pushes++;
+                {
+                    uint64_t push_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+                    g_worker_push_us += push_us;
+                    if (push_us > g_worker_push_max_us)
+                        g_worker_push_max_us = push_us;
+                }
+                g_worker_bytes += buf.size();
+                g_dec_pictures = dec.stats().pictures;
+                g_dec_blocks = dec.stats().coded_mbs_blocks;
+                g_dec_slice_err = dec.stats().slice_errors;
+            }
+            /* Drain decoded frames (the engine only needs the MB records;
+             * never letting the decoder's output queue grow). */
+            gt3r::video::Frame f;
+            while (dec.pop(f)) {
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_dec = nullptr;
+    }
+}
+
+void ensure_worker() {
+    if (g_worker_started) return;
+    g_worker_started = true;
+    g_stop = false;
+    g_worker = std::thread(worker_main);
+}
+
+void stop_worker() {
+    if (!g_worker_started) return;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_stop = true;
+    }
+    g_cv_in.notify_all();
+    if (g_worker.joinable()) g_worker.join();
+    g_worker_started = false;
+    g_stop = false;
+}
+
+} // namespace
+
+/* Shared bit-packer: append bits [from_bit, to_bit) of base (MSB-first)
+ * to a byte accumulator, emitting whole bytes through emit(). */
+template <typename Emit>
+static void pack_bits(const uint8_t *base, uint64_t from_bit, uint64_t to_bit,
+                      unsigned &acc_byte, int &acc_bits, Emit &&emit) {
+    uint64_t b = from_bit;
+    if (to_bit <= b) return;
+    while (b < to_bit && acc_bits > 0) {
+        unsigned bit = (base[b >> 3] >> (7 - (b & 7))) & 1u;
+        acc_byte = (acc_byte << 1) | bit;
+        acc_bits++;
+        b++;
+        if (acc_bits == 8) {
+            emit((uint8_t)(acc_byte & 0xFFu));
+            acc_byte = 0;
+            acc_bits = 0;
+        }
+    }
+    while (b + 8 <= to_bit) {
+        unsigned byte = base[b >> 3];
+        if (b & 7) {
+            unsigned sh = (unsigned)(b & 7);
+            byte = (unsigned)((base[b >> 3] << sh) |
+                              (base[(b >> 3) + 1] >> (8 - sh))) & 0xFFu;
+        }
+        emit((uint8_t)byte);
+        b += 8;
+    }
+    while (b < to_bit) {
+        unsigned bit = (base[b >> 3] >> (7 - (b & 7))) & 1u;
+        acc_byte = (acc_byte << 1) | bit;
+        acc_bits++;
+        b++;
+    }
+}
+
+extern "C" void ps2_ipu_native_tap_dump_bits(const uint8_t *base, uint64_t from_bit, uint64_t to_bit) {
+    FILE *f = tap_file();
+    if (to_bit <= from_bit) return;
+    g_tap_bits += (to_bit - from_bit);
+    if (!f) return;
+    pack_bits(base, from_bit, to_bit, g_dump_acc_byte, g_dump_acc_bits,
+              [f](uint8_t byte) { fputc((int)byte, f); });
+}
+
+extern "C" void ps2_ipu_native_set_quant(int nonintra, const uint8_t *matrix_raster64) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_q_updates++;
+    if (nonintra) {
+        if (g_q_have_nonintra && std::memcmp(g_q_nonintra, matrix_raster64, 64) == 0)
+            return;
+        std::memcpy(g_q_nonintra, matrix_raster64, 64);
+        g_q_have_nonintra = true;
+    } else {
+        if (g_q_have_intra && std::memcmp(g_q_intra, matrix_raster64, 64) == 0)
+            return;
+        std::memcpy(g_q_intra, matrix_raster64, 64);
+        g_q_have_intra = true;
+    }
+    g_q_pend = true;
+    g_cv_in.notify_all(); /* wake the worker gate */
+}
+
+extern "C" void ps2_ipu_native_feed_bits(const uint8_t *base, uint64_t from_bit, uint64_t to_bit) {
+    uint64_t b = from_bit;
+    if (to_bit <= b) return;
+    if (!ps2_ipu_native_enabled()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0)) return;
+    }
+    /* Feed the engine: accumulate bits into whole bytes (same MSB-first
+     * bitstream the IPU reads) and hand them to the worker thread. */
+    ensure_worker();
+    std::vector<uint8_t> bytes;
+    pack_bits(base, from_bit, to_bit, g_acc_byte, g_acc_bits,
+              [&bytes](uint8_t byte) { bytes.push_back(byte); });
+    if (!bytes.empty()) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_input.insert(g_input.end(), bytes.begin(), bytes.end());
+        g_cv_in.notify_one();
+    }
+}
+
+extern "C" uint64_t ps2_ipu_native_tap_bits(void) {
+    return g_tap_bits;
+}
+
+extern "C" void ps2_ipu_native_reset(void) {
+    stop_worker();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_input.clear();
+        g_records.clear();
+        g_next_seq = 0;
+        g_bdec_index = 0;
+        g_compared = 0;
+        g_served = 0;
+        g_fallback = 0;
+        g_mismatch = 0;
+        g_worker_pushes = 0;
+        g_records_queued = 0;
+        g_worker_push_us = 0;
+        g_worker_push_max_us = 0;
+        g_pix_tol = g_pix_tol_max = g_pix_tol_ndiff = 0;
+        g_worker_bytes = 0;
+        g_dec_pictures = 0;
+        g_dec_blocks = 0;
+        g_dec_slice_err = 0;
+        g_disabled = false;
+        g_dup_dropped = 0;
+        g_phantom_drops = 0;
+        g_resyncs = 0;
+        g_refunds = 0;
+        g_serve_after = kCompareFirst;
+        g_pending_refund = false;
+        g_last_pic = -1;
+        g_last_pos = -1;
+        g_mm = MmDetail();
+    }
+    g_acc_byte = 0;
+    g_acc_bits = 0;
+    g_tap_bits = 0;
+    g_dump_acc_byte = 0;
+    g_dump_acc_bits = 0;
+    g_q_have_intra = false;
+    g_q_have_nonintra = false;
+    g_q_pend = false;
+    g_q_updates = 0;
+    /* The tap dump file is per-process (diagnostic); a fresh IPU init
+     * starts a fresh dump segment only via a new file. */
+}
+
+extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
+    if (!n) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    int w = std::snprintf(buf, n,
+                  "native: %s idx=%llu compared=%llu served=%llu fallback=%llu mismatch=%llu q=%zu decblocks=%llu qmat=I%d/N%d qup=%llu dup=%llu serr=%llu lead=%lld resync=%llu refund=%llu",
+                  g_disabled ? "OFF(mismatch)" : (ps2_ipu_native_enabled() ? "on" : "off"),
+                  (unsigned long long)g_bdec_index,
+                  (unsigned long long)g_compared,
+                  (unsigned long long)g_served,
+                  (unsigned long long)g_fallback,
+                  (unsigned long long)g_mismatch,
+                  g_records.size(),
+                  (unsigned long long)g_dec_blocks,
+                  g_q_have_intra ? 1 : 0, g_q_have_nonintra ? 1 : 0,
+                  (unsigned long long)g_q_updates,
+                  (unsigned long long)g_dup_dropped,
+                  (unsigned long long)g_dec_slice_err,
+                  (long long)(g_records_queued - g_phantom_drops) -
+                      (long long)g_bdec_index,
+                  (unsigned long long)g_resyncs,
+                  (unsigned long long)g_refunds);
+    if (w > 0 && (size_t)w < n) {
+        int w2 = std::snprintf(
+            buf + w, n - (size_t)w,
+            " | PS2X_IPU_STATS rt11 clock=steady dec_nat_us=%llu "
+            "dec_nat_maxpush_us=%llu dec_nat_avg_pic_us=%llu pics=%llu "
+            "pix_tol=%llu pix_max=%llu pix_ndiff=%llu serr=%llu",
+            (unsigned long long)g_worker_push_us,
+            (unsigned long long)g_worker_push_max_us,
+            (unsigned long long)(g_dec_pictures
+                                     ? g_worker_push_us / g_dec_pictures
+                                     : 0),
+            (unsigned long long)g_dec_pictures,
+            (unsigned long long)g_pix_tol,
+            (unsigned long long)g_pix_tol_max,
+            (unsigned long long)g_pix_tol_ndiff,
+            (unsigned long long)g_dec_slice_err);
+        if (w2 > 0) w += w2;
+    }
+    if (g_mm.kind && w > 0 && (size_t)w < n) {
+        std::snprintf(buf + w, n - (size_t)w,
+                      " mm=%s@%llu bdec=i%d/c%d/f%d/q%d rec=%c%d,%d/i%d/c%d/f%d diff=%s[%d]%d->%d",
+                      g_mm.kind == 1 ? "HDR" : "PIX",
+                      (unsigned long long)g_mm.idx,
+                      g_mm.b_intra, g_mm.b_cbp, g_mm.b_field, g_mm.qsc,
+                      g_mm.r_pic, g_mm.r_x, g_mm.r_y,
+                      g_mm.r_intra, g_mm.r_cbp, g_mm.r_field,
+                      g_mm.d_blk == 0 ? "y" : g_mm.d_blk == 1 ? "cb" :
+                      g_mm.d_blk == 2 ? "cr" : "-",
+                      g_mm.d_idx, g_mm.d_emu, g_mm.d_rec);
+    }
+}
+
+extern "C" int ps2_ipu_native_enabled(void) {
+    if (!g_enabled_known) {
+        g_enabled_known = true;
+        const char *env = getenv("URBAN_MOVIE_NATIVE");
+        if (env && strcmp(env, "0") == 0) g_enabled = false;
+        if (file_exists("movienative.off")) g_enabled = false;
+    }
+    return g_enabled ? 1 : 0;
+}
+
+extern "C" int ps2_ipu_native_mode(void) {
+    if (!ps2_ipu_native_enabled()) return PS2_IPU_NATIVE_OFF;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_disabled) return PS2_IPU_NATIVE_OFF;
+    if (g_compared < g_serve_after) return PS2_IPU_NATIVE_COMPARE;
+    if (g_bdec_index % kSpotInterval == 0) return PS2_IPU_NATIVE_COMPARE;
+    return PS2_IPU_NATIVE_SERVE;
+}
+
+extern "C" const ps2_ipu_native_mb *ps2_ipu_native_peek_mb(void) {
+    if (!ps2_ipu_native_enabled()) return nullptr;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_disabled) return nullptr;
+    /* Drop stale records (decoder behind on a fallback MB). */
+    while (!g_records.empty() &&
+           ps2_ipu_native_rec_stale(g_records.front().seq,
+                                    g_phantom_drops, g_bdec_index))
+        g_records.pop_front();
+    if (g_records.empty() ||
+        ps2_ipu_native_eff_seq(g_records.front().seq, g_phantom_drops) !=
+            g_bdec_index)
+        return nullptr;
+    return &g_records.front();
+}
+
+extern "C" void ps2_ipu_native_note_bdec(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    /* Drop the record for this BDEC (used, or skipped on fallback) and
+     * any stale records in front of it, so the next BDEC aligns with
+     * the next record. Popping only seq==idx left a stale front
+     * (seq<idx, late fallback record) blocking the queue forever:
+     * log wwxf q grew to 66407 after OFF. */
+    while (!g_records.empty() &&
+           ps2_ipu_native_eff_seq(g_records.front().seq,
+                                  g_phantom_drops) <= g_bdec_index)
+        g_records.pop_front();
+    g_bdec_index++;
+}
+
+extern "C" void ps2_ipu_native_note_mismatch(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_mismatch++;
+    /* p95/filme 23/12 (log 3vng: compared=2001 served=5308
+     * mismatch=1 -> OFF pelo resto do filme, cutscene engasgada):
+     * um mismatch transiente (corrida de matriz/fronteira de
+     * picture) nao desliga pra sempre. Volta p/ COMPARE: SERVE so
+     * apos kCompareFirst compares limpos consecutivos (saida
+     * emulada exata durante COMPARE, spot-checks seguem). Se o
+     * desalinhamento for permanente, cada re-compare mismatcheia
+     * de novo e desliga de vez apos 8 -- pior caso = comportamento
+     * antigo + memcmp de 768B/MB nos re-compares. */
+    g_compared = 0;
+    /* HDR mismatch = +1 phantom shift (see ps2_ipu_native.h): drop the
+     * shifted front record and offset the effective seq. The BDEC that
+     * mismatched already ran emulated-exact; COMPARE re-verifies the
+     * realigned stream pixel by pixel before SERVE resumes. Log mkhy:
+     * requiring the full 2000 compares to re-earn SERVE *and* the
+     * budget let proven resyncs accumulate into OFF (phantom recurs
+     * every ~500 compares late in the movie); a resync proven by
+     * PS2_IPU_NATIVE_RESYNC_PROVE clean compares refunds its budget
+     * unit and re-earns SERVE there. Unproven (permanent desync, or
+     * the next phantom inside the proof window) keeps accumulating. */
+    int resynced = 0;
+    if (g_mm.kind == 1 && !g_disabled && g_resyncs < kMaxResyncs &&
+        !g_records.empty() &&
+        ps2_ipu_native_eff_seq(g_records.front().seq, g_phantom_drops) ==
+            g_bdec_index) {
+        g_records.pop_front();
+        g_phantom_drops++;
+        g_resyncs++;
+        resynced = 1;
+    }
+    g_serve_after = ps2_ipu_native_serve_after(g_mm.kind, resynced);
+    g_pending_refund = resynced != 0;
+    if (g_mismatch >= PS2_IPU_NATIVE_MISMATCH_BUDGET && !g_disabled) {
+        g_disabled = true;
+        /* Free the queue and stop the worker feed (wwxf: q=66407,
+         * serr 27->52 after OFF). Reset re-enables from scratch. */
+        g_records.clear();
+        g_input.clear();
+    }
+}
+
+extern "C" void ps2_ipu_native_note_mismatch_detail(
+    int kind, int bdec_intra, int bdec_cbp, int bdec_field, int qsc,
+    int rec_pic_type, int rec_x, int rec_y, int rec_intra, int rec_cbp,
+    int rec_field, int diff_blk, int diff_idx, int diff_emu, int diff_rec) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_mm.kind = kind;
+    g_mm.idx = g_bdec_index;
+    g_mm.b_intra = bdec_intra; g_mm.b_cbp = bdec_cbp;
+    g_mm.b_field = bdec_field; g_mm.qsc = qsc;
+    g_mm.r_pic = rec_pic_type; g_mm.r_x = rec_x; g_mm.r_y = rec_y;
+    g_mm.r_intra = rec_intra; g_mm.r_cbp = rec_cbp; g_mm.r_field = rec_field;
+    g_mm.d_blk = diff_blk; g_mm.d_idx = diff_idx;
+    g_mm.d_emu = diff_emu; g_mm.d_rec = diff_rec;
+}
+
+/* Called by ps2_ipu.c after a successful COMPARE (memcmp equal). */
+extern "C" void ps2_ipu_native_note_compare_ok(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_compared++;
+    /* Proven resync (mkhy): the proof compares passed, so this
+     * phantom was realignment, not divergence -- refund its budget
+     * unit. Only the latest resync is refundable; one that was
+     * interrupted by another mismatch inside the proof window stays
+     * charged, so a phantom storm still disables. */
+    if (ps2_ipu_native_refund_due(g_pending_refund ? 1 : 0, g_compared)) {
+        g_pending_refund = false;
+        if (g_mismatch > 0) g_mismatch--;
+        g_refunds++;
+    }
+    /* A full 2000 clean compares (initial entry, or recovery from a
+     * pixel mismatch) re-earns the whole budget as before. */
+    if (g_compared == kCompareFirst) g_mismatch = 0;
+}
+
+/* Called by ps2_ipu.c when a BDEC is served natively (IDCT skipped). */
+extern "C" void ps2_ipu_native_note_pix_tol(int max_abs_diff,
+                                            int n_diff) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_pix_tol++;
+    if ((uint64_t)max_abs_diff > g_pix_tol_max)
+        g_pix_tol_max = (uint64_t)max_abs_diff;
+    g_pix_tol_ndiff += (uint64_t)(n_diff > 0 ? n_diff : 0);
+    /* Nao toca g_compared/g_mismatch: nativo nao morre por +-1,
+     * mas tambem nao ganha credito de compare limpo. */
+}
+
+extern "C" void ps2_ipu_native_note_served(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_served++;
+}
+
+/* Called by ps2_ipu.c when a BDEC falls back to emulated (no record). */
+extern "C" void ps2_ipu_native_note_fallback(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_fallback++;
+}
+
+/* rt11 fatia0: relogio nomeado das estatisticas de filme
+ * (clock=steady no census). steady_clock e monotonico nas duas
+ * plataformas; o custo e 2 chamadas por comando IPU commitado --
+ * fora de filme nao ha comando IPU, custo zero. */
+extern "C" uint64_t ps2_ipu_stats_now_us(void) {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+extern "C" uint64_t ps2_ipu_native_pictures(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_dec_pictures;
+}

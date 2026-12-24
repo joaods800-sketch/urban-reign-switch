@@ -36,7 +36,7 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   dual C>128), direct epoch fresco + telemetria completa, cronologia
   A-B-A, refuse_fine propaga falha (Dead), Z merge clamp, GPU%
   estimado (rt11_gpu_busy_us_est). Auditoria separada corrigiu 3
-  bloqueadores antes do build. NRO 6b2bff0e. Gate: direct_frame>0 sem
+  bloqueadores antes do build. NRO fbb2c412 (90767416 B, regenerado do ELF rt11, NRO0, MOVIE-END). Cutscene commitada em recomp-cutscene/ipu/ (Apache-2.0 + MIT). ASan+UBSan -O1: classifier/sink_plan/test_gif rc0 golden D1195719 (2 UBSan pre-existentes no teste), ipu dup/resync rc0. Eden nao rodado: MemAvailable ~0,8-1,3GB (precisa ~5GB). Gate: direct_frame>0 sem
   fbp140, HUD 100%, zero artefato, present vs 33/150/250, tela manda.
 - **rt10b (snapshot anterior)**: 
   correcao do bloqueio GPT na rt10 — fallback >128 regioes NAO colapsa
