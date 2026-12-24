@@ -1122,3 +1122,10 @@ provou boot; prova é o Switch do Victor.
   maioria, HUD 100% sem artefato, present mesmo clock melhor
   na tela (p95). Se bug visual: comparar refuse_feedback,
   direct fallback e HUD antes de culpar cobertura.
+- NRO rt7 gerado (23/12/2026, relink no recomp): sync ur_novo
+  diff vazio, threaded -O3 + sink -O2 Switch, ar 74, relink
+  manual libdeko3d (nao debug), elf2nro --nacp, NRO0, strings
+  GS-FWD/GS-DIRECT no ELF; test_gif+test_gpu_classifier+
+  test_gpu_sink_plan rc0 host ASan/UBSan, golden D1195719.
+  Build entrega-jogo/urban-gpu-rt7.nro sha256 02f98cf3
+  (90738744 B). NAO entregue ao Victor.
