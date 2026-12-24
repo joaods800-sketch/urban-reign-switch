@@ -334,6 +334,15 @@ class GsCore {
     if (gpu_sink_) gpu_sink_->set_barrier_touch(ranges);
     flush_gpu_batch(reason);
   }
+  // Prim CPU: touch so importa com batch pendente ou epoch dirty;
+  // sem isso nao calcula nem aloca (rt5 alocava vector por prim
+  // CPU no caminho quente -- fps caiu no log 5dyj).
+  void flush_gpu_batch_cpu_prim(int nv) {
+    if (gpu_sink_ &&
+        (!gpu_batch_.empty() || gpu_sink_->resident_dirty()))
+      gpu_sink_->set_barrier_touch(cpu_prim_touch(nv));
+    flush_gpu_batch(GpuFlushReason::CpuPrim);
+  }
   std::vector<std::pair<uint32_t, uint32_t>> cpu_prim_touch(int nv) {
     const int c = ctx();
     std::vector<std::pair<uint32_t, uint32_t>> out;
@@ -1450,16 +1459,28 @@ class GsCore {
       return false;
     }
     if (!gpu_batch_.empty() &&
-        (gpu_batch_.state_key != dec.state_key || dec.feedback))
-      // Feedback: batch novo p/ o sink decidir footprint x dirty
-      // sem arrastar prims limpas p/ um replay possivel.
+        (gpu_batch_.state_key != dec.state_key ||
+         gpu_batch_.feedback != dec.feedback))
+      // Feedback separado das limpas p/ o sink decidir footprint
+      // x dirty sem arrastar prim limpa p/ replay possivel -- mas
+      // acumula entre si: flush por prim feedback (rt5) gerava
+      // batch de 1 prim, refuse_small em 21682/21682 e submit=0
+      // (log 5dyj). Quebra so na mudanca de feedback-ness.
       flush_gpu_batch(GpuFlushReason::StateChange);
-    if (gpu_batch_.empty()) gpu_batch_capture(dec);
+    if (gpu_batch_.empty()) {
+      gpu_batch_capture(dec);
+      gpu_batch_.feedback = dec.feedback;
+    }
     return true;
   }
   // Diversao tri T1/T3. true = saiu do caminho CPU (batch GPU).
   bool gpu_try_divert(const Vertex& a, const Vertex& b, const Vertex& d) {
     if (!gpu_divert_gate(tri_decision_)) return false;
+    // Copia pendente materializa antes (mesmo invariante do
+    // sprite): sem isso a copia diferida flushava DEPOIS do tri
+    // desviado/replayado = ordem invertida, bug visual (rt5
+    // expos ao desviar a familia blend/feedback em massa).
+    flush_pending_copy();
     gpu_batch_union_bbox(3);
     gpu_batch_.tri_segs.push_back(gpu_seg_capture(tri_decision_));
     gpu_batch_.tris.push_back(
@@ -1579,7 +1600,7 @@ class GsCore {
       }
     }
     if (gpu_try_divert(a, b, d)) return;  // batch GPU T1/T3 (flag)
-    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(3));
+    flush_gpu_batch_cpu_prim(3);
     const uint64_t tri_w0 = st_.pipe.writes;
     emit_with_pipe(c, [&](auto& pipe) {
       if ((prim_ >> 4) & 1u) {
@@ -2033,7 +2054,7 @@ class GsCore {
 
   void draw_point() {
     survey_note(1);
-    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(1));
+    flush_gpu_batch_cpu_prim(1);
     flush_pending_copy();
     ++work_seq_;
     if (!supported()) return;
@@ -2046,7 +2067,7 @@ class GsCore {
 
   void draw_line() {
     survey_note(2);
-    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(2));
+    flush_gpu_batch_cpu_prim(2);
     flush_pending_copy();
     ++work_seq_;
     if (!supported()) return;
@@ -2262,7 +2283,7 @@ class GsCore {
         return;
       }
     }
-    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(2));
+    flush_gpu_batch_cpu_prim(2);
     int rx0, ry0, rx1, ry1;
     const int64_t dpx = executing_deferred_ ? -1
         : defer_qualify(rx0, ry0, rx1, ry1);

@@ -1039,3 +1039,32 @@ provou boot; prova é o Switch do Victor.
   ok/fallback e GS-DIRECT provam present sem scanout (fallback
   nomeado quando HUD CPU no frame), HUD 100%, sem artefato,
   present mesmo clock melhor que 50/75/150.
+
+## urban-gpu-rt6: feedback acumula, ordem copia, touch sem alloc (23/12/2026)
+- Log 5dyj (rt5): present 33/150/251 mediana enganosa; Victor
+  fps caiu + bug visual. GS-FWD present=1200: elig/div tier3=
+  21682, submit_tier3=0, replay=21682, refuse_small=21490
+  prims=21682 (batch de 1 prim), GS-DIRECT ausente, clock
+  1581/460.
+- Causa submit zero: gate flushava a CADA prim feedback
+  (dec.feedback no flush) -> batch 1 prim -> worth_gpu recusa
+  SmallBatch em tudo. Correcao: batch guarda feedback-ness,
+  quebra so na mudanca (feedback acumula entre si, separado
+  das limpas). Feedback com footprint cruzando bbox segue
+  recusando no sink e replayando em batch (correto, barato);
+  submit GPU vem das prims nao-feedback (rt4: 444 submits).
+- Bug visual: tri desviado nao materializava copia pendente
+  diferida (sprite ja fazia) -> copia flushava depois do tri
+  = ordem invertida. flush_pending_copy antes do divert tri.
+- Fps: cpu_prim_touch alocava vector por prim CPU; agora so
+  calcula com batch pendente ou epoch dirty (resident_dirty).
+- Prova host -O1: test_gpu_classifier rc0 (40 prims feedback
+  = 1 batch replay, VRAM identica CPU/modelo/replay),
+  test_gpu_sink_plan rc0, test_gif rc0, golden D1195719.
+  Sync ur_novo, threaded -O3 + sink -O2, ar 74, relink
+  libdeko3d, elf2nro --nacp, strings GS-FWD/GS-DIRECT no ELF.
+- Build entrega-jogo/urban-gpu-rt6.nro sha256 98a3bcab
+  (90767416 B). NAO entregue, aguardando revisao IA.
+- Gate log: refuse_small despenca, replay em batches grandes,
+  submit_tier3>0 no combate nao-feedback, sem bug visual,
+  present mesmo clock melhor que rt5 na tela (p95, nao mediana).

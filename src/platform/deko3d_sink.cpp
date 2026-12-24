@@ -1530,6 +1530,10 @@ void Deko3dSink::set_barrier_touch(
   impl_->touch_hint_set = true;
 }
 
+bool Deko3dSink::resident_dirty() const {
+  return impl_ && (impl_->dirty_batches > 0 || !impl_->pend_segs.empty());
+}
+
 bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
   Impl& im = *impl_;
   if (!im.stats.ready) return true;  // nada aceito, nada a materializar

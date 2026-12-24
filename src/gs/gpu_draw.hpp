@@ -156,6 +156,10 @@ struct GpuSegState {
 // em st).
 struct GpuTriBatch {
   uint64_t state_key = 0;
+  // Todas as prims do batch tem o mesmo feedback (gate quebra na
+  // mudanca, nao por prim: log 5dyj rt5 flushava a cada prim
+  // feedback -> batch de 1 -> refuse_small em tudo, submit=0).
+  bool feedback = false;
   GpuBatchState st;
   // Espelhos do estado p/ compatibilidade com o sink T1:
   uint32_t fbp = 0, fbw = 1;
@@ -170,6 +174,7 @@ struct GpuTriBatch {
   size_t prims() const { return tris.size() + sprites.size(); }
   bool empty() const { return tris.empty() && sprites.empty(); }
   void clear() {
+    feedback = false;
     tris.clear(); sprites.clear();
     tri_segs.clear(); sprite_segs.clear();
     bx0 = by0 = bx1 = by1 = 0;
@@ -454,6 +459,9 @@ struct GpuDrawSink {
   // Hint consumido pela proxima barrier/submit_reason real.
   virtual void set_barrier_touch(
       const std::vector<std::pair<uint32_t, uint32_t>>& /*ranges*/) {}
+  // Epoch residente com dirty pendente: so entao o hint de touch
+  // importa (core pula o calculo/alocacao por prim CPU sem isso).
+  virtual bool resident_dirty() const { return false; }
   // Present direto RT->swapchain: prepara (flush agregado,
   // cobertura, fence) e devolve a view opaca (DkImageView no
   // sink deko3d) em view_out. false = fallback materialize+

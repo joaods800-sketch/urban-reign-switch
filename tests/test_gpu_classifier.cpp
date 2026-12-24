@@ -607,8 +607,10 @@ static GifWriter tier_stream() {
   sprite_const(w, 6u, sv_(576, 0, 820000, Rgba8{12, 34, 56, 128}),
                sv_(640, 448, 820000, Rgba8{12, 34, 56, 128}));
   // 9) CPU: tri tex com feedback amostrado (textura = FB).
+  // 40 prims: feedback acumula em batch (rt5 flushava por prim,
+  // batch de 1, refuse_small em tudo, submit=0 -- log 5dyj).
   ad_regs(w, {{R_TEX0_1, tex0_reg(0, 10, 0x14, 9, 8, true, 0, 340 * 32, 1)}});
-  rand_tex_tris(w, 3u | 8u | 16u | 64u, 1, 120);
+  rand_tex_tris(w, 3u | 8u | 16u | 64u, 40, 120);
   // 10) T3 de volta + fbmsk CPU + atest-fail CPU no meio.
   ad_regs(w, {{R_TEX0_1, tex0_reg(310 * 32, 2, 0x14, 7, 7, true, 0, 340 * 32, 1)}});
   rand_tex_tris(w, 3u | 8u | 16u | 32u | 64u, 4, 120);
@@ -701,10 +703,15 @@ static void test_tier_equivalence() {
     // P0 encaminhamento provado: eligible -> diverted -> submit.
     CHECK(sb.gpu_eligible_tier[3] == sb.gpu_tier_diverted[3]);
     CHECK(sb.gpu_submit_tier[3] > 0);
-    CHECK(sb.gpu_submit_tier_prims[3] == sb.gpu_tier_diverted[3]);
+    // Batch feedback (40 prims, textura=FB) recusa no sink e
+    // replaya CPU identico: submit = divertido - feedback.
+    CHECK(sb.gpu_submit_tier_prims[3] == sb.gpu_tier_diverted[3] - 40);
     CHECK(sb.gpu_submit_tier_prims[2] == sb.gpu_tier_diverted[2]);
-    CHECK(sb.gpu_fallback_replays == 0);
+    CHECK(sb.gpu_fallback_replays == 1);
+    CHECK(sb.gpu_tier_replay[3] == 40);
     CHECK(sb.gpu_submit_calls >= 6);  // estados/barreiras separam
+    // Feedback nao flush por prim: 40 prims feedback = 1 batch.
+    CHECK(sb.gpu_submit_calls < sb.gpu_diverted_tris / 4);
     CHECK(model.merged_px > 0);
     std::printf("gpu_model T2+T3: submits=%llu div2=%llu div3=%llu merged=%llu\n",
                 (unsigned long long)sb.gpu_submit_calls,
@@ -728,8 +735,9 @@ static void test_tier_equivalence() {
     g.set_gpu_texblend_tri_enabled(true);
     g.feed(w.q.data(), w.qwords());
     g.flush_gpu_batch(GpuFlushReason::Materialize);
-    CHECK(g.stats().gpu_fallback_replays == 1);
-    CHECK(g.stats().gpu_tier_replay[3] >= 12);
+    // 1 replay injetado + 1 batch feedback recusado.
+    CHECK(g.stats().gpu_fallback_replays == 2);
+    CHECK(g.stats().gpu_tier_replay[3] >= 12 + 40);
   }
   CHECK(same_vram(va, vc));
 
