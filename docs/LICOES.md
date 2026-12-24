@@ -1068,3 +1068,57 @@ provou boot; prova é o Switch do Victor.
 - Gate log: refuse_small despenca, replay em batches grandes,
   submit_tier3>0 no combate nao-feedback, sem bug visual,
   present mesmo clock melhor que rt5 na tela (p95, nao mediana).
+
+## urban-gpu-rt7: sprite maioria GPU, crop textura, ordem replay (23/12/2026)
+- Log 4hrq (rt6, present=1500, clock 1581/460): present
+  33/75/251, Victor fps baixo + bug visual. Combate 1200->1500:
+  fam_blend +94160, fam_sprtex +66976, fam_sprother +27687;
+  div tier3 +74559, submit prims +50952, replay +23607,
+  refuse_small +17716 batches (~1,3 prim), tex_dec +752
+  tex_up +776 tex_hit +40 tex_kb +3,18GB (upload 4MB/submit),
+  merge +413ms, submit_us +1011ms, GS-DIRECT ausente
+  (display CT16S fbp140: gate psm CT32 nunca chama direct;
+  direct=0/2). spr_px 1,05B, tspr ~10ms/present.
+- Diagnostico sprite: sprite_fast=425880 = rej_state=rej_z
+  exatos: zte=0/zmsk=1 com zpsm Z16 + scanmsk/dthe (CPU
+  ignora) bloqueavam sprite sem depth; texfmt CT24/indexado,
+  blend 0x44 e FRAME CT24/CT16S fora. rt7: T2 sprite qualquer
+  formato texel_rgba + blend dual + tfx qualquer (shader ==
+  apply_tfx) + FRAME CT32/CT24/CT16/CT16S seed/merge por PSM
+  (CT24 preserva alfa, CT16 expand16/pack16 exato); Z so
+  bloqueia com depth (zwrite/teste!=ALWAYS, so Z24); sprite
+  CT24 alfa FF no decode (caminhos CPU) vs tri TEXA; UV
+  escalado exato por pixel no shader (passo truncado +
+  VSpanAcc fechado, int32, varying de pixel), fim do
+  SpriteAlign 1:1. Sprite const segue CPU (const_fill).
+- Feedback/small: footprint do crop amostrado (nao textura
+  inteira) com stride/altura do dono; batch pequeno aceito
+  com dirty residente (recusar custava materialize+replay+
+  invalidar); worth recalibrado; seg cap 32->64; batch sprite
+  teto 2048 prims (quad=2 tris estourava plano e replayava).
+- Textura: crop decode/upload = uniao amostrada quantizada
+  64 (shader subtrai offset), hash so paginas do crop, chave
+  sem tfx/tcc/cbp, CLUT so entradas usadas (T4 16/T8 256),
+  cache 24 entradas/4Mpx. tex_kb/submit tem que despencar.
+- Bug visual/ordem: recusa do sink materializa SEMPRE antes
+  do replay (touch disjunto pulava e merge sobrescrevia o
+  replay); replay restaura frame_psm/fbmsk/fba reais (era
+  CT32 forcado); load CLUT com cbp sobre dirty residente
+  materializa antes (paleta velha); seed/merge via scratch
+  cacheado (staging uncached ~87ns/px).
+- Direct present: gate exige epoch CT32 = frame exibido;
+  display CT16S/HUD segue materialize+scanout (seguro, sem
+  frame sem HUD). GS-DIRECT so com display CT32.
+- Prova host: test_gpu_classifier + test_gpu_sink_plan rc0
+  (stream com sprite CT24 escalado blend tfx3 FRAME CT24,
+  sprite T4 FRAME CT16S sem depth, tri tfx3: modelo==CPU==
+  replay), test_gif rc0, golden_crc D1195719. Sink Switch
+  compila+linka (build_deko3d_sink_switch, libdeko3d), shader
+  regenerado uam. NRO rt7 pendente relink no recomp (revisao
+  IA do pai antes de entregar; NAO entregue ao Victor).
+- Gate log esperado: elig/div tier2 sobe (sprtex/sprother),
+  rej_texfmt/state/fpsm/z despencam, refuse_small/replay
+  despencam, tex_kb/submit << 4MB tex_hit sobe, submit_prims
+  maioria, HUD 100% sem artefato, present mesmo clock melhor
+  na tela (p95). Se bug visual: comparar refuse_feedback,
+  direct fallback e HUD antes de culpar cobertura.

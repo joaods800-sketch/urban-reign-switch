@@ -76,8 +76,20 @@ struct GpuTextureUpload {
   // do sub-retangulo no atlas: coord=(v&MIN)|MAX.
   uint32_t clamp_min_u = 0, clamp_max_u = 0;
   uint32_t clamp_min_v = 0, clamp_max_v = 0;
+  // Crop decodificado/subido (rt7): uniao amostrada do batch
+  // quantizada. Log 4hrq: decode+upload 1024x1024 (4MB) por
+  // submit, tex_kb=3,1GB/778 uploads, tex_hit=292. Shader faz
+  // wrap na textura inteira e subtrai (crop_x,crop_y).
+  // crop_w=0 = textura inteira.
+  int crop_x = 0, crop_y = 0, crop_w = 0, crop_h = 0;
+  // Sprite CT24: caminhos CPU forcum alfa 0xFF (fast/direto/
+  // sample_via_e9); tri CT24 usa TEXA (expand24). Decode segue
+  // o caminho que a prim tomaria na CPU.
+  bool alpha_ff = false;
   int width() const { return int(tex0.width()); }
   int height() const { return int(tex0.height()); }
+  int upload_w() const { return crop_w > 0 ? crop_w : width(); }
+  int upload_h() const { return crop_h > 0 ? crop_h : height(); }
 };
 
 // Decodifica a textura inteira da VRAM p/ RGBA8 linear (row-major,
@@ -86,16 +98,30 @@ struct GpuTextureUpload {
 inline std::vector<uint32_t> gpu_decode_texture(const Vram& vram,
                                                 const GpuTextureUpload& t,
                                                 const Clut& clut) {
-  const int w = t.width(), h = t.height();
+  const int w = t.upload_w(), h = t.upload_h();
   std::vector<uint32_t> out(size_t(w) * size_t(h));
   const uint32_t tbw = std::max<uint16_t>(1, t.tex0.tbw);
   for (int y = 0; y < h; ++y)
-    for (int x = 0; x < w; ++x)
-      out[size_t(y) * w + x] =
-          texel_rgba(vram.data(), t.tex0.psm, t.tex0.tbp0, tbw,
-                     uint32_t(x), uint32_t(y), clut, t.tex0.csa,
-                     t.tex0.cpsm, t.texa);
+    for (int x = 0; x < w; ++x) {
+      uint32_t px = texel_rgba(vram.data(), t.tex0.psm, t.tex0.tbp0,
+                               tbw, uint32_t(t.crop_x + x),
+                               uint32_t(t.crop_y + y), clut,
+                               t.tex0.csa, t.tex0.cpsm, t.texa);
+      if (t.alpha_ff) px = (px & 0x00FFFFFFu) | 0xFF000000u;
+      out[size_t(y) * w + x] = px;
+    }
   return out;
+}
+
+// Geometria de pagina da fonte (pagina 8KiB) por PSM.
+inline void gpu_tex_page_geom(uint32_t psm, uint32_t tbw,
+                              uint32_t& page_w, uint32_t& page_h,
+                              uint32_t& stride) {
+  page_w = 64; page_h = 32; stride = std::max<uint32_t>(1, tbw);
+  if (psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max<uint32_t>(1, tbw >> 1); }
+  else if (psm == sw::PSMT4) { page_w = 128; page_h = 128; stride = std::max<uint32_t>(1, tbw >> 1); }
+  else if (psm == sw::PSMCT16 || psm == sw::PSMCT16S) page_h = 64;
+  if (stride == 0) stride = 1;
 }
 
 // Hash de conteudo da fonte da textura na VRAM (palavras do
@@ -109,19 +135,27 @@ inline std::vector<uint32_t> gpu_decode_texture(const Vram& vram,
 // (stride de pagina): falso miss, nunca hit velho.
 inline uint64_t gpu_tex_content_hash(const uint32_t* vram_words,
                                      const GpuTextureUpload& t) {
-  uint32_t page_w = 64, page_h = 32, stride = std::max<uint32_t>(1, t.tex0.tbw);
-  if (t.tex0.psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
-  else if (t.tex0.psm == sw::PSMT4) { page_w = 128; page_h = 128; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
-  else if (t.tex0.psm == sw::PSMCT16 || t.tex0.psm == sw::PSMCT16S) page_h = 64;
-  const uint32_t cols = (uint32_t(t.width()) + page_w - 1) / page_w;
-  const uint32_t rows = (uint32_t(t.height()) + page_h - 1) / page_h;
-  const uint32_t span = ((rows - 1) * stride + cols) * 2048u;
+  // So as paginas do crop: conteudo fora do amostrado nao
+  // invalida o decode (falso miss do log 4hrq: hash da textura
+  // inteira com FB/HUD escrevendo paginas vizinhas do span).
+  uint32_t page_w, page_h, stride;
+  gpu_tex_page_geom(t.tex0.psm, t.tex0.tbw, page_w, page_h, stride);
+  const uint32_t cx0 = uint32_t(std::max(0, t.crop_x));
+  const uint32_t cy0 = uint32_t(std::max(0, t.crop_y));
+  const uint32_t cx1 = cx0 + uint32_t(t.upload_w());
+  const uint32_t cy1 = cy0 + uint32_t(t.upload_h());
+  const uint32_t col0 = cx0 / page_w, col1 = (cx1 - 1) / page_w;
+  const uint32_t row0 = cy0 / page_h, row1 = (cy1 - 1) / page_h;
   const uint32_t base = uint32_t(t.tex0.tbp0) * 64u;
   uint64_t h = 1469598103934665603ull;
-  for (uint32_t i = 0; i < span; ++i) {
-    h ^= vram_words[(base + i) & (kVramWords - 1u)];
-    h *= 1099511628211ull;
-  }
+  for (uint32_t row = row0; row <= row1; ++row)
+    for (uint32_t col = col0; col <= col1; ++col) {
+      const uint32_t page = (row * stride + col) * 2048u;
+      for (uint32_t i = 0; i < 2048u; ++i) {
+        h ^= vram_words[(base + page + i) & (kVramWords - 1u)];
+        h *= 1099511628211ull;
+      }
+    }
   return h;
 }
 
@@ -129,14 +163,63 @@ inline uint64_t gpu_tex_content_hash(const uint32_t* vram_words,
 // textura: [lo,hi) conservador (stride de pagina incluso).
 inline void gpu_tex_footprint_pages(const GpuTextureUpload& t,
                                     uint32_t& lo, uint32_t& hi) {
-  uint32_t page_w = 64, page_h = 32, stride = std::max<uint32_t>(1, t.tex0.tbw);
-  if (t.tex0.psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
-  else if (t.tex0.psm == sw::PSMT4) { page_w = 128; page_h = 128; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
-  else if (t.tex0.psm == sw::PSMCT16 || t.tex0.psm == sw::PSMCT16S) page_h = 64;
-  const uint32_t cols = (uint32_t(t.width()) + page_w - 1) / page_w;
-  const uint32_t rows = (uint32_t(t.height()) + page_h - 1) / page_h;
-  lo = uint32_t(t.tex0.tbp0) / 32u;
-  hi = lo + (rows - 1) * stride + cols;
+  // Paginas do crop amostrado (feedback decide sobre o que o
+  // batch le de verdade, nao a textura inteira: log 4hrq
+  // rej_feedback=49193 com footprint 1024x1024).
+  uint32_t page_w, page_h, stride;
+  gpu_tex_page_geom(t.tex0.psm, t.tex0.tbw, page_w, page_h, stride);
+  const uint32_t cx0 = uint32_t(std::max(0, t.crop_x));
+  const uint32_t cy0 = uint32_t(std::max(0, t.crop_y));
+  const uint32_t cx1 = cx0 + uint32_t(t.upload_w());
+  const uint32_t cy1 = cy0 + uint32_t(t.upload_h());
+  lo = uint32_t(t.tex0.tbp0) / 32u + (cy0 / page_h) * stride +
+       cx0 / page_w;
+  hi = uint32_t(t.tex0.tbp0) / 32u +
+       ((cy1 - 1) / page_h) * stride + (cx1 - 1) / page_w + 1u;
+}
+
+// Intervalo amostrado de um eixo UV apos wrap (mesma logica do
+// core: sampled_interval em gs_core.hpp). [lo,hi) texels.
+inline void gpu_sampled_interval(int lo, int hi, int mode, int mn,
+                                 int mx, int size, int& s_lo,
+                                 int& s_hi) {
+  if (mode == 3) {
+    if (lo >= 0 && hi > lo && (mn & (mn + 1)) == 0 && (mx & mn) == 0 &&
+        (lo & ~mn) == ((hi - 1) & ~mn)) {
+      s_lo = mx | (lo & mn); s_hi = (mx | ((hi - 1) & mn)) + 1; return;
+    }
+    s_lo = mx; s_hi = (mx | mn) + 1; return;
+  }
+  if (mode == 2) {
+    s_lo = std::max(mn, std::min(mx, lo));
+    s_hi = std::max(mn, std::min(mx, hi - 1)) + 1; return;
+  }
+  if (mode == 1) {
+    s_lo = std::max(0, std::min(size - 1, lo));
+    s_hi = std::max(0, std::min(size - 1, hi - 1)) + 1; return;
+  }
+  if (hi - lo >= size) { s_lo = 0; s_hi = size; return; }
+  s_lo = lo & (size - 1); s_hi = s_lo + (hi - lo);
+  if (s_hi > size) { s_lo = 0; s_hi = size; }
+}
+
+// UV exato do sprite num pixel (transcricao host da formula do
+// shader; teste confere contra o modelo/CPU).
+inline void gpu_sprite_uv_at(const GpuSegState& g, int x, int y,
+                             int32_t& u16, int32_t& v16) {
+  int64_t u = int64_t(g.spr_u_acc) +
+              int64_t(x - g.spr_x0) * g.spr_u_step;
+  if (g.spr_u_hi > g.spr_u_lo)
+    u = std::max<int64_t>(g.spr_u_lo, std::min<int64_t>(g.spr_u_hi - 1, u));
+  const int64_t dy = int64_t(y - g.spr_y0);
+  const int64_t num = int64_t(g.spr_v_r0) + dy * g.spr_v_r;
+  const int64_t qq = int64_t(g.spr_v_q0) + dy * g.spr_v_q +
+                     num / g.spr_v_fh;
+  const int64_t rr = num % g.spr_v_fh;
+  int64_t v = int64_t(g.spr_v0) + qq + ((qq < 0 && rr != 0) ? 1 : 0);
+  if (g.spr_v_hi > g.spr_v_lo)
+    v = std::max<int64_t>(g.spr_v_lo, std::min<int64_t>(g.spr_v_hi - 1, v));
+  u16 = int32_t(u); v16 = int32_t(v);
 }
 
 // Wrap de um eixo UV: MESMA formula do WrapAxis/wrap_coord do
@@ -173,7 +256,8 @@ inline void gpu_clamp_decode(uint64_t reg, GpuTextureUpload& t) {
 
 struct GpuDrawPlan {
   int tier = 0;                       // tier do batch (gate abaixo)
-  uint32_t fbp = 0, fbw = 1;          // FRAME CT32 (paginas)
+  uint32_t fbp = 0, fbw = 1;          // FRAME (paginas)
+  uint32_t frame_psm = 0;             // CT32/CT24/CT16/CT16S
   uint32_t zbp = 0, zpsm = 0x31;      // ZBUF (paginas, PSM completo)
   bool ztest = false, zwrite = false;
   uint32_t zfunc = 1;                 // 1 ALWAYS 2 GEQUAL 3 GREATER
@@ -489,8 +573,13 @@ inline constexpr size_t kGpuManyTris = 64;
 inline bool gpu_plan_worth_gpu(const GpuDrawPlan& p, int64_t region_px) {
   if (p.tier == 2 && !p.texture.present) return false;  // const: CPU
   const size_t n = p.tris.size();
-  return (region_px >= kGpuMinRegionPxManyTris && n >= 32) ||
-         (region_px >= 32768 && n >= 16) || n >= 256;
+  // rt7 (log 4hrq refuse_small=19531 batches ~2 prims): com
+  // crop de textura o submit nao paga mais 4MB; batch denso
+  // pequeno e sprite grande unico valem. Recusa so o batch
+  // frio pequeno sem residencia (sink bypassa com dirty/hit).
+  return (region_px >= kGpuMinRegionPxManyTris && n >= 16) ||
+         (region_px >= 32768 && n >= 8) || n >= 128 ||
+         region_px >= 65536;
 }
 
 // Quad = 2 tris cujos 6 vertices sao os 4 cantos da regiao
@@ -548,17 +637,28 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
   // bbox passam (layout real fbp0/zbp210). CPU pipe/const_fill
   // tratam alias por pixel; sink recusa contado e replaya.
   // Sem zwrite nao ha merge de depth e nao colide.
+  if (p.frame_psm != sw::PSMCT32 && p.frame_psm != sw::PSMCT24 &&
+      p.frame_psm != sw::PSMCT16 && p.frame_psm != sw::PSMCT16S)
+    return GpuSinkRefusal::TierGate;
   if (p.zwrite) {
-    const int32_t cx0 = std::max<int32_t>(0, p.bx0) >> 6;
-    const int32_t cx1 = (p.bx1 - 1) >> 6;
-    const int32_t cy0 = std::max<int32_t>(0, p.by0) >> 5;
-    const int32_t cy1 = (p.by1 - 1) >> 5;
+    // Paginas por PSM: CT16/Z16 pagina 64x64, resto 64x32.
+    const int32_t ph_f = (p.frame_psm == sw::PSMCT16 ||
+                          p.frame_psm == sw::PSMCT16S) ? 64 : 32;
+    const int32_t ph_z = (p.zpsm == sw::PSMZ16 ||
+                          p.zpsm == sw::PSMZ16S) ? 64 : 32;
     const uint32_t fbw = std::max<uint32_t>(1, p.fbw);
-    const uint32_t off = uint32_t(cy0) * fbw + uint32_t(cx0);
-    const uint32_t span =
-        uint32_t(cy1 - cy0) * fbw + uint32_t(cx1 - cx0) + 1u;
-    if (p.fbp + off < p.zbp + off + span &&
-        p.zbp + off < p.fbp + off + span)
+    auto range = [&](int32_t ph, uint32_t& lo, uint32_t& hi) {
+      const int32_t cx0 = std::max<int32_t>(0, p.bx0) >> 6;
+      const int32_t cx1 = (p.bx1 - 1) >> 6;
+      const int32_t cy0 = std::max<int32_t>(0, p.by0) / ph;
+      const int32_t cy1 = (p.by1 - 1) / ph;
+      lo = uint32_t(cy0) * fbw + uint32_t(cx0);
+      hi = uint32_t(cy1) * fbw + uint32_t(cx1) + 1u;
+    };
+    uint32_t flo, fhi, zlo, zhi;
+    range(ph_f, flo, fhi);
+    range(ph_z, zlo, zhi);
+    if (p.fbp + flo < p.zbp + zhi && p.zbp + zlo < p.fbp + fhi)
       return GpuSinkRefusal::FbZAlias;
   }
   if (p.abe) {
@@ -621,22 +721,24 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
         ((g.alpha_reg >> 6) & 3u) == 0u &&
         (g.alpha_reg & 3u) <= 2u && ((g.alpha_reg >> 4) & 3u) <= 2u;
     if (g.abe && !blend_identity &&
-        (st.tier != 3 || !gpu_blend_state(g.alpha_reg).supported))
-      return GpuSinkRefusal::BlendReal;  // T3 dual-source +-1LSB
+        !gpu_blend_state(g.alpha_reg).supported)
+      return GpuSinkRefusal::BlendReal;  // dual-source +-1LSB
     if (g.abe && (st.pabe || !st.colclamp))
       return GpuSinkRefusal::BlendReal;
     // Atest: so off ou fail=Keep (discard). Outro fail = recusa.
     if (g.atest && ((g.test_reg >> 12) & 3u) != 0)
       return GpuSinkRefusal::Atest;
     if (g.zfunc < 1 || g.zfunc > 3) return GpuSinkRefusal::ZFunc;
-    if (st.tme && g.tex_tfx > 1) return GpuSinkRefusal::TierGate;
+    // tfx qualquer: shader == apply_tfx (HIGHLIGHT incluso).
   }
-  if (!segs.empty() && segs[0].atest) {
-    p.atest_keep = true;
-    p.atest_func = segs[0].atest_func & 7u;
-    p.atest_ref = segs[0].atest_ref & 0xFFu;
-  }
+  for (const GpuSegState& g : segs)
+    if (g.atest) {
+      p.atest_keep = true;
+      p.atest_func = g.atest_func & 7u;
+      p.atest_ref = g.atest_ref & 0xFFu;
+    }
   p.fbp = b.fbp; p.fbw = b.fbw; p.zbp = b.zbp; p.zpsm = b.zpsm;
+  p.frame_psm = st.frame_psm;
   p.ztest = false; p.zwrite = false; p.zfunc = b.zfunc;
   for (const GpuSegState& g : segs) {
     p.ztest |= g.ztest; p.zwrite |= g.zwrite;
@@ -671,11 +773,8 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
     }
     gpu_clamp_decode(segs.empty() ? st.clamp_reg : segs[0].clamp_reg,
                      clamp_tmp);
-    if (st.tier == 3 && st.tex_psm >= 0x30u)
-      return GpuSinkRefusal::TierGate;  // T3: formato decodificavel
-    if (st.tier == 2 && st.tex_psm != 0x00u)
-      return GpuSinkRefusal::TierGate;  // T2 texop: so CT32 (HUD fora)
-    // tfx HIGHLIGHT recusado por segmento acima.
+    if (st.tex_psm >= 0x30u || !sw::psm_known(st.tex_psm))
+      return GpuSinkRefusal::TierGate;  // formato decodificavel
     GpuTextureUpload& t = p.texture;
     t.present = true;
     t.tex0.tbp0 = uint16_t(st.tex_tbp0);
@@ -689,6 +788,7 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
     t.tex0.cld = uint8_t(st.tex_cld);
     t.texa = Texa{uint8_t(st.texa_ta0), uint8_t(st.texa_ta1),
                   st.texa_aem};
+    t.alpha_ff = st.tier == 2 && st.tex_psm == sw::PSMCT24;
     t.wrap_u = clamp_tmp.wrap_u; t.wrap_v = clamp_tmp.wrap_v;
     t.clamp_min_u = clamp_tmp.clamp_min_u;
     t.clamp_max_u = clamp_tmp.clamp_max_u;
@@ -701,6 +801,61 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
                st.tex_psm == 0x1Bu || st.tex_psm == 0x24u ||
                st.tex_psm == 0x2Cu) {
       return GpuSinkRefusal::TexPsm;  // indexado sem snapshot CLUT
+    }
+    // Uniao amostrada (UV dos vertices + wrap por segmento):
+    // crop do decode/upload e footprint de feedback. Quantiza
+    // 64 texels p/ reuso de cache; >=3/4 da textura = inteira.
+    {
+      const int tw = 1 << int(st.tex_tw & 15u);
+      const int th = 1 << int(st.tex_th & 15u);
+      int ux0 = tw, uy0 = th, ux1 = 0, uy1 = 0;
+      auto note_uv = [&](int u_lo, int u_hi, int v_lo, int v_hi,
+                         const GpuSegState& g) {
+        GpuTextureUpload ct;
+        gpu_clamp_decode(g.clamp_reg, ct);
+        int su0, su1, sv0, sv1;
+        gpu_sampled_interval(u_lo, u_hi + 1, int(ct.wrap_u),
+                             int(ct.clamp_min_u), int(ct.clamp_max_u),
+                             tw, su0, su1);
+        gpu_sampled_interval(v_lo, v_hi + 1, int(ct.wrap_v),
+                             int(ct.clamp_min_v), int(ct.clamp_max_v),
+                             th, sv0, sv1);
+        ux0 = std::min(ux0, su0); uy0 = std::min(uy0, sv0);
+        ux1 = std::max(ux1, su1); uy1 = std::max(uy1, sv1);
+      };
+      if (st.tier == 2) {
+        for (size_t i = 0; i < b.sprites.size(); ++i) {
+          const auto& sp = b.sprites[i];
+          note_uv(std::min(sp.v[0].u16, sp.v[1].u16) >> 16,
+                  std::max(sp.v[0].u16, sp.v[1].u16) >> 16,
+                  std::min(sp.v[0].v16, sp.v[1].v16) >> 16,
+                  std::max(sp.v[0].v16, sp.v[1].v16) >> 16, segs[i]);
+        }
+      } else {
+        for (size_t i = 0; i < b.tris.size(); ++i) {
+          int u_lo = b.tris[i][0].u16 >> 16, u_hi = u_lo;
+          int v_lo = b.tris[i][0].v16 >> 16, v_hi = v_lo;
+          for (int k = 1; k < 3; ++k) {
+            u_lo = std::min(u_lo, b.tris[i][k].u16 >> 16);
+            u_hi = std::max(u_hi, b.tris[i][k].u16 >> 16);
+            v_lo = std::min(v_lo, b.tris[i][k].v16 >> 16);
+            v_hi = std::max(v_hi, b.tris[i][k].v16 >> 16);
+          }
+          note_uv(u_lo, u_hi, v_lo, v_hi, segs[i]);
+        }
+      }
+      ux0 = std::max(0, std::min(tw, ux0));
+      uy0 = std::max(0, std::min(th, uy0));
+      ux1 = std::max(ux0, std::min(tw, ux1));
+      uy1 = std::max(uy0, std::min(th, uy1));
+      if (ux1 > ux0 && uy1 > uy0 &&
+          int64_t(ux1 - ux0) * (uy1 - uy0) * 4 <
+              int64_t(tw) * th * 3) {
+        t.crop_x = (ux0 / 64) * 64;
+        t.crop_y = (uy0 / 64) * 64;
+        t.crop_w = std::min(tw, ((ux1 + 63) / 64) * 64) - t.crop_x;
+        t.crop_h = std::min(th, ((uy1 + 63) / 64) * 64) - t.crop_y;
+      }
     }
   }
   if (st.tier == 2) {
@@ -718,26 +873,48 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
       const int cy0 = cov_lo(y0), cy1 = cov_hi(y1);
       if (cx1 <= cx0 || cy1 <= cy0) continue;  // CPU tambem nao desenha
       float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+      GpuSegState seg = sg;
       if (st.tme) {
-        // So alinhado a pixel + UV inteiro 1:1 (passo CPU = linear).
-        const bool aligned = (x0 & 15) == 0 && (x1 & 15) == 0 &&
-                             (y0 & 15) == 0 && (y1 & 15) == 0;
-        const int64_t wpx = int64_t(cx1 - cx0), hpx = int64_t(cy1 - cy0);
+        // Formula UV exata da CPU no segmento (shader replica
+        // em int32 por pixel; gpu_sprite_uv_at). Origem =
+        // cobertura n scissor, onde a CPU comeca a tabela.
+        const int ox = std::max(cx0, sg.scissor.x0);
+        const int oy = std::max(cy0, sg.scissor.y0);
+        const int64_t fw = std::max<int64_t>(1, int64_t(x1) - x0);
+        const int64_t fh = std::max<int64_t>(1, int64_t(y1) - y0);
         const int64_t du = int64_t(sp.v[ax < bx ? 1 : 0].u16) -
                            sp.v[ax < bx ? 0 : 1].u16;
         const int64_t dv = int64_t(sp.v[ay < by ? 1 : 0].v16) -
                            sp.v[ay < by ? 0 : 1].v16;
-        const int32_t us = sp.v[ax < bx ? 0 : 1].u16;
-        const int32_t vs = sp.v[ay < by ? 0 : 1].v16;
-        const bool uv11 =
-            (us & 0xFFFF) == 0 && (vs & 0xFFFF) == 0 &&
-            (du == wpx * 65536 || du == -wpx * 65536) &&
-            (dv == hpx * 65536 || dv == -hpx * 65536);
-        if (!aligned || !uv11) return GpuSinkRefusal::SpriteAlign;
-        u0 = float(us) / 65536.0f;
-        v0 = float(vs) / 65536.0f;
-        u1 = u0 + float(du) / 65536.0f;
-        v1 = v0 + float(dv) / 65536.0f;
+        const int64_t step_u = du * 16 / fw;
+        const int64_t acc_u = int64_t(sp.v[ax < bx ? 0 : 1].u16) +
+            du * (int64_t(ox) * 16 + 8 - (ax < bx ? ax : bx)) / fw;
+        const int64_t fy0 = int64_t(oy) * 16 + 8 - (ay < by ? ay : by);
+        const int64_t P = dv * fy0;
+        int64_t Q = P / fh, R = P - Q * fh;
+        if (R < 0) { R += fh; --Q; }
+        const int64_t dP = dv * 16;
+        int64_t q = dP / fh, r = dP - q * fh;
+        if (r < 0) { r += fh; --q; }
+        auto fits = [](int64_t v) {
+          return v >= -(1ll << 30) && v < (1ll << 30);
+        };
+        if (!fits(acc_u) || !fits(step_u) || (step_u < 0 ? -step_u : step_u) > (1ll << 18) ||
+            !fits(Q) || !fits(q) || (q < 0 ? -q : q) > (1ll << 18) ||
+            fh > 16384)  // divisao shader exata em float
+          return GpuSinkRefusal::SpriteAlign;
+        seg.spr_exact = true;
+        seg.spr_x0 = ox; seg.spr_y0 = oy;
+        seg.spr_u_acc = int32_t(acc_u);
+        seg.spr_u_step = int32_t(step_u);
+        seg.spr_u_lo = std::min(sp.v[0].u16, sp.v[1].u16);
+        seg.spr_u_hi = std::max(sp.v[0].u16, sp.v[1].u16);
+        seg.spr_v0 = sp.v[ay < by ? 0 : 1].v16;
+        seg.spr_v_q0 = int32_t(Q); seg.spr_v_r0 = int32_t(R);
+        seg.spr_v_q = int32_t(q); seg.spr_v_r = int32_t(r);
+        seg.spr_v_fh = int32_t(fh);
+        seg.spr_v_lo = std::min(sp.v[0].v16, sp.v[1].v16);
+        seg.spr_v_hi = std::max(sp.v[0].v16, sp.v[1].v16);
       }
       // Quad nos cantos de cobertura (inteiros): raster Tegra de
       // retangulo alinhado cobre exatamente cx0..cx1-1.
@@ -751,8 +928,8 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
                              sp.v[1].z, u0, v1, 255};
       p.tris.push_back({qa, qb, qc});
       p.tris.push_back({qa, qc, qd});
-      p.tri_segs.push_back(sg);
-      p.tri_segs.push_back(sg);
+      p.tri_segs.push_back(seg);
+      p.tri_segs.push_back(seg);
     }
     if (p.tris.empty()) return GpuSinkRefusal::Empty;
     return gpu_plan_validate(p);

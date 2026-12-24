@@ -22,12 +22,17 @@
 //   ZF32 -> round(f*2^24) recupera o Z24.
 layout(location = 0) in vec4 inColor;
 layout(location = 1) in vec4 inZuvf;
+layout(location = 2) in vec2 inPx;
 
 layout(std140, binding = 0) uniform Params {
   vec4 uTransform;
   vec4 uTex;
   uvec4 uState;
-  vec4 uPad;
+  vec4 uPad;      // atest, clamp_v, crop_x, crop_y
+  ivec4 uSprU;    // acc, step, lo, hi
+  ivec4 uSprV0;   // v0, q0, r0, q
+  ivec4 uSprV1;   // r, fh, lo, hi
+  ivec4 uSprOrg;  // x0, y0, exact, 0
 };
 layout(binding = 0) uniform sampler2D uSampler;
 
@@ -56,12 +61,29 @@ void main() {
   if (has_tex) {
     ivec2 ts = ivec2(uTex.xy);
     ivec2 tc = ivec2(floor(inZuvf.yz));
+    if (uSprOrg.z != 0) {
+      // Sprite: formula UV exata da CPU (passo truncado +
+      // VSpanAcc fechado), int32 por pixel (rt7).
+      ivec2 px = ivec2(floor(inPx));  // centro = x+0.5 exato
+      int u16 = uSprU.x + (px.x - uSprOrg.x) * uSprU.y;
+      if (uSprU.w > uSprU.z)
+        u16 = clamp(u16, uSprU.z, uSprU.w - 1);
+      int dy = px.y - uSprOrg.y;
+      int num = uSprV0.z + dy * uSprV1.x;
+      int qq = uSprV0.y + dy * uSprV0.w + num / uSprV1.y;
+      int rr = num % uSprV1.y;
+      int v16 = uSprV0.x + qq + ((qq < 0 && rr != 0) ? 1 : 0);
+      if (uSprV1.w > uSprV1.z)
+        v16 = clamp(v16, uSprV1.z, uSprV1.w - 1);
+      tc = ivec2(u16 >> 16, v16 >> 16);
+    }
     uint clamp_u = uState.w;
     uint clamp_v = uint(uPad.y);
     tc.x = wrap_axis(tc.x, int(uTex.z), int(clamp_u & 0x3FFu),
                      int((clamp_u >> 10) & 0x3FFu), ts.x);
     tc.y = wrap_axis(tc.y, int(uTex.w), int(clamp_v & 0x3FFu),
                      int((clamp_v >> 10) & 0x3FFu), ts.y);
+    tc -= ivec2(uPad.zw);  // crop do decode/upload
     uvec4 tex = uvec4(round(texelFetch(uSampler, tc, 0) * 255.0));
     if (tfx == 1u) {           // DECAL
       src = uvec4(tex.rgb, tcc ? tex.a : vc.a);

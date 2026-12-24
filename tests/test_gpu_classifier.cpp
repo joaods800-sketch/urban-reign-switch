@@ -73,11 +73,23 @@ static void test_classifier() {
   flip([](GpuPrimState& s) { s.test_reg |= 1ull << 14; }, kRejDate);
   flip([](GpuPrimState& s) { s.prim |= 1u << 7; }, kRejAa1);
   flip([](GpuPrimState& s) { s.prim |= 1u << 10; }, kRejFix);
-  flip([](GpuPrimState& s) { s.frame_psm = kGpuPsmCt24; }, kRejFramePsm);
+  // rt7: FRAME CT24/CT16 elegivel (seed/merge por PSM);
+  // PSM de textura/Z no FRAME segue fora.
+  { GpuPrimState s = base; s.frame_psm = kGpuPsmCt24;
+    CHECK(gpu_classify(s).eligible); }
+  { GpuPrimState s = base; s.frame_psm = kGpuPsmCt16s;
+    CHECK(gpu_classify(s).eligible); }
+  flip([](GpuPrimState& s) { s.frame_psm = kGpuPsmT8; }, kRejFramePsm);
   flip([](GpuPrimState& s) { s.zpsm = kGpuPsmZ16; }, kRejZ);
   flip([](GpuPrimState& s) { s.ztst = 0; }, kRejZ);
-  flip([](GpuPrimState& s) { s.scanmsk = 1; }, kRejState);
-  flip([](GpuPrimState& s) { s.dthe = true; }, kRejState);
+  // rt7: SCANMSK/DTHE ignorados pela CPU = elegivel.
+  { GpuPrimState s = base; s.scanmsk = 1; s.dthe = true;
+    CHECK(gpu_classify(s).eligible); }
+  // rt7: depth irrelevante (zte=0/zmsk=1) com zpsm Z16 passa
+  // (sprite_fast do log 4hrq, rej_z+rej_state=425880).
+  { GpuPrimState s = base; s.zte = false; s.zmsk = true;
+    s.zpsm = kGpuPsmZ16; s.scanmsk = 2; s.dthe = true;
+    CHECK(gpu_classify(s).eligible); }
   flip([](GpuPrimState& s) { s.test_reg |= 1ull << 20; }, kRejState);
   flip([](GpuPrimState& s) { s.prim = 1; }, kRejPointLine);
   flip([](GpuPrimState& s) { s.prim = 7; }, kRejType);
@@ -110,7 +122,10 @@ static void test_classifier() {
     };
     tflip([](GpuPrimState& s) { s.alpha_reg = 0x54; }, kRejBlendEq);
     // CT32/T8H/T4HH decodificam igual ao fetch CPU: T3 (rt5).
-    tflip([](GpuPrimState& s) { s.tex_tfx = 2; }, kRejTfx);
+    { GpuPrimState s = t; s.tex_tfx = 2;  // HIGHLIGHT: shader==CPU
+      CHECK(gpu_classify(s).eligible); }
+    { GpuPrimState s = t; s.tex_tfx = 3;
+      CHECK(gpu_classify(s).eligible); }
     tflip([](GpuPrimState& s) { s.clut_loaded = false; }, kRejClut);
     tflip([](GpuPrimState& s) { s.tex_csm = true; }, kRejClut);
     { GpuPrimState s = t; s.tex_fb_overlap = true;
@@ -124,25 +139,37 @@ static void test_classifier() {
     s = t; s.prim &= ~(1u << 3);       // flat texturizado
     CHECK(gpu_classify(s).tier == 3);
   }
-  // T2 sprite const/texop CT32; HUD indexado/blend real fora.
+  // T2 sprite: const, texturizado qualquer formato, blend
+  // dual, FRAME CT24/CT16 (rt7, log 4hrq fam_sprtex/sprother).
   {
     GpuPrimState s = base; s.prim = 6;
     d = gpu_classify(s);
     CHECK(d.family == GpuFamily::SpriteConst && d.tier == 2);
     s.prim = 6 | (1u << 6);  // ABE identidade
     CHECK(gpu_classify(s).tier == 2);
-    s.alpha_reg = 0x44;
+    s.alpha_reg = 0x44;  // blend real dual-source: elegivel
+    CHECK(gpu_classify(s).tier == 2 && gpu_classify(s).eligible);
+    s.alpha_reg = 0x54;  // C=DstAlpha: fora
     CHECK(gpu_classify(s).reject & kRejBlendEq);
     s = base; s.prim = 6 | (1u << 4); s.tex_valid = true;
     s.tex_psm = kGpuPsmCt32;
     d = gpu_classify(s);
     CHECK(d.family == GpuFamily::SpriteTexOpaque && d.tier == 2);
-    s.tex_psm = kGpuPsmT4Hh; s.clut_loaded = true;  // HUD
-    CHECK(gpu_classify(s).reject & kRejTexFormat);
+    s.tex_psm = kGpuPsmT4Hh; s.clut_loaded = true;  // HUD indexado
+    CHECK(gpu_classify(s).tier == 2 && gpu_classify(s).eligible);
     s.tex_psm = kGpuPsmCt24;
-    CHECK(gpu_classify(s).reject & kRejTexFormat);
-    s = base; s.prim = 6; s.frame_psm = kGpuPsmCt24;  // HUD CT24
-    CHECK(gpu_classify(s).reject & kRejFramePsm);
+    CHECK(gpu_classify(s).tier == 2);
+    s.tex_tfx = 3;  // HIGHLIGHT2 HUD
+    CHECK(gpu_classify(s).tier == 2);
+    s = base; s.prim = 6; s.frame_psm = kGpuPsmCt24;
+    CHECK(gpu_classify(s).tier == 2);
+    s.frame_psm = kGpuPsmCt16s;
+    CHECK(gpu_classify(s).tier == 2);
+    // Feedback de sprite: sink decide (como tri).
+    s = base; s.prim = 6 | (1u << 4); s.tex_valid = true;
+    s.tex_psm = kGpuPsmCt24; s.tex_fb_overlap = true;
+    d = gpu_classify(s);
+    CHECK(d.eligible && d.feedback);
     s = base; s.prim = 6; s.bbox_w = 1400;  // CPU nao desenha
     CHECK(gpu_classify(s).reject & kRejState);
     s = base; s.prim = 6 | (1u << 4) | (1u << 6); s.tex_valid = true;
@@ -169,7 +196,7 @@ static void test_classifier() {
     d = gpu_classify(s);
     CHECK(d.eligible && !d.ztest && d.zwrite && d.zfunc == 1);
     s.zpsm = kGpuPsmZ32; s.zte = true; s.ztst = 3;
-    CHECK(gpu_classify(s).eligible);
+    CHECK(gpu_classify(s).reject & kRejZ);  // depth: so Z24 exato
   }
   // Chave de estado: destino/scissor/zfunc/CLUT/alpha/atest mudam;
   // tamanho nao; IIP so quebra com TME.
@@ -631,6 +658,28 @@ static GifWriter tier_stream() {
   sprite_uv(w, 6u | 16u, sv_(100, 320, 830000, Rgba8{90, 90, 90, 200}),
             sv_(228, 384, 830000, Rgba8{90, 90, 90, 200}),
             0, 0, 128 * 16, 64 * 16);
+  // 13) rt7: sprite CT24 escalado blend real tfx3 em FRAME
+  // CT24; sprite T4 em FRAME CT16S sem depth (zmsk, zpsm Z16);
+  // tri tfx3. Modelo == CPU palavra a palavra.
+  ad_regs(w, {{R_FRAME_1, (10ull << 16) | (1ull << 24)},
+              {R_ALPHA_1, 0x44ull},
+              {R_TEX0_1, tex0_reg(350 * 32, 2, 0x01, 7, 6, true, 3, 340 * 32, 0)}});
+  sprite_uv(w, 6u | 16u | 64u, sv_(30, 30, 840000, Rgba8{200, 100, 50, 90}),
+            sv_(270, 150, 840000, Rgba8{200, 100, 50, 90}),
+            0, 0, 64 * 16, 32 * 16);
+  ad_regs(w, {{R_FRAME_1, 140ull | (10ull << 16) | (0x0Aull << 24)},
+              {R_TEST_1, 0ull},
+              {R_ZBUF_1, 210ull | (2ull << 24) | (1ull << 32)},
+              {R_ALPHA_1, 0xaull},
+              {R_TEX0_1, tex0_reg(310 * 32, 2, 0x14, 7, 7, true, 0, 340 * 32, 1)}});
+  sprite_uv(w, 6u | 16u | 64u, sv_(10, 10, 0, Rgba8{128, 128, 128, 128}),
+            sv_(330, 210, 0, Rgba8{128, 128, 128, 128}),
+            0, 0, 128 * 16, 128 * 16);
+  ad_regs(w, {{R_FRAME_1, 10ull << 16},
+              {R_TEST_1, test_z},
+              {R_ZBUF_1, 140ull | (1ull << 24)},
+              {R_TEX0_1, tex0_reg(310 * 32, 2, 0x14, 7, 7, true, 3, 340 * 32, 1)}});
+  rand_tex_tris(w, 3u | 8u | 16u | 64u, 4, 120);
   return w;
 }
 
@@ -671,8 +720,9 @@ static void test_tier_equivalence() {
   CHECK(sa.survey.feedback_px > 0);
   CHECK(sa.survey.fog_some_px > 0);
   CHECK(sa.survey.atest_fail_px[0] > 0 && sa.survey.atest_fail_px[1] > 0);
-  CHECK(sa.survey.reject_px[3] > 0);    // blendeq (blend real+HUD)
-  CHECK(sa.survey.reject_px[2] > 0);    // texfmt (HUD indexado)
+  // rt7: HUD indexado/blend nao rejeita mais (desvia T2).
+  CHECK(sa.survey.reject_px[3] == 0);
+  CHECK(sa.survey.reject_px[2] == 0);
   CHECK(sa.survey.reject_px[12] > 0);   // feedback
   for (int i = 0; i < kGpuRejectBits; ++i)
     if (sa.survey.reject_px[i])

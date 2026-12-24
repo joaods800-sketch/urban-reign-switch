@@ -13,11 +13,17 @@
 // Tiers por risco (cada um atras de flag propria, default OFF):
 // - T1 gs_gpu_opaque_tri: tri sem TME/ABE/FGE/atest (o antigo
 //   tier1; volume zero no log, mantido provado).
-// - T2 gs_gpu_sprite: sprite const (sem TME) e sprite texop
-//   (TME fonte CT32, ABE ausente ou equacao identidade, atest
-//   off/Keep). Sprite indexado e sprite com blend real NAO
-//   entram: e onde vive o HUD (sprite T4HH blend 0x44 no log) --
-//   HUD segue software. FRAME CT24/Z16 idem, nunca elegivel.
+// - T2 gs_gpu_sprite: sprite const (sem TME, core mantem CPU:
+//   const_fill) e sprite texturizado de qualquer formato que
+//   texel_rgba decodifica (CT32/24/16/16S, T8/T4/T8H/T4H com
+//   CLUT snapshot), ABE ausente/identidade/dual-source, tfx
+//   qualquer (shader == apply_tfx), atest off/Keep (rt7, log
+//   4hrq: fam_sprtex=426164 + fam_sprother=266826 fora por
+//   texfmt/state/fpsm/z; spr_px=1,05B, tspr~10ms/present).
+//   FRAME CT32/CT24/CT16/CT16S (seed/merge por PSM no sink).
+//   Z so bloqueia se depth importa (zwrite ou teste !=ALWAYS):
+//   sprite_fast do combate tem zte=0/zmsk=1 com zpsm Z16 e
+//   caia em rej_z+rej_state (425880) sem tocar depth.
 // - T3 gs_gpu_texblend_tri: tri TME indexado T4/T8 (CLUT CSM1
 //   carregada, tfx MODULATE/DECAL) ou tri sem TME, com ABE
 //   ausente ou equacao identidade (combate usa ALPHA=0xa:
@@ -174,7 +180,7 @@ struct GpuDecision {
   uint32_t zfunc = 1;        // ztst efetivo (ALWAYS se so escreve)
   bool blend_identity = false;  // ABE1 com equacao identidade
   bool atest_keep = false;      // atest ligado, fail=Keep
-  bool feedback = false;        // tri amostrado cruza FB/Z: sink
+  bool feedback = false;        // amostrado cruza FB/Z: sink
                                 // decide (dirty/bbox) ou recusa
 };
 
@@ -242,35 +248,31 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
     if (tex_indexed(s.tex_psm) && (!s.clut_loaded || s.tex_csm))
       r |= kRejClut;
     if (s.tex_fb_overlap) r |= kRejFeedback;
-    if (is_tri) {
-      // T3: todo formato que texel_rgba decodifica igual ao
-      // fetch CPU (CT32/24/16/16S, T8/T4, T8H/T4H com CLUT
-      // snapshot) -- decode do sink e o mesmo texel_rgba.
-      // Log qhgu rej_texfmt=603921 era a maior familia fora.
+    if (is_tri || is_sprite) {
+      // Todo formato que texel_rgba decodifica igual ao fetch
+      // CPU (CT32/24/16/16S, T8/T4, T8H/T4H com CLUT snapshot)
+      // -- decode do sink e o mesmo texel_rgba, tri e sprite.
+      // Log qhgu rej_texfmt=603921; log 4hrq rej_texfmt=692486
+      // (sprite CT24 tbp0=0 + indexado HUD fora). tfx qualquer:
+      // shader replica apply_tfx inteiro (HIGHLIGHT incluso).
       if (s.tex_psm != kGpuPsmCt32 && s.tex_psm != kGpuPsmCt24 &&
           s.tex_psm != kGpuPsmCt16 && s.tex_psm != kGpuPsmCt16s &&
           s.tex_psm != kGpuPsmT8 && s.tex_psm != kGpuPsmT4 &&
           s.tex_psm != kGpuPsmT8H && s.tex_psm != kGpuPsmT4Hl &&
           s.tex_psm != kGpuPsmT4Hh)
         r |= kRejTexFormat;
-      if (s.tex_tfx > 1) r |= kRejTfx;  // HIGHLIGHT: fora
-    } else if (is_sprite) {
-      // T2 texop: so fonte CT32. Indexado/CT24/CT16 = tier 4
-      // (indexado e onde vive o HUD; CT24 tem alfa ambiguo entre
-      // os caminhos CPU fast/direto/generico).
-      if (s.tex_psm != kGpuPsmCt32) r |= kRejTexFormat;
     }
   }
-  // Blend real de TRI entra no T3 quando a equacao tem forma
-  // dual-source exata a +-1 LSB (gpu_blend_state: C!=DstAlpha,
-  // beta!=1+C/128); sprite blend real segue fora (HUD).
-  // Log qhgu rej_blendeq=333279.
+  // Blend real entra (T3 tri, T2 sprite) quando a equacao tem
+  // forma dual-source exata a +-1 LSB (gpu_blend_state:
+  // C!=DstAlpha, beta!=1+C/128). Log qhgu rej_blendeq=333279;
+  // log 4hrq sprite alpha=0x44 (Src-Dst)*As/128+Dst = dual ok.
   if (abe && !d.blend_identity) {
     const uint32_t ba = uint32_t(s.alpha_reg & 3u);
     const uint32_t bb = uint32_t((s.alpha_reg >> 2) & 3u);
     const uint32_t bc = uint32_t((s.alpha_reg >> 4) & 3u);
     const uint32_t bd = uint32_t((s.alpha_reg >> 6) & 3u);
-    const bool dual_ok = is_tri && alpha_valid(s.alpha_reg) &&
+    const bool dual_ok = (is_tri || is_sprite) && alpha_valid(s.alpha_reg) &&
                          bc != 1u /*C=DstAlpha*/ && !(ba == 1u && bb != 1u && bd == 1u);
     if (!dual_ok) r |= kRejBlendEq;
   }
@@ -281,16 +283,27 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
   if (date) r |= kRejDate;
   if (aa1) r |= kRejAa1;
   if (fix) r |= kRejFix;
-  if (s.frame_psm != kGpuPsmCt32) r |= kRejFramePsm;
-  if ((s.test_reg & 0xFFF80000ull) != 0 || s.scanmsk != 0 || s.dthe)
-    r |= kRejState;
+  // FRAME de cor que o sink semeia/mergeia por PSM (CT24
+  // preserva byte alfa no merge; CT16/S expand16/pack16
+  // roundtrip exato). Log 4hrq rej_fpsm=442034 (dst CT24/16S).
+  if (s.frame_psm != kGpuPsmCt32 && s.frame_psm != kGpuPsmCt24 &&
+      s.frame_psm != kGpuPsmCt16 && s.frame_psm != kGpuPsmCt16s)
+    r |= kRejFramePsm;
+  // TEST alto: supported() pula a prim -- GPU nao desenha.
+  // SCANMSK/DTHE: core CPU ignora os dois (so armazena), sink
+  // ignorar = mesma imagem; nao bloqueia (rej_state=425880 no
+  // log 4hrq era scanmsk/dthe sobre sprite sem depth).
+  if ((s.test_reg & 0xFFF80000ull) != 0) r |= kRejState;
   // Sprite clipado >1280px de largura: caminho CPU nao desenha
   // (u_table de 1280); GPU nao pode desenhar o que a CPU nao fez.
   if (is_sprite && s.bbox_w > 1280) r |= kRejState;
-  // Z: so Z24/Z32 em qualquer tier (tri tex direto da CPU exige;
-  // Z16/Z16S e onde o HUD mora; sink deko3d so prova Z24 exato,
-  // Z32 ele recusa contado e o core faz replay).
-  if (s.zpsm != kGpuPsmZ24 && s.zpsm != kGpuPsmZ32) r |= kRejZ;
+  // Z: depth so importa com zwrite ou teste != ALWAYS. Sem
+  // isso (zte=0 ou ALWAYS, zmsk=1) qualquer zpsm passa: pixel
+  // nao le nem escreve Z (sprite_fast 425880 no log 4hrq).
+  // Com depth, so Z24 (ZF32 exato); Z32/Z16 recusados aqui p/
+  // nao desviar+replayar em ciclo no sink.
+  const bool depth_needed = !s.zmsk || (s.zte && s.ztst != 1u);
+  if (depth_needed && s.zpsm != kGpuPsmZ24) r |= kRejZ;
   if (s.zte && s.ztst == 0) r |= kRejZ;  // NEVER nao escreve nada
   d.reject = r;
 
@@ -300,10 +313,10 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
     shape = (!tme && !abe && !fge && !atest) ? 1 : 3;
   else if (is_sprite)
     shape = 2;
-  // Feedback de tri nao e recusa dura: sink confere footprint
-  // amostrado x dirty do RT/bbox do batch e recusa contado
-  // (replay apos materializar) so se cruza de verdade.
-  d.feedback = is_tri && (r & kRejFeedback) != 0;
+  // Feedback (tri e sprite) nao e recusa dura: sink confere
+  // footprint amostrado x dirty do RT/bbox do batch e recusa
+  // contado (replay apos materializar) so se cruza de verdade.
+  d.feedback = (is_tri || is_sprite) && (r & kRejFeedback) != 0;
   const uint32_t r_hard = d.feedback ? (r & ~kRejFeedback) : r;
   d.tier = (shape > 0 && r_hard == kRejNone) ? shape : 0;
   d.eligible = d.tier > 0;

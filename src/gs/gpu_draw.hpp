@@ -88,7 +88,10 @@ struct GpuBatchState {
   int tier = 0;                 // 1/2/3 (gpu_classifier.hpp)
   uint32_t prim = 0;            // PRIM cru
   int ctx = 0;
-  uint32_t fbp = 0, fbw = 1;    // FRAME CT32 (paginas)
+  uint32_t fbp = 0, fbw = 1;    // FRAME (paginas)
+  uint32_t frame_psm = 0;       // CT32/CT24/CT16/CT16S (rt7)
+  uint32_t fbmsk = 0;           // replay restaura (classifier: 0)
+  bool fba = false;             // idem (classifier recusa FBA)
   uint32_t zbp = 0, zpsm = 0x30;  // ZBUF (paginas, PSM completo)
   bool ztest = false, zwrite = false;
   uint32_t zfunc = 1;           // ztst efetivo
@@ -133,6 +136,19 @@ struct GpuSegState {
   uint32_t zfunc = 1;
   uint32_t tex_tfx = 0;
   bool tex_tcc = true;
+  // Sprite texturizado: formula UV exata da CPU por pixel
+  // (rt7; antes so alinhado 1:1 desenhava, resto SpriteAlign).
+  // u16(x) = clamp(spr_u_acc + (x-spr_x0)*spr_u_step, lo, hi-1)
+  // v16(y): VSpanAcc fechado -- Q(y)=spr_v_q0+(y-spr_y0)*spr_v_q
+  //   + (spr_v_r0+(y-spr_y0)*spr_v_r)/spr_v_fh, R(y)=resto,
+  //   v16 = spr_v0 + Q(y) + (Q(y)<0 && R(y)!=0 ? 1 : 0),
+  //   clamp [spr_v_lo, spr_v_hi-1]. Shader replica em int32
+  //   (plano recusa SpriteAlign se passo estoura a faixa).
+  bool spr_exact = false;
+  int32_t spr_x0 = 0, spr_y0 = 0;
+  int32_t spr_u_acc = 0, spr_u_step = 0, spr_u_lo = 0, spr_u_hi = 0;
+  int32_t spr_v0 = 0, spr_v_q0 = 0, spr_v_r0 = 0, spr_v_q = 0;
+  int32_t spr_v_r = 0, spr_v_fh = 1, spr_v_lo = 0, spr_v_hi = 0;
   bool operator==(const GpuSegState& o) const {
     return clamp_reg == o.clamp_reg && alpha_reg == o.alpha_reg &&
            test_reg == o.test_reg && tex1_reg == o.tex1_reg &&
@@ -143,7 +159,14 @@ struct GpuSegState {
            atest_func == o.atest_func && atest_ref == o.atest_ref &&
            ztest == o.ztest && zwrite == o.zwrite &&
            zfunc == o.zfunc && tex_tfx == o.tex_tfx &&
-           tex_tcc == o.tex_tcc;
+           tex_tcc == o.tex_tcc && spr_exact == o.spr_exact &&
+           spr_x0 == o.spr_x0 && spr_y0 == o.spr_y0 &&
+           spr_u_acc == o.spr_u_acc && spr_u_step == o.spr_u_step &&
+           spr_u_lo == o.spr_u_lo && spr_u_hi == o.spr_u_hi &&
+           spr_v0 == o.spr_v0 && spr_v_q0 == o.spr_v_q0 &&
+           spr_v_r0 == o.spr_v_r0 && spr_v_q == o.spr_v_q &&
+           spr_v_r == o.spr_v_r && spr_v_fh == o.spr_v_fh &&
+           spr_v_lo == o.spr_v_lo && spr_v_hi == o.spr_v_hi;
   }
   bool operator!=(const GpuSegState& o) const { return !(*this == o); }
 };
@@ -368,6 +391,7 @@ inline bool gpu_rects_cover(const std::vector<GpuRect>& have,
 struct GpuResidentState {
   bool key_valid = false;
   uint32_t fbp = 0, fbw = 1, zbp = 0, zpsm = 0x30;
+  uint32_t frame_psm = 0;  // seed/merge do epoch (rt7)
   uint64_t epoch = 0;  // sobe a cada invalidacao/troca de chave
   GpuRect color_valid{}, depth_valid{};  // unioes (telemetria)
   GpuRect dirty{}, dirty_z{};
@@ -376,9 +400,9 @@ struct GpuResidentState {
   std::vector<GpuRect> dirty_rects, dirty_z_rects;
 
   bool key_matches(uint32_t f, uint32_t w, uint32_t z,
-                   uint32_t zp) const {
+                   uint32_t zp, uint32_t fpsm = 0) const {
     return key_valid && fbp == f && fbw == w && zbp == z &&
-           zpsm == zp;
+           zpsm == zp && frame_psm == fpsm;
   }
   bool has_dirty() const { return !dirty.empty() || !dirty_z.empty(); }
   // Comeca epoch novo p/ a chave (chamador materializou o velho).
@@ -387,9 +411,10 @@ struct GpuResidentState {
     color_valid_rects.clear(); depth_valid_rects.clear();
     dirty_rects.clear(); dirty_z_rects.clear();
   }
-  void begin_epoch(uint32_t f, uint32_t w, uint32_t z, uint32_t zp) {
+  void begin_epoch(uint32_t f, uint32_t w, uint32_t z, uint32_t zp,
+                   uint32_t fpsm = 0) {
     key_valid = true;
-    fbp = f; fbw = w; zbp = z; zpsm = zp;
+    fbp = f; fbw = w; zbp = z; zpsm = zp; frame_psm = fpsm;
     clear_rects();
     ++epoch;
   }
@@ -462,6 +487,13 @@ struct GpuDrawSink {
   // Epoch residente com dirty pendente: so entao o hint de touch
   // importa (core pula o calculo/alocacao por prim CPU sem isso).
   virtual bool resident_dirty() const { return false; }
+  // Paginas VRAM [lo,hi) cruzam o dirty residente (FB/Z)?
+  // Load de CLUT le VRAM: se cruza, core materializa antes
+  // (senao paleta velha; rt7). Default: sem residente.
+  virtual bool resident_overlaps(uint32_t /*lo*/,
+                                 uint32_t /*hi*/) const {
+    return false;
+  }
   // Present direto RT->swapchain: prepara (flush agregado,
   // cobertura, fence) e devolve a view opaca (DkImageView no
   // sink deko3d) em view_out. false = fallback materialize+

@@ -612,9 +612,12 @@ class GsCore {
       const uint32_t fb1 = gpu_batch_.fbp + gpu_batch_.fbw * 16u;
       const uint32_t z1 = gpu_batch_.zbp + gpu_batch_.fbw * 16u;
       if (indexed_n && cld_n >= 1 && cld_n <= 5 &&
-          (gpu_batch_.empty() ||
-           ((cbp_n >= gpu_batch_.fbp && cbp_n < fb1) ||
-            (cbp_n >= gpu_batch_.zbp && cbp_n < z1))))
+          ((cbp_n >= gpu_batch_.fbp && cbp_n < fb1) ||
+           (cbp_n >= gpu_batch_.zbp && cbp_n < z1) ||
+           // RT dirty residente sem batch pendente: CLUT leria
+           // VRAM velha se o cbp cruza o dirty (rt7, bug visual).
+           (gpu_sink_ && gpu_sink_->resident_dirty() &&
+            gpu_sink_->resident_overlaps(cbp_n, cbp_n + 1u))))
         flush_gpu_batch(GpuFlushReason::Materialize);
     }
     if (pending_valid_ && (a == R_TEX0_1 || a == R_TEX0_2 ||
@@ -1383,6 +1386,7 @@ class GsCore {
     st.prim = prim_;
     st.ctx = c;
     st.fbp = fbp_[c]; st.fbw = std::max<uint32_t>(1, fbw_[c]);
+    st.frame_psm = psm_[c]; st.fbmsk = fbmsk_[c]; st.fba = fba_[c];
     st.zbp = zbp_[c]; st.zpsm = zpsm_[c];
     st.ztest = dec.ztest; st.zwrite = dec.zwrite; st.zfunc = dec.zfunc;
     st.test_reg = test_[c]; st.alpha_reg = alpha_[c];
@@ -1522,7 +1526,9 @@ class GsCore {
     ++st_.gpu_diverted_tris;
     ++st_.gpu_tier_diverted[dec.tier];
     st_.gpu_diverted_bbox_px += prim_bbox_px(2);
-    if (gpu_batch_.prims() >= kGpuBatchMaxTris)
+    // Quad = 2 tris no plano: 4096 sprites = 8192 tris estourava
+    // kGpuPlanMaxTris e replayava o batch inteiro (rt7).
+    if (gpu_batch_.prims() >= kGpuBatchMaxTris / 2)
       flush_gpu_batch(GpuFlushReason::BatchFull);
     return true;
   }
@@ -3615,8 +3621,8 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
     StateSnap cur = capture_state();
     gpu_replaying_ = true;
     prim_ = bs.prim; vn_ = 0;
-    fbp_[c] = bs.fbp; fbw_[c] = bs.fbw; psm_[c] = sw::PSMCT32;
-    fbmsk_[c] = 0;
+    fbp_[c] = bs.fbp; fbw_[c] = bs.fbw; psm_[c] = bs.frame_psm;
+    fbmsk_[c] = bs.fbmsk; fba_[c] = bs.fba;
     alpha_[c] = bs.alpha_reg; test_[c] = bs.test_reg;
     clamp_[c] = bs.clamp_reg;
     zte_[c] = bs.ztest; zmsk_[c] = !bs.zwrite;

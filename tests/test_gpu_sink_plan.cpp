@@ -301,7 +301,7 @@ static void test_tier_gate() {
   CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
   CHECK(p.tris.size() == 2 && p.tris[0][0].x == 0.0f &&
         p.tris[0][2].x == 65.0f && p.tris[0][2].y == 33.0f);
-  // T2 texop CT32 alinhado 1:1 ok; nao 1:1 recusa SpriteAlign.
+  // T2 texop: alinhado 1:1 e escalado (formula exata rt7).
   b.st.tme = true; b.st.tex_psm = 0; b.st.tex_tbp0 = 400;
   b.st.tex_tbw = 1; b.st.tex_tw = 6; b.st.tex_th = 5;
   sp.v[0] = gpu_vertex_uv(Vertex{0,0,Rgba8{0,0,0,0},0}, 0, 0, 255);
@@ -309,12 +309,34 @@ static void test_tier_gate() {
                           64<<16, 32<<16, 255);
   b.sprites[0] = sp;
   CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
-  CHECK(p.texture.present && p.tris[0][2].u == 64.0f);
-  b.sprites[0].v[1].u16 = 32<<16;
-  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::SpriteAlign);
-  // Sprite indexado (HUD) nunca: TierGate.
-  b.sprites[0].v[1].u16 = 64<<16; b.st.tex_psm = 0x14;
-  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::TierGate);
+  CHECK(p.texture.present && p.tri_segs[0].spr_exact);
+  { int32_t u, v; gpu_sprite_uv_at(p.tri_segs[0], 63, 31, u, v);
+    CHECK((u >> 16) == 63 && (v >> 16) == 31); }  // centro
+  // Escalado 2:1 em u, 1:2 em v: passo truncado exato da CPU.
+  b.sprites[0].v[1].u16 = 32<<16; b.sprites[0].v[1].v16 = 64<<16;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  for (int x = 0; x < 64; ++x) {
+    int32_t u, v; gpu_sprite_uv_at(p.tri_segs[0], x, 0, u, v);
+    const int64_t fw = 64 * 16;
+    int64_t acc = (32ll << 16) * (int64_t(x) * 16 + 8) / fw;
+    acc = std::min<int64_t>(acc, (32ll << 16) - 1);
+    CHECK(u == acc);
+  }
+  for (int y = 0; y < 32; ++y) {
+    int32_t u, v; gpu_sprite_uv_at(p.tri_segs[0], 0, y, u, v);
+    const int64_t fh = 32 * 16;
+    int64_t tv = (64ll << 16) * (int64_t(y) * 16 + 8) / fh;
+    tv = std::min<int64_t>(tv, (64ll << 16) - 1);
+    CHECK(v == tv);
+  }
+  // Crop: amostrado 32x64 de textura 64x32 -> crop quantizado.
+  CHECK(p.texture.crop_w > 0 && p.texture.crop_w <= 64);
+  // Sprite indexado (HUD) com snapshot CLUT: plano ok (rt7).
+  b.sprites[0].v[1].u16 = 64<<16; b.sprites[0].v[1].v16 = 32<<16;
+  b.st.tex_psm = 0x14; b.st.clut_present = true;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  b.st.clut_present = false;
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::TexPsm);
   std::printf("gpu_tier_gate: T1/T2/T3 conversao e recusas OK\n");
 }
 
@@ -326,17 +348,18 @@ void test_ports_tricks() {
   GpuDrawPlan p;
   p.tier = 3;
   p.tris.resize(2);
-  CHECK(!gpu_plan_worth_gpu(p, 640 * 448));
+  // rt7: regiao fullscreen vale mesmo com 2 tris (crop matou
+  // o upload 4MB); batch frio miudo segue fora.
+  CHECK(gpu_plan_worth_gpu(p, 640 * 448));
   CHECK(!gpu_plan_worth_gpu(p, 64 * 64));
   p.tris.resize(64);
   CHECK(gpu_plan_worth_gpu(p, 128 * 128));
   CHECK(!gpu_plan_worth_gpu(p, 32 * 32));
-  // Recalibracao rt5: batch denso vale, area grande c/ 16 tris vale.
-  p.tris.resize(256);
+  p.tris.resize(128);  // denso pequeno vale
   CHECK(gpu_plan_worth_gpu(p, 32 * 32));
   p.tris.resize(16);
   CHECK(gpu_plan_worth_gpu(p, 256 * 256));
-  CHECK(!gpu_plan_worth_gpu(p, 128 * 128));
+  CHECK(gpu_plan_worth_gpu(p, 128 * 128));
   // Tiras const do clear: 20 tris fullscreen, tier2 sem textura.
   p.tier = 2;
   p.tris.resize(20);

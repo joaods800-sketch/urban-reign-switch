@@ -10,14 +10,18 @@ layout(location = 2) in vec4 inZuvf;   // z01, u(texel), v(texel), fog/255
 
 layout(std140, binding = 0) uniform Params {
   vec4 uTransform;  // xy: escala NDC, zw: offset NDC
-  vec4 uTex;        // xy: tex w/h, z: wrap_u, w: wrap_v (0 rep, 1 clamp)
-  uvec4 uState;     // x: tfx|tcc<<8|tex<<16|fog<<24, y: fogcol,
-                    // z: blend base+1 | (k+1)<<8 | c_src_alpha<<16 | fix<<24
+  vec4 uTex;        // xy: tex w/h, z: wrap_u, w: wrap_v
+  uvec4 uState;
   vec4 uPad;
+  ivec4 uSprU;
+  ivec4 uSprV0;
+  ivec4 uSprV1;
+  ivec4 uSprOrg;
 };
 
 layout(location = 0) out vec4 outColor;  // rgba/255 interpolado
 layout(location = 1) out vec4 outZuvf;   // z01, u, v, fog
+layout(location = 2) out vec2 outPx;     // pixel GS (sprite exato)
 
 void main() {
   gl_Position = vec4(inPos * uTransform.xy + uTransform.zw,
@@ -27,4 +31,5 @@ void main() {
                   float((inColor >> 16) & 0xFFu),
                   float((inColor >> 24) & 0xFFu)) / 255.0;
   outZuvf = inZuvf;
+  outPx = inPos;
 }

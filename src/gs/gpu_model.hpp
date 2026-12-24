@@ -42,6 +42,7 @@
 #include "gs/clut.hpp"
 #include "gs/gpu_sink_plan.hpp"
 #include "gs/pixel_pipe.hpp"
+#include "gs/psm_sink.hpp"
 #include "gs/swizzle.hpp"
 #include "gs/tfx.hpp"
 #include "gs/vram.hpp"
@@ -61,7 +62,7 @@ class GpuModelSink final : public GpuDrawSink {
     if (fail_next_) { fail_next_ = false; ++refused; return false; }
     // Feedback auto-cruzado: decode snapshot != amostra CPU
     // prim a prim; recusa p/ replay (mesma regra do sink).
-    if (b.st.tme && !b.tris.empty()) {
+    if (b.st.tme && (!b.tris.empty() || !b.sprites.empty())) {
       GpuTextureUpload t;
       t.present = true;
       t.tex0.tbp0 = uint16_t(b.st.tex_tbp0);
@@ -98,9 +99,15 @@ class GpuModelSink final : public GpuDrawSink {
     const uint32_t fbw = std::max<uint32_t>(1, b.fbw);
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
-        color[size_t(y) * w + x] = sw::read_px(
-            vram_.data(), sw::PSMCT32, b.fbp * 32u, fbw,
+        const uint32_t raw = sw::read_px(
+            vram_.data(), b.st.frame_psm, b.fbp * 32u, fbw,
             uint32_t(x0 + x), uint32_t(y0 + y));
+        color[size_t(y) * w + x] =
+            (b.st.frame_psm == sw::PSMCT16 ||
+             b.st.frame_psm == sw::PSMCT16S)
+                ? expand16(raw, Texa{})
+            : b.st.frame_psm == sw::PSMCT24 ? (raw | 0x80000000u)
+                                            : raw;
         depth.put(x, y, sw::read_px(vram_.data(), b.zpsm, b.zbp * 32u,
                                     fbw, uint32_t(x0 + x),
                                     uint32_t(y0 + y)));
@@ -178,9 +185,13 @@ class GpuModelSink final : public GpuDrawSink {
       for (int x = 0; x < w; ++x) {
         if (!dirty[size_t(y) * w + x]) continue;
         ++merged_px;
-        sw::write_px(vram_.data(), sw::PSMCT32, b.fbp * 32u, fbw,
+        const uint32_t cval = color[size_t(y) * w + x];
+        sw::write_px(vram_.data(), b.st.frame_psm, b.fbp * 32u, fbw,
                      uint32_t(x0 + x), uint32_t(y0 + y),
-                     color[size_t(y) * w + x]);
+                     (b.st.frame_psm == sw::PSMCT16 ||
+                      b.st.frame_psm == sw::PSMCT16S)
+                         ? pack16(cval)
+                         : cval);
         if (any_zwrite)
           sw::write_px(vram_.data(), b.zpsm, b.zbp * 32u, fbw,
                        uint32_t(x0 + x), uint32_t(y0 + y),
@@ -362,6 +373,10 @@ class GpuModelSink final : public GpuDrawSink {
       u_table[size_t(x - cx0)] =
           uint32_t(wrap_axis(g.clamp_reg, int(tu16 >> 16), tex_w, false));
     }
+    Clut clut_snap;
+    for (int i = 0; i < 512; ++i) clut_snap.e[i] = b.st.clut[i];
+    const Texa texa_snap{uint8_t(b.st.texa_ta0),
+                         uint8_t(b.st.texa_ta1), b.st.texa_aem};
     const int64_t v_lo = std::min(sp.v[0].v16, sp.v[1].v16);
     const int64_t v_hi = std::max(sp.v[0].v16, sp.v[1].v16);
     const int64_t fh = std::max<int64_t>(1, int64_t(y1) - y0);
@@ -378,8 +393,11 @@ class GpuModelSink final : public GpuDrawSink {
           uint32_t(wrap_axis(g.clamp_reg, int(tv16 >> 16), tex_h, true));
       for (int x = cx0; x < cx1; ++x) {
         const uint32_t uu = u_table[size_t(x - cx0)];
-        const uint32_t texel = vram_.data()[sw::ct32_word(
-            b.st.tex_tbp0, tbw, uu, vv)];
+        uint32_t texel = texel_rgba(
+            vram_.data(), b.st.tex_psm, b.st.tex_tbp0, tbw, uu, vv,
+            clut_snap, b.st.tex_csa, b.st.tex_cpsm, texa_snap);
+        if (b.st.tex_psm == sw::PSMCT24)  // sprite CPU: alfa FF
+          texel = (texel & 0x00FFFFFFu) | 0xFF000000u;
         const uint32_t rgba = apply_tfx(texel, rgba_of(sp.v[1].rgba),
                                         uint8_t(g.tex_tfx), g.tex_tcc);
         pipe.put(x, y, rgba, zval);

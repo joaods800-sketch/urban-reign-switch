@@ -134,6 +134,7 @@ class Deko3dSink final : public gs::GpuDrawSink {
   void set_barrier_touch(
       const std::vector<std::pair<uint32_t, uint32_t>>& ranges) override;
   bool resident_dirty() const override;
+  bool resident_overlaps(uint32_t lo, uint32_t hi) const override;
   bool direct_present_prepare(uint32_t fbp, uint32_t fbw, int w, int h,
                               void* view_out) override;
   // Plano estendido legado sincrono (texturizado/blend/fog/
