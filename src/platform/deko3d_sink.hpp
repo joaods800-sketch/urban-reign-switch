@@ -93,6 +93,12 @@ struct Deko3dSinkStats {
   uint64_t feedback_partial = 0;    // mat so rects do footprint
   uint64_t feedback_exact_skip = 0; // intervalo cruzava, pagina nao
   uint64_t atlas_evictions = 0;     // slot LRU reusado sem reset
+  // rt10: tetos/maximos do crash kgtk (cmdbuf/listas/atlas).
+  uint64_t max_segs_submit = 0, max_strips_submit = 0;
+  uint64_t max_tex_copies_submit = 0, max_rects_chunk = 0;
+  uint64_t max_dirty_rects = 0, max_valid_rects = 0;
+  uint64_t rect_list_materializes = 0;  // lista > teto: mat full
+  uint64_t evict_protected_recent = 0;  // evict barrado em-voo
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

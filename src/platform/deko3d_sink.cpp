@@ -31,7 +31,7 @@ constexpr uint32_t kVertexBytes =
     uint32_t(kGpuPlanMaxTris) * 3 * 28;  // stride 28 (ver Vertex)
 // Agregado: ate kAggMaxSegs draws num submit, uniform por draw
 // em stride 256 (alinhamento UBO Tegra).
-constexpr uint32_t kAggMaxSegs = 64;
+constexpr uint32_t kAggMaxSegs = 32;  // rt10 (era 64)
 constexpr uint32_t kUniformBytes = kAggMaxSegs * 256;
 constexpr uint32_t kRegionBytes = kGpuRtMaxW * kGpuRtMaxH * 4;
 constexpr uint32_t kTexBytes = kGpuAtlasW * kGpuAtlasH * 4;  // rt9 atlas 2048x1024
@@ -41,7 +41,14 @@ constexpr uint32_t kOffColor = align_up(kOffUniform + kUniformBytes, 256);
 constexpr uint32_t kOffDepth = align_up(kOffColor + kRegionBytes, 256);
 constexpr uint32_t kOffTex = align_up(kOffDepth + kRegionBytes, 256);
 constexpr uint32_t kStagingBytes = align_up(kOffTex + kTexBytes, 0x1000);
-constexpr uint32_t kCmdSlotBytes = 64 * 1024;
+// rt10: 64KB sem guarda era o suspeito n.1 do crash kgtk
+// (flush a 52 segs/submit + strips/tex copies sem teto de
+// contagem; combate fragmenta dirty/valid e a contagem de
+// comandos explode). Slot 256KB + tetos de contagem em
+// materialize/direct/flush (chunk por rects, segs 32).
+constexpr uint32_t kCmdSlotBytes = 256 * 1024;
+constexpr size_t kChunkMaxRects = 128;
+constexpr size_t kRectListMax = 256;  // dirty/valid por epoch
 
 struct Vertex {
   float x, y;
@@ -157,6 +164,11 @@ struct Deko3dSink::Impl {
   // usadas pelo pend; slot residente no atlas nao re-sobe.
   GpuTexAtlas atlas;
   std::vector<uint64_t> pend_texes;
+  // rt10: chaves de textura dos ultimos 3 flushes (draws em
+  // voo no anel de fence). Evict nao reusa slot delas: a ordem
+  // da fila protege copy-vs-draw, mas present/blit fora dessa
+  // ordem nao; proteger e barato (thrash ja era 98%).
+  std::vector<uint64_t> recent_texes;
   bool pend_has_tex(uint64_t k) const {
     for (uint64_t x : pend_texes) if (x == k) return true;
     return false;
@@ -168,6 +180,7 @@ struct Deko3dSink::Impl {
   struct TexEntry {
     uint64_t key = 0;
     std::vector<uint32_t> pixels;
+    int w = 0, h = 0;  // dims do crop (upload), nao do slot
     uint64_t last_use = 0;
   };
   std::vector<TexEntry> tex_cache;
@@ -718,7 +731,10 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt8_ct16blend=%llu rt8_dskip=%llu/%llu rt8_rbchunks=%llu "
       "rt9_direct_ct24=%llu rt9_direct_skip_z=%llu "
       "rt9_direct_skip_incomplete=%llu rt9_fbpartial=%llu "
-      "rt9_fbexact_skip=%llu rt9_atlas_evict=%llu",
+      "rt9_fbexact_skip=%llu rt9_atlas_evict=%llu "
+      "rt10_maxsegs=%llu rt10_maxstrips=%llu rt10_maxtex=%llu "
+      "rt10_maxchunk=%llu rt10_maxdirty=%llu rt10_maxvalid=%llu "
+      "rt10_listmat=%llu rt10_evictprot=%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -802,7 +818,15 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.direct_skip_incomplete,
       (unsigned long long)s.feedback_partial,
       (unsigned long long)s.feedback_exact_skip,
-      (unsigned long long)s.atlas_evictions);
+      (unsigned long long)s.atlas_evictions,
+      (unsigned long long)s.max_segs_submit,
+      (unsigned long long)s.max_strips_submit,
+      (unsigned long long)s.max_tex_copies_submit,
+      (unsigned long long)s.max_rects_chunk,
+      (unsigned long long)s.max_dirty_rects,
+      (unsigned long long)s.max_valid_rects,
+      (unsigned long long)s.rect_list_materializes,
+      (unsigned long long)s.evict_protected_recent);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -880,7 +904,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (fb_w > kGpuRtMaxW || ry1 > kGpuRtMaxH)
     return GpuSinkRefusal::BboxTooBig;
   const GpuRect region{rx0, ry0, rx1, ry1};
-  const bool seed_color =
+  bool seed_color =
       gpu_plan_seed_color_needed(plan, rx0, ry0, rx1, ry1);
   // zwrite exige seed de depth nos subrects: merge devolve a
   // bbox inteira e pixel nao coberto pelo tri tem que voltar
@@ -888,7 +912,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   // seed corrompia Z fora da cobertura). Full-cover dispensa.
   const bool full_cover =
       gpu_plan_full_cover_quad(plan, rx0, ry0, rx1, ry1);
-  const bool seed_depth =
+  bool seed_depth =
       gpu_plan_seed_depth_needed(plan, rx0, ry0, rx1, ry1) ||
       (plan.zwrite && !full_cover && !plan.sprite_quads);
   if (!seed_color) ++stats.seed_skipped;
@@ -912,14 +936,48 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                       std::min(ry1, int(std::ceil(mxy)))};
       gpu_rects_add(subrects, r, 64);
     }
-    if (subrects.empty() ||
+    if (subrects.empty() || subrects.size() > 32 ||
         gpu_rects_area(subrects) >= region.area()) {
+      // rt10: colapso p/ regiao forca seed cor/depth: merge da
+      // regiao inteira so e seguro com gap semeado da VRAM
+      // (antes: tris>256 sem blend mergeava gap com lixo RT).
       subrects.clear();
       subrects.push_back(region);
+      seed_color = true;
+      if (plan.zwrite) seed_depth = true;
     }
+  }
+  if (plan.tris.size() > 256) {
+    seed_color = true;
+    if (plan.zwrite) seed_depth = true;
   }
   const int64_t useful_px =
       std::min(region.area(), gpu_rects_area(subrects));
+
+  // rt10: teto das listas dirty/valid. Sem teto, combate
+  // fragmenta bboxes 3D e add_plan/seed_strips/feedback viram
+  // O(n^2) com milhares de rects (hang/crash kgtk). Acima do
+  // teto: materializa tudo (keep) e limpa valid -- proximo
+  // seed repoe da VRAM autoridade. Semantica identica.
+  for (int slot = 0; slot < epochs_; ++slot) {
+    stats.max_dirty_rects = std::max<uint64_t>(
+        stats.max_dirty_rects,
+        std::max(rt_[slot].dirty_rects.size(),
+                 rt_[slot].dirty_z_rects.size()));
+    stats.max_valid_rects = std::max<uint64_t>(
+        stats.max_valid_rects,
+        std::max(rt_[slot].color_valid_rects.size(),
+                 rt_[slot].depth_valid_rects.size()));
+  }
+  bool lists_big = false;
+  for (int slot = 0; slot < epochs_; ++slot)
+    lists_big = lists_big || rt_[slot].max_rect_list() > kRectListMax;
+  if (lists_big) {
+    if (!materialize_all(true)) return GpuSinkRefusal::Dead;
+    for (int slot = 0; slot < epochs_; ++slot)
+      rt_[slot].clear_valid();
+    ++stats.rect_list_materializes;
+  }
 
   // Feedback (rt9): footprint EXATO (paginas) x dirty exato.
   // rt8 comparava intervalos de paginas e materializava quase
@@ -1079,6 +1137,8 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       ++stats.tex_decodes;
       TexEntry ne;
       ne.key = tkey;
+      ne.w = plan.texture.upload_w();
+      ne.h = plan.texture.upload_h();
       ne.pixels = gpu_decode_texture(vram, plan.texture,
                                      clut ? *clut : kEmptyClut);
       ne.last_use = ++tex_clock;
@@ -1117,9 +1177,13 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     if (!slot) {
       // rt9: shelf -> evict LRU (protege pend) -> reset so se
       // nenhum slot cabe (textura maior que qualquer residente).
+      std::vector<uint64_t> protect = pend_texes;
+      protect.insert(protect.end(), recent_texes.begin(),
+                     recent_texes.end());
       slot = atlas.alloc_evict(tkey, plan.texture.upload_w(),
-                               plan.texture.upload_h(),
-                               pend_texes);
+                               plan.texture.upload_h(), protect);
+      if (!slot && !recent_texes.empty())
+        ++stats.evict_protected_recent;
       stats.atlas_evictions = atlas.evictions;
       if (!slot) {
         if (!pend_segs.empty() && !flush_aggregate())
@@ -1350,7 +1414,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
   // subrect de draw anterior do mesmo agregado (apagaria o draw
   // fora da cobertura do posterior -- artefato com batch
   // segmentado, log qhgu). Valido efetivo cresce com cada seg.
-  auto seed_strips = [](const std::vector<Seg>& segs, bool color,
+  auto seed_strips = [&](const std::vector<Seg>& segs, bool color,
                         const std::vector<GpuRect>& valid0) {
     std::vector<GpuRect> strips;
     std::vector<GpuRect> valid = valid0;
@@ -1367,11 +1431,18 @@ bool Deko3dSink::Impl::flush_aggregate() {
       for (const GpuRect& r : sg.subrects)
         if (color || sg.depth_ensured) gpu_rects_add(valid, r);
     }
-    // Staging de regiao tem teto: soma acima dele cai p/ uniao
-    // (<=1024x512, cabe) menos o valido inicial... mas uniao
-    // cobriria draw anterior: nesse caso mantem as strips
-    // sequenciais (soma <= area RT por construcao do minus).
-    (void)need;
+    // rt10: coalesce exato + teto de contagem. Acima de 1024
+    // strips, seed = uniao(need) - uniao(valid0): area extra e
+    // gap nao-valido (VRAM autoridade; dirty esta dentro de
+    // valid) e copies vem antes de todos os draws, entao draw
+    // anterior redesenha por cima e blend le valid preservado.
+    strips = gpu_rects_coalesce(std::move(strips));
+    if (strips.size() > 1024) {
+      const GpuRect vu = gpu_rects_union(valid0);
+      strips = vu.empty()
+          ? std::vector<GpuRect>{need}
+          : gpu_rect_minus_list(need, std::vector<GpuRect>{vu});
+    }
     return strips;
   };
   const std::vector<GpuRect> strips_color =
@@ -1431,7 +1502,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
                 sizeof(Params));
   // Uploads do atlas: so slots novos do pend (residente nao
   // re-sobe). Soma <= area do atlas = staging tex (4MB).
-  struct TexUp { GpuTexAtlas::Slot* slot; uint32_t off; };
+  struct TexUp { GpuTexAtlas::Slot* slot; uint32_t off; int w, h; };
   std::vector<TexUp> tex_ups;
   uint32_t tex_off = 0;
   for (uint64_t k : pend_texes) {
@@ -1450,7 +1521,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
                 e->pixels.size() * sizeof(uint32_t));
     stats.tex_upload_bytes += e->pixels.size() * sizeof(uint32_t);
     ++stats.tex_uploads;
-    tex_ups.push_back(TexUp{sl, tex_off});
+    tex_ups.push_back(TexUp{sl, tex_off, e->w, e->h});
     tex_off += uint32_t(e->pixels.size());
   }
 
@@ -1478,8 +1549,8 @@ bool Deko3dSink::Impl::flush_aggregate() {
   for (const TexUp& up : tex_ups) {
     const DkImageRect tex_rect{uint32_t(up.slot->x),
                                uint32_t(up.slot->y), 0,
-                               uint32_t(up.slot->w),
-                               uint32_t(up.slot->h), 1};
+                               uint32_t(up.w),
+                               uint32_t(up.h), 1};
     const DkCopyBuf tex_buf{staging_gpu + kOffTex + up.off * 4, 0, 0};
     dkCmdBufCopyBufferToImage(cb, &tex_buf, &tex_view, &tex_rect, 0);
   }
@@ -1572,6 +1643,18 @@ bool Deko3dSink::Impl::flush_aggregate() {
   ++seq;
   ++stats.submits;
   ++stats.agg_flushes;
+  stats.max_segs_submit =
+      std::max<uint64_t>(stats.max_segs_submit, pend_segs.size());
+  stats.max_strips_submit = std::max<uint64_t>(
+      stats.max_strips_submit,
+      strips_color.size() + strips_depth.size());
+  stats.max_tex_copies_submit = std::max<uint64_t>(
+      stats.max_tex_copies_submit, tex_ups.size());
+  for (uint64_t k : pend_texes) recent_texes.push_back(k);
+  if (recent_texes.size() > 96)
+    recent_texes.erase(recent_texes.begin(),
+                       recent_texes.begin() +
+                           int(recent_texes.size() - 96));
   stats.agg_segments += pend_segs.size();
   stats.submit_tris += pend_tris;
   stats.submit_us += us_since(t_submit);
@@ -1658,6 +1741,7 @@ bool Deko3dSink::Impl::materialize_slot(
     uint32_t run_c = 0, run_z = 0;
     const size_t ic0 = ic, iz0 = iz;
     while (ic < rects_c.size() &&
+           (ic - ic0) + (iz - iz0) < kChunkMaxRects &&
            (run_c == 0 ||
             run_c + uint32_t(rects_c[ic].area()) <= cap_px)) {
       const GpuRect& r = rects_c[ic++];
@@ -1671,6 +1755,7 @@ bool Deko3dSink::Impl::materialize_slot(
       dkCmdBufCopyImageToBuffer(cb, &color_view, &rect, &buf, 0);
     }
     while (iz < rects_z.size() &&
+           (ic - ic0) + (iz - iz0) < kChunkMaxRects &&
            (run_z == 0 ||
             run_z + uint32_t(rects_z[iz].area()) <= cap_px)) {
       const GpuRect& r = rects_z[iz++];
@@ -1683,6 +1768,8 @@ bool Deko3dSink::Impl::materialize_slot(
                               offs_z.back() * 4, 0, 0};
       dkCmdBufCopyImageToBuffer(cb, &depth_view, &rect, &buf, 0);
     }
+    stats.max_rects_chunk = std::max<uint64_t>(
+        stats.max_rects_chunk, (ic - ic0) + (iz - iz0));
     const DkCmdList list = dkCmdBufFinishList(cb);
     {
       std::unique_lock<std::mutex> lock;
@@ -2031,8 +2118,21 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
   }
   GpuResidentState& rt = im.rt_[slot_i];
   {
-    std::vector<GpuRect> strips = gpu_rect_minus_list(
-        GpuRect{0, 0, w, h}, rt.color_valid_rects);
+    std::vector<GpuRect> strips = gpu_rects_coalesce(
+        gpu_rect_minus_list(GpuRect{0, 0, w, h},
+                            rt.color_valid_rects));
+    // rt10: teto de comandos do seed direct (cmdbuf). Acima de
+    // 128 strips, seed = frame - uniao(valid) (<=4 rects; area
+    // extra e gap nao-valido, VRAM autoridade).
+    if (strips.size() > 128) {
+      const GpuRect vu = gpu_rects_union(rt.color_valid_rects);
+      strips = vu.empty()
+          ? std::vector<GpuRect>{GpuRect{0, 0, w, h}}
+          : gpu_rect_minus_list(GpuRect{0, 0, w, h},
+                                std::vector<GpuRect>{vu});
+    }
+    im.stats.max_rects_chunk = std::max<uint64_t>(
+        im.stats.max_rects_chunk, strips.size());
     if (!strips.empty()) {
       const uint32_t slot = uint32_t(im.seq % 3);
       if (im.seq >= 3 && !im.wait_fence(slot)) {

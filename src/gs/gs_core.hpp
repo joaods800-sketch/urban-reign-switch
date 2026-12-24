@@ -3796,6 +3796,19 @@ inline void GsCore::flush_pending_copy() {
   st_.defer_flush_px += uint64_t(pend_px_);
   StateSnap cur = capture_state();
   restore_state(pending_);
+  // rt10: a copia diferida escreve VRAM sem passar pela
+  // barreira do sink -- valid stale, memo de textura velho e
+  // merge posterior sobrescrevendo a copia (bugs de imagem
+  // kgtk). Barreira fina antes de executar: materializa dirty
+  // que cruza fonte/destino, subtrai valid do destino e
+  // registra a escrita no memo (touch2 write=dst read=src).
+  if (gpu_sink_ &&
+      (!gpu_batch_.empty() || gpu_sink_->resident_dirty())) {
+    std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
+    cpu_prim_touch(2, wr, rd);
+    gpu_sink_->set_barrier_touch2(wr, rd);
+    flush_gpu_batch(GpuFlushReason::CpuPrim);
+  }
   executing_deferred_ = true;
   draw_sprite_counted();
   executing_deferred_ = false;

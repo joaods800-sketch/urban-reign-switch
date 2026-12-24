@@ -278,10 +278,10 @@ class GsNovoBackend final : public GSRasterBackend {
           stats_.last_presented_fbp = choice.fbp;
           stats_.last_presented_psm = choice.psm;
           if (stats_.present_count <= 3 ||
-              (stats_.present_count % 300u) == 0) {
+              (stats_.present_count % 30u) == 0) {
             char dl[640];
             std::snprintf(dl, sizeof(dl),
-              "GS-DIRECT rt9 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu\n",
+              "GS-DIRECT rt10 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu\n",
               (unsigned long long)stats_.present_count, fbp, psm,
               choice.fbp, choice.fbw, choice.psm, choice.cand, w, h,
               (unsigned long long)stats_.direct_frame,
@@ -504,7 +504,7 @@ class GsNovoBackend final : public GSRasterBackend {
     }
     stats_.last_presented_fbp = presented_fbp;
     stats_.last_presented_psm = presented_psm;
-    const bool diag_now = nz_log_enabled_ && (stats_.present_count <= 3 || (stats_.present_count % 300u) == 0);
+    const bool diag_now = nz_log_enabled_ && (stats_.present_count <= 3 || (stats_.present_count % 30u) == 0);
     if (diag_now) { // diag leve: scan VRAM/buffers a cada 30 presents, nao todo present
       uint32_t nz_px = 0; for (uint32_t px : *out) if (px & 0x00FFFFFFu) ++nz_px;
       uint32_t nz_vram = 0; const uint32_t* vd = vram_.data();
@@ -631,7 +631,7 @@ class GsNovoBackend final : public GSRasterBackend {
         { // P0 encaminhamento: family/eligible/diverted/submit/
           // replay por tier, sempre (survey OFF nao zera mais).
           char fwl[1024]; std::snprintf(fwl,sizeof(fwl),
-            "GS-FWD rt8 present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu\n",
+            "GS-FWD rt10 present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu\n",
             (unsigned long long)stats_.present_count,
             (unsigned long long)gs2.gpu_family_prims[0],
             (unsigned long long)gs2.gpu_family_prims[1],

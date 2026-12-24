@@ -1258,3 +1258,59 @@ provou boot; prova é o Switch do Victor.
 - NRO rt9 gerado (24/12/2026): entrega-jogo/urban-gpu-rt9.nro
   sha256 f3fc398e (90771512 B). NAO entregue ao Victor;
   revisao IA do pai antes.
+
+## rt10 (24/12/2026) — crash combate kgtk, tetos cmdbuf/listas
+
+- Log kgtk (rt9 no Switch): present 25/100/150, tela melhor
+  que rt8 mas muitos bugs de imagem, crash ao entrar no
+  combate. Ponto cego: ultimo GS-GPU-SINK/GS-FWD em
+  present=300 (diag %300); crash no primeiro trabalho de
+  combate sem contador. Present300: submit 96,8% GPU,
+  direct CT24=0 (skip_incomplete=107, direct nunca pegou no
+  combate), fbpartial=368/fbexact_skip=0, atlas evict=388 de
+  tex_up=397 (thrash 98%), hash memo 1/1020, agregado
+  52 segs/submit (cap 64), readback 712MB, mat_us 5,25s.
+- Hipoteses ranqueadas (2 auditorias read-only + codigo):
+  H1 overflow cmdbuf 64KB sem guarda (flush strips/tex/segs,
+  materialize chunk so por area, direct seed sem teto);
+  H2 listas dirty/valid sem teto (gpu_rects_add ignora cap)
+  -> O(n^2) com bboxes 3D do combate; H3 direct CT24
+  estreando no combate; H4 evict atlas de slot em voo +
+  slot encolhido no evict; pending copy escrevia VRAM sem
+  barreira do sink (valid/memo stale, merge sobrescreve).
+- Correcoes rt10 (pilha completa, sem mudar semantica):
+  cmd slot 64KB->256KB; segs/submit 64->32; chunk
+  materialize por area E contagem (128 rects,
+  gpu_rect_chunk_end puro); seed strips coalesce exato +
+  teto 1024 (fallback uniao(need)-uniao(valid), gap e VRAM
+  autoridade); direct seed coalesce + teto 128 idem;
+  subrects>32 colapsa p/ regiao forcando seed cor/depth
+  (merge de regiao sem seed mergeava gap com lixo RT);
+  listas dirty/valid >256: materializa keep + clear_valid
+  (re-seed da VRAM) antes do feedback; atlas evict nao
+  encolhe slot (upload usa dims do crop do TexEntry) e
+  protege chaves dos ultimos flushes (recent_texes);
+  flush_pending_copy faz barreira fina touch2 (write=dst,
+  read=src) antes de executar; diag GS-* a cada 30 presents
+  (era 300); telemetria rt10_maxsegs/maxstrips/maxtex/
+  maxchunk/maxdirty/maxvalid/listmat/evictprot.
+  Backend Read/Write/Reset ja tinha barreira (conferido).
+  HUD intocado, fallback CPU + watchdog intactos.
+- Prova host: test_gpu_sink_plan rc0 (rt10_pure: chunk
+  contagem 2000 rects, coalesce exato, atlas sem encolher,
+  teto listas), test_gpu_classifier rc0, test_gif rc0
+  golden D1195719. Sync ur_novo diff vazio, threaded -O3 +
+  sink -O2, ar 74, relink libdeko3d nao-debug, elf2nro
+  --nacp, NRO0, strings GS-DIRECT/GS-FWD rt10 no ELF.
+  Eden nao rodado (memoria apertada na sessao).
+- Gate log (mesmo clock/cena, tela manda): entrar combate
+  sem crash, HUD 100%, barra segmentada, zero artefato,
+  submit maioria, rt10_max* abaixo dos tetos (segs<=32,
+  chunk<=128, listas<=256+listmat), direct exato ou
+  fallback contado sem fbp=140, present vs 25/100/150.
+  Riscos p/ revisao: materialize+clear_valid frequente pode
+  custar seed; recent_texes pode forcar reset atlas;
+  diag %30 aumenta log.
+- NRO rt10 gerado (24/12/2026): entrega-jogo/urban-gpu-rt10.nro
+  sha256 f935f181 (90775608 B). NAO entregue ao Victor;
+  revisao IA do pai antes.

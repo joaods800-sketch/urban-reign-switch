@@ -659,6 +659,51 @@ static void test_rt9_pure() {
               "atlas LRU OK\n");
 }
 
+static void test_rt10_pure() {
+  // Chunk por contagem: 2000 rects 8x8, cap 128/chunk.
+  std::vector<GpuRect> rects;
+  for (int i = 0; i < 2000; ++i)
+    rects.push_back(GpuRect{(i % 80) * 8, (i / 80) * 8,
+                            (i % 80) * 8 + 8, (i / 80) * 8 + 8});
+  size_t begin = 0; int chunks = 0;
+  while (begin < rects.size()) {
+    const size_t end = gpu_rect_chunk_end(rects, begin, 512 * 1024, 128);
+    CHECK(end > begin && end - begin <= 128u);
+    begin = end; ++chunks;
+  }
+  CHECK(chunks == 16);
+  // Chunk por area continua valendo.
+  CHECK(gpu_rect_chunk_end(rects, 0, 64, 128) == 1u);
+  // Coalesce exato: tiras adjacentes viram um, area identica.
+  std::vector<GpuRect> strips;
+  for (int i = 0; i < 10; ++i)
+    strips.push_back(GpuRect{i * 64, 0, i * 64 + 64, 32});
+  const auto co = gpu_rects_coalesce(strips);
+  CHECK(co.size() == 1u && co[0].area() == 640 * 32);
+  // Atlas evict nao encolhe slot (pegada preservada p/ reuso).
+  GpuTexAtlas at;
+  CHECK(at.alloc(1, 1024, 1024) != nullptr);
+  CHECK(at.alloc(2, 1024, 1024) != nullptr);
+  CHECK(at.find(1) != nullptr);
+  auto* sl = at.alloc_evict(3, 512, 512, std::vector<uint64_t>{});
+  CHECK(sl != nullptr && sl->w == 1024 && sl->h == 1024);
+  // Lista de rects: max/clear_valid (teto do sink).
+  GpuResidentState rt;
+  rt.begin_epoch(0, 10, 140, 0x30, 0);
+  for (int i = 0; i < 300; ++i) {
+    const GpuRect r{(i % 40) * 16, (i / 40) * 16,
+                    (i % 40) * 16 + 8, (i / 40) * 16 + 8};
+    rt.note_draw(r, true, true);
+  }
+  CHECK(rt.max_rect_list() > 256u);
+  rt.after_materialize(true);
+  rt.clear_valid();
+  CHECK(rt.max_rect_list() == 0u && !rt.has_dirty() &&
+        rt.key_valid);
+  std::printf("rt10_pure: chunk contagem, coalesce, atlas sem "
+              "encolher, teto listas OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -686,6 +731,7 @@ int main() {
   test_resident_rt();
   test_rt8_pure();
   test_rt9_pure();
+  test_rt10_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

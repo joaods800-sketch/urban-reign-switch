@@ -412,6 +412,15 @@ inline std::vector<GpuRect> gpu_rect_minus_list(
   }
   return cur;
 }
+// rt10: coalesce EXATO (vizinhos alinhados adjacentes/sobrepostos
+// viram um rect; conjunto de pixels identico, sem gap). Usado
+// p/ teto de comandos de seed/direct sem mudar semantica.
+inline std::vector<GpuRect> gpu_rects_coalesce(
+    std::vector<GpuRect> rs) {
+  std::vector<GpuRect> out;
+  for (const GpuRect& r : rs) gpu_rects_add(out, r);
+  return out;
+}
 inline bool gpu_rects_cover(const std::vector<GpuRect>& have,
                             GpuRect need) {
   return gpu_rect_minus_list(need, have).empty();
@@ -448,6 +457,23 @@ struct GpuResidentState {
            zpsm == zp && frame_psm == fpsm;
   }
   bool has_dirty() const { return !dirty.empty() || !dirty_z.empty(); }
+  // rt10: maior lista (dirty/valid) -- teto no sink materializa
+  // e limpa valid antes da explosao quadratica (crash kgtk:
+  // listas sem teto, gpu_rects_add ignora cap de proposito).
+  size_t max_rect_list() const {
+    size_t m = color_valid_rects.size();
+    m = std::max(m, depth_valid_rects.size());
+    m = std::max(m, dirty_rects.size());
+    m = std::max(m, dirty_z_rects.size());
+    return m;
+  }
+  // Apos materializar tudo: valid limpo forca re-seed da VRAM
+  // (autoridade) e zera o custo das listas. Dirty ja limpo.
+  void clear_valid() {
+    color_valid = depth_valid = GpuRect{};
+    color_valid_rects.clear(); depth_valid_rects.clear();
+    color_valid_approx = depth_valid_approx = false;
+  }
   // Comeca epoch novo p/ a chave (chamador materializou o velho).
   void clear_rects() {
     color_valid = depth_valid = dirty = dirty_z = GpuRect{};

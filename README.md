@@ -10,7 +10,7 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt9, aguardando teste/revisao)
+## Estado em 24/12/2026 (snapshot rt10, aguardando revisao; rt9 crashou)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
@@ -22,13 +22,20 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   real 0/210 CT24 nem era aceito no gate. Maioria GPU ok
   (submit_prims tier3 131.480, replay=85), mas mat=2473 (fbmat=2431),
   readback 5,4GB, tex_kb 9,9GB, atlas resets=294, hash memo 1/45829.
-- **rt9 (este snapshot, NÃO testada nem liberada em revisão)**: direct
-  nunca apresenta DISPFB 16-bit == ZBP ativo — apresenta o epoch do FRAME
-  ctx (CT24 aceito) ou cai pro scanout CPU; feedback/barreira com páginas
-  exatas e materialize parcial (só rects do footprint); atlas 2048x1024
-  com evict LRU em vez de reset; hash memo por página escrita. Gate:
-  direct_frame>0, GS-DIRECT fbp!=140, readback/tex_kb por present
-  despencando, HUD 100%, zero artefato, present vs 100/150/150 ms.
+- **rt9 foi testada (log kgtk): crash ao entrar no combate**, tela melhor
+  que rt8 mas muitos bugs de imagem, present 25/100/150 ms. Último diag em
+  present=300 (ponto cego de 18,3s): submit 96,8% GPU, direct CT24=0
+  (skip_incomplete=107), fbpartial=368/fbexact_skip=0, atlas evict=388 de
+  tex_up=397, agregado 52 segs/submit, readback 712MB.
+- **rt10 (este snapshot, NÃO entregue nem liberada em revisão)**: tetos de
+  segurança do crash — cmdbuf 64KB→256KB, segs/submit 64→32, chunk de
+  materialize por área E contagem (128 rects), seed/direct strips com
+  coalesce exato + teto, subrects>32 colapsa forçando seed, listas
+  dirty/valid >256 materializam+limpam valid, atlas evict não encolhe
+  slot e protege texturas em voo, cópia diferida com barreira fina
+  touch2 antes de executar, diag a cada 30 presents, telemetria
+  `rt10_max*`. Gate: entrar combate sem crash, HUD 100%, barra
+  segmentada, zero artefato, submit maioria, present vs 25/100/150.
 
 ### Linha do tempo GPU (logs reais no Switch)
 
@@ -42,7 +49,8 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 | rt6 | batch feedback acumulando, flush de cópia antes do tri; present 33/75/251, submit 1.046 prims 66.064, replay 40.445 — dono: fps baixo, bug visual, GPU ainda não trabalha direito |
 | rt7 | sprite maioria GPU, crop de textura+cache, ordem replay/CLUT — **sem teste/log ainda** |
 | rt8 | 2 epochs RT residentes, atlas multi-textura, barreira/recusa fina por retângulo, feedback materializa-e-aceita, direct present CT16S — **testada: tela branca (direct no depth 140), present 100/150/150** |
-| rt9 | direct FRAME/CT24 (depth nunca apresenta), feedback páginas exatas parcial, atlas 2048x1024 LRU, hash memo por página — **sem teste/log ainda** |
+| rt9 | direct FRAME/CT24, feedback páginas exatas parcial, atlas LRU — **testada: crash no combate, bugs de imagem, present 25/100/150** |
+| rt10 | tetos cmdbuf/contagem/listas, pending copy barreira, atlas sem encolher+em-voo, diag 30 — **sem teste, aguardando revisão** |
 
 ### O que a revisão precisa responder
 

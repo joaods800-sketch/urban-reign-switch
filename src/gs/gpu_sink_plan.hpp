@@ -1110,6 +1110,27 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
   return gpu_plan_validate(p);
 }
 
+// rt10: chunk de copias (materialize/direct seed) limitado por
+// AREA e por CONTAGEM. O chunk rt9 so limitava area: milhares
+// de rects pequenos = milhares de dkCmdBufCopy* num cmdbuf de
+// 64KB sem guarda (suspeito n.1 do crash rt9 ao entrar no
+// combate, log kgtk). Retorna o fim exclusivo do chunk
+// [begin,end); sempre avanca >=1 se begin < rects.size().
+inline size_t gpu_rect_chunk_end(const std::vector<GpuRect>& rects,
+                                 size_t begin, int64_t cap_px,
+                                 size_t cap_count) {
+  int64_t px = 0;
+  size_t i = begin;
+  while (i < rects.size()) {
+    const int64_t a = rects[i].area();
+    if (i > begin && (px + a > cap_px || i - begin >= cap_count))
+      break;
+    px += a;
+    ++i;
+  }
+  return i;
+}
+
 // --- Atlas de texturas do agregado (rt8) -----------------------
 // tex_image 1024x1024 vira atlas shelf: varias texturas do
 // agregado residentes ao mesmo tempo (troca de textura nao
@@ -1164,7 +1185,12 @@ struct GpuTexAtlas {
       if (!best || sl.last_use < best->last_use) best = &sl;
     }
     if (!best) return nullptr;
-    best->key = key; best->w = w; best->h = h;
+    // rt10: NAO encolher o slot. w/h sao a pegada alocada na
+    // shelf; encolher deixava o resto da pegada orfao (nunca
+    // reusavel). Manter a pegada: o proximo evict pode reusar
+    // o slot inteiro; o upload cobre so o crop novo na origem.
+    (void)w; (void)h;
+    best->key = key;
     best->uploaded = false; best->last_use = ++clock;
     ++evictions;
     return best;
