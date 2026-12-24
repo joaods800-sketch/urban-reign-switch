@@ -102,6 +102,22 @@ struct Deko3dSinkStats {
   // rt10b: fallback fragmentado exato em chunks (GPT).
   uint64_t direct_seed_chunks = 0, seed_pre_chunks = 0;
   uint64_t max_cmd_bytes_est = 0;  // <= kGpuCmdBudgetBytes
+  // rt11: seed ztest, refuse footprint, cronologia, atlas split,
+  // blend dual C>128 (sonda), direct alias, exposicao GPU%.
+  uint64_t rt11_seed_ztest = 0;      // segs forcados a semear cor
+  uint64_t rt11_refuse_mat = 0;      // refuse_fine mat parcial
+  uint64_t rt11_refuse_foot = 0;     // paginas footprint no refuse
+  uint64_t rt11_mat_order_swap = 0;  // materialize fora ordem slot
+  uint64_t rt11_atlas_split = 0, rt11_recent_prot = 0;
+  uint64_t rt11_dual_c128_segs = 0, rt11_dual_refused = 0;
+  int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
+  uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
+  uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;
+  uint64_t rt11_wrap_ranges = 0;     // ranges partidos no wrap
+  // rt11b GPU%: latencia submit->fence (teto da ocupacao GPU;
+  // inclui fila ociosa entre submit e espera). % = busy/wall
+  // da sessao, calculado por quem le o log (2 amostras).
+  uint64_t rt11_gpu_busy_us_est = 0, rt11_gpu_fence_n = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

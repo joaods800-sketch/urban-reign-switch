@@ -1340,3 +1340,39 @@ provou boot; prova é o Switch do Victor.
   NAO entregue; revisao IA do pai antes. Gate log:
   rt10b_maxcmd<=196608, chunk<=128, sem crash combate,
   HUD 100%, zero artefato/gap, present vs 25/100/150.
+- rt11 (24/12/2026, log 77lx rt10b present 33/150/250, crash
+  combate liberado, muito bug visual, ordem Joao: tudo numa
+  build revisado 100% commitada): seed com ztest (merge nao
+  devolve lixo RT), spill tbp0%32 + wrap 511 paginas exatas,
+  PABE/COLCLAMP por segmento, scissor uniao, textura antes
+  do ClampMode, crop margem 1 texel, T8/T4 tbw impar fora,
+  atlas split free-slot + recent 3 flushes, sonda blend dual
+  C>128 no bringup (recusa contada se falhar), direct nunca
+  epoch alias 140 + telemetria attempt/none/prepare/cb/no_cb
+  + fallback GS-DIRECT a cada 30, refuse_fine materializa
+  footprint+bbox antes do replay. Auditoria separada achou 3
+  bloqueadores e foram corrigidos (rt11b): direct so epoch
+  fresco (ativo ou dirty novo; HUD so no 140 = fallback),
+  cronologia A-B-A (materializa anterior na troca se dirty
+  cruza; dirty_seq=ultima escrita; barreira fina ordenada),
+  refuse_fine propaga falha (Dead, sem replay sobre VRAM
+  velha), materialize_all para na 1a falha, Z merge clamp
+  (round 2^24 & mascara virava 0). GPU%: rt11_gpu_busy_us_est
+  latencia submit->fence (teto ocupacao; % = busy/wall entre
+  2 amostras do log). Cutscene fatia0+PIX na arvore recomp
+  (sem commit la): ver relatorio do agente; TUs ps2_ipu.c +
+  ps2_ipu_native compiladas nesta build.
+- Prova rt11: test_gpu_sink_plan rc0 (rt11_pure), classifier
+  rc0, test_gif rc0 golden D1195719 (-O1 host; ASan nao rodou
+  nesta sessao), sink Switch compila+linka, sync ur_novo,
+  threaded -O3 + sink/ipu -O2, ar 74, relink libdeko3d
+  nao-debug, elf2nro --nacp, NRO0, strings GS-DIRECT rt11 +
+  rt11_gpu_busy no NRO. Eden nao rodado.
+- NRO rt11: entrega-jogo/urban-gpu-rt11.nro sha256 6b2bff0e
+  (90775608 B). NAO entregue; revisao IA do pai antes (GPT
+  libera/bloqueia, Claude 14:10, Gemini sem repo). Gate log
+  mesmo clock/cena: direct_frame>0 sem fbp140, HUD 100%,
+  barra segmentada, zero artefato, submit maioria, replay/
+  readback/tex caindo vs 77lx, rt11_dual_c128 ok=1,
+  present vs 33/150/250, tela manda. Filme: served nao morre
+  no PIX, census IPU no log.

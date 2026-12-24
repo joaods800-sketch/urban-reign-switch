@@ -49,6 +49,10 @@ struct GsNovoBackendStats {
   // rt9 direct present: FRAME quando DISPFB=ZBP alias.
   uint64_t direct_frame = 0, direct_skip_z = 0;
   uint64_t direct_skip_incomplete = 0;
+  // rt11 direct telemetria: tentativa/escolha/prepare/cb.
+  uint64_t rt11_direct_attempt = 0, rt11_direct_none = 0;
+  uint64_t rt11_direct_prepare_fail = 0, rt11_direct_cb_fail = 0;
+  uint64_t rt11_direct_no_cb = 0;
   uint64_t nz_buf_log_lines = 0;
 };
 
@@ -256,23 +260,33 @@ class GsNovoBackend final : public GSRasterBackend {
     // real ctx (0/210 CT24 incluso) via gpu_direct_choose, ou
     // cai p/ scanout CPU (imagem correta sempre). Flag
     // gs_gpu_direct_present_off no recomp desliga (callback nulo).
+    if (!direct_present_cb_) ++stats_.rt11_direct_no_cb;
     if (direct_present_cb_ && core_.gpu_sink() &&
         dbx == 0 && dby == 0 && !core_.pending_copy_valid()) {
+      ++stats_.rt11_direct_attempt;
+      // rt11: c2 fixo 0/CT32 (held do scanout) quando FRAME ctx
+      // e o proprio alias 140; nunca apresenta fbp140.
       const GpuDirectChoice choice = gpu_direct_choose(
           fbp, fbw, psm, core_.active_zbp(0), core_.active_zbp(1),
           GpuDirectCand{core_.active_fbp(0), core_.active_fbw(0),
                         core_.active_psm(0)},
           GpuDirectCand{core_.active_fbp(1), core_.active_fbw(1),
-                        core_.active_psm(1)});
+                        core_.active_psm(1)},
+          GpuDirectCand{0u, fbw, 0u});
       if (!choice.ok) {
+        ++stats_.rt11_direct_none;
         if (choice.disp_is_z) ++stats_.direct_skip_z;
       } else {
         core_.flush_gpu_batch(GpuFlushReason::StateChange);
         alignas(16) unsigned char view_buf[256];
-        if (core_.gpu_sink()->direct_present_prepare2(
+        const bool prepared =
+            core_.gpu_sink()->direct_present_prepare2(
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
-                view_buf) &&
-            direct_present_cb_(view_buf, w, h)) {
+                view_buf);
+        if (!prepared) ++stats_.rt11_direct_prepare_fail;
+        const bool cb_ok = prepared && direct_present_cb_(view_buf, w, h);
+        if (prepared && !cb_ok) ++stats_.rt11_direct_cb_fail;
+        if (cb_ok) {
           dirty_ = false;
           if (choice.cand >= 0) ++stats_.direct_frame;
           stats_.last_presented_fbp = choice.fbp;
@@ -281,7 +295,7 @@ class GsNovoBackend final : public GSRasterBackend {
               (stats_.present_count % 30u) == 0) {
             char dl[640];
             std::snprintf(dl, sizeof(dl),
-              "GS-DIRECT rt10 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu\n",
+              "GS-DIRECT rt11 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu\n",
               (unsigned long long)stats_.present_count, fbp, psm,
               choice.fbp, choice.fbw, choice.psm, choice.cand, w, h,
               (unsigned long long)stats_.direct_frame,
@@ -292,7 +306,7 @@ class GsNovoBackend final : public GSRasterBackend {
               (unsigned long long)core_.stats().gpu_fallback_tris);
 #ifdef UR_NOVO_HAS_LOG
             urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
-            if (gpu_sink_owned_) { char gsl[2048];
+            if (gpu_sink_owned_) { char gsl[3072];
               if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0)
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl); }
 #else
@@ -309,6 +323,30 @@ class GsNovoBackend final : public GSRasterBackend {
         }
         ++stats_.direct_skip_incomplete;  // epoch ausente/invalido
       }
+    }
+    // rt11: GS-DIRECT tambem no fallback (30 presents): sem isso
+    // direct_frame=0 nao dizia onde caia (log 77lx).
+    if ((stats_.present_count % 30u) == 0) {
+      char dl[640];
+      std::snprintf(dl, sizeof(dl),
+        "GS-DIRECT rt11 fallback present=%llu disp_fbp=%u disp_psm=%u frame0=%u/%u frame1=%u/%u zbp=%u/%u direct_frame=%llu attempt=%llu none=%llu prepare_fail=%llu cb_fail=%llu no_cb=%llu skip_z=%llu skip_incomplete=%llu\n",
+        (unsigned long long)stats_.present_count, fbp, psm,
+        core_.active_fbp(0), core_.active_psm(0),
+        core_.active_fbp(1), core_.active_psm(1),
+        core_.active_zbp(0), core_.active_zbp(1),
+        (unsigned long long)stats_.direct_frame,
+        (unsigned long long)stats_.rt11_direct_attempt,
+        (unsigned long long)stats_.rt11_direct_none,
+        (unsigned long long)stats_.rt11_direct_prepare_fail,
+        (unsigned long long)stats_.rt11_direct_cb_fail,
+        (unsigned long long)stats_.rt11_direct_no_cb,
+        (unsigned long long)stats_.direct_skip_z,
+        (unsigned long long)stats_.direct_skip_incomplete);
+#ifdef UR_NOVO_HAS_LOG
+      urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
+#else
+      std::fprintf(stderr, "%s", dl);
+#endif
     }
     // Fallback: materializa RT na VRAM e scanout CPU (ordem).
     core_.flush_gpu_batch(GpuFlushReason::Materialize);
@@ -763,7 +801,7 @@ class GsNovoBackend final : public GSRasterBackend {
         std::fprintf(stderr, "%s", s2l);
 #endif
       }
-      if (gpu_sink_owned_) { char gsl[2048];
+      if (gpu_sink_owned_) { char gsl[3072];
         if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0) {
 #ifdef UR_NOVO_HAS_LOG
           urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl);

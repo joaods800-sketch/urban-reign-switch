@@ -10,7 +10,7 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt10b, aguardando revisao; rt9 crashou)
+## Estado em 24/12/2026 (snapshot rt11, aguardando revisao IA; rt10b testada)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
@@ -27,7 +27,18 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   present=300 (ponto cego de 18,3s): submit 96,8% GPU, direct CT24=0
   (skip_incomplete=107), fbpartial=368/fbexact_skip=0, atlas evict=388 de
   tex_up=397, agregado 52 segs/submit, readback 712MB.
-- **rt10b (este snapshot, NÃO entregue nem liberada em revisão)**:
+- **rt10b foi testada (log 77lx): crash do combate liberado, muito bug
+  visual**, present 33/150/250, GPU 69% prims (2,95M tris), readback
+  3,5MB/present, direct_frame=0, rej_feedback=848942.
+- **rt11 (este snapshot, NÃO entregue; revisão IA antes)**: bug visual
+  (seed ztest, spill tbp0%32, wrap 511, PABE/COLCLAMP por segmento,
+  textura antes do ClampMode, crop margem, atlas split, sonda blend
+  dual C>128), direct epoch fresco + telemetria completa, cronologia
+  A-B-A, refuse_fine propaga falha (Dead), Z merge clamp, GPU%
+  estimado (rt11_gpu_busy_us_est). Auditoria separada corrigiu 3
+  bloqueadores antes do build. NRO 6b2bff0e. Gate: direct_frame>0 sem
+  fbp140, HUD 100%, zero artefato, present vs 33/150/250, tela manda.
+- **rt10b (snapshot anterior)**: 
   correcao do bloqueio GPT na rt10 — fallback >128 regioes NAO colapsa
   p/ uniao (gap valid/dirty); minus_list exato sempre, seed direct e
   copies do flush em chunks por contagem (128) E bytes estimados de

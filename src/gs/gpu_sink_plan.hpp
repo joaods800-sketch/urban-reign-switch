@@ -179,10 +179,17 @@ inline void gpu_tex_footprint_pages(const GpuTextureUpload& t,
   const uint32_t cy0 = uint32_t(std::max(0, t.crop_y));
   const uint32_t cx1 = cx0 + uint32_t(t.upload_w());
   const uint32_t cy1 = cy0 + uint32_t(t.upload_h());
-  lo = uint32_t(t.tex0.tbp0) / 32u + (cy0 / page_h) * stride +
-       cx0 / page_w;
-  hi = uint32_t(t.tex0.tbp0) / 32u +
-       ((cy1 - 1) / page_h) * stride + (cx1 - 1) / page_w + 1u;
+  // rt11: tbp0 e em blocos de 64 palavras; tbp0%32!=0 comeca no
+  // meio da pagina e a ultima celula vaza p/ a pagina seguinte.
+  // Intervalo pelo endereco de palavra real (pode passar de 512:
+  // quem compara parte no wrap, gpu_split_page_ranges).
+  const uint32_t base_word = uint32_t(t.tex0.tbp0) * 64u;
+  const uint32_t first_cell =
+      (cy0 / page_h) * stride + cx0 / page_w;
+  const uint32_t last_cell =
+      ((cy1 - 1) / page_h) * stride + (cx1 - 1) / page_w;
+  lo = (base_word + first_cell * 2048u) / 2048u;
+  hi = (base_word + (last_cell + 1u) * 2048u + 2047u) / 2048u;
 }
 
 // --- Paginas EXATAS (rt9) --------------------------------------
@@ -243,14 +250,69 @@ inline void gpu_tex_footprint_page_list(
   const uint32_t cx1 = cx0 + uint32_t(t.upload_w());
   const uint32_t cy1 = cy0 + uint32_t(t.upload_h());
   if (cx1 <= cx0 || cy1 <= cy0) return;
-  const uint32_t base = uint32_t(t.tex0.tbp0) / 32u;
+  // rt11 spill: celula logica = 2048 palavras a partir de
+  // tbp0*64; com tbp0%32!=0 ela cobre 2 paginas fisicas (&511).
+  const uint32_t base_word = uint32_t(t.tex0.tbp0) * 64u;
+  const uint32_t spill = (base_word & 2047u) ? 1u : 0u;
   for (uint32_t row = cy0 / page_h; row <= (cy1 - 1) / page_h; ++row)
-    for (uint32_t col = cx0 / page_w; col <= (cx1 - 1) / page_w; ++col)
-      out.push_back((base + row * stride + col) & 511u);
+    for (uint32_t col = cx0 / page_w; col <= (cx1 - 1) / page_w; ++col) {
+      const uint32_t pg =
+          (base_word + (row * stride + col) * 2048u) / 2048u;
+      out.push_back(pg & 511u);
+      if (spill) out.push_back((pg + 1u) & 511u);
+    }
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
 }
 
+// --- rt11: ranges de pagina com wrap 511 -----------------------
+// Intervalo [lo,hi) de paginas pode cruzar 512 (VRAM circular):
+// parte em pedacos dentro de [0,512) p/ comparar com pagina
+// fisica &511 (refuse_fine/overlaps/subtract/touch). Comprimento
+// >=512 = VRAM inteira.
+inline std::vector<std::pair<uint32_t, uint32_t>>
+gpu_split_page_ranges(
+    const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  for (const auto& rg : ranges) {
+    if (rg.second <= rg.first) continue;
+    uint32_t len = rg.second - rg.first;
+    if (len >= 512u) { out.push_back({0u, 512u}); continue; }
+    const uint32_t lo = rg.first & 511u;
+    if (lo + len <= 512u) {
+      out.push_back({lo, lo + len});
+    } else {
+      out.push_back({lo, 512u});
+      out.push_back({0u, lo + len - 512u});
+    }
+  }
+  return out;
+}
+inline bool gpu_page_in_ranges(
+    uint32_t pg,
+    const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+  for (const auto& rg : ranges)
+    if ((pg & 511u) >= rg.first && (pg & 511u) < rg.second)
+      return true;
+  return false;
+}
+// Ordem de materializacao dos 2 epochs: dirty mais antigo
+// primeiro (merge do novo sobrescreve o velho onde cruzam;
+// ordem de slot invertia a cronologia). seq=0 = sem dirty.
+inline void gpu_materialize_order(uint64_t seq0, uint64_t seq1,
+                                  int epochs, int& first,
+                                  int& second) {
+  first = 0; second = epochs > 1 ? 1 : 0;
+  if (epochs > 1 && seq1 != 0 && (seq0 == 0 || seq1 < seq0)) {
+    first = 1; second = 0;
+  }
+}
+// Z do vertice p/ GPU: satura em 0xFFFFFF (CPU/modelo clampam);
+// &0xFFFFFF enrolava z>=2^24 p/ perto de 0 e o pixel vencia o
+// depth test que a CPU rejeitaria.
+inline uint32_t gpu_z_saturate(uint32_t z) {
+  return z > 0xFFFFFFu ? 0xFFFFFFu : z;
+}
 // --- Direct present: alvo correto (rt9) ------------------------
 // Log tf5o (rt8): DISPFB=140/CT16S == ZBP ativo (depth alias,
 // nunca exibivel) e o direct apresentava o epoch 140 = tela
@@ -277,27 +339,54 @@ struct GpuDirectChoice {
 inline GpuDirectChoice gpu_direct_choose(
     uint32_t disp_fbp, uint32_t disp_fbw, uint32_t disp_psm,
     uint32_t zbp0, uint32_t zbp1, GpuDirectCand c0,
-    GpuDirectCand c1) {
+    GpuDirectCand c1, GpuDirectCand c2 = GpuDirectCand{0, 0, 0}) {
   GpuDirectChoice ch;
   ch.disp_is_z = gpu_is_z_alias(disp_fbp, disp_psm, zbp0, zbp1);
-  if (!ch.disp_is_z) {
-    if (disp_fbw > 0 && gpu_direct_psm_ok(disp_psm)) {
-      ch.ok = true; ch.cand = -1;
-      ch.fbp = disp_fbp; ch.fbw = disp_fbw; ch.psm = disp_psm;
-    }
-    return ch;
-  }
-  const GpuDirectCand cands[2] = {c0, c1};
-  for (int i = 0; i < 2; ++i) {
+  const GpuDirectCand cands[3] = {c0, c1, c2};
+  auto cand_ok = [&](int i) {
     const GpuDirectCand c = cands[i];
-    if (c.fbw == 0 || !gpu_direct_psm_ok(c.psm)) continue;
-    if (gpu_is_z_alias(c.fbp, c.psm, zbp0, zbp1)) continue;
-    if (c.fbp == disp_fbp && c.psm == disp_psm) continue;
-    ch.ok = true; ch.cand = i;
-    ch.fbp = c.fbp; ch.fbw = c.fbw; ch.psm = c.psm;
-    return ch;
+    return c.fbw > 0 && gpu_direct_psm_ok(c.psm) &&
+           !gpu_is_z_alias(c.fbp, c.psm, zbp0, zbp1) &&
+           !(c.fbp == disp_fbp && c.psm == disp_psm);
+  };
+  // rt11 (log 77lx): DISPFB 140/CT16S e copia/depth, nunca a
+  // cena. Com zbp=210 (fase cena FRAME 0/CT24) o rt10 apresentava
+  // o epoch 140 velho (cand=-1, direct_frame=0, lixo na tela);
+  // com zbp=140 os FRAME ctx sao o proprio 140 e nada sobrava.
+  // Paridade com o scanout CPU (presented_fbp=0/CT32): DISPFB
+  // 16-bit com FRAME CT32/CT24 vivo apresenta o FRAME; sem FRAME
+  // vivo, candidato fixo 0/CT32 (c2, so quando disp e alias) ou
+  // fallback contado. Nunca fbp do alias 16-bit.
+  const bool disp16 =
+      disp_psm == sw::PSMCT16 || disp_psm == sw::PSMCT16S;
+  // rt11b (auditoria): DISPFB 16-bit apresenta FRAME ctx so
+  // com epoch fresco (prepare exige ativo ou dirty novo --
+  // HUD so no epoch 140 = FRAME stale = fallback scanout).
+  if (disp16) {
+    for (int i = 0; i < 2; ++i) {
+      if (!cand_ok(i)) continue;
+      if (cands[i].psm == sw::PSMCT16 ||
+          cands[i].psm == sw::PSMCT16S)
+        continue;  // outro 16-bit nao prova cena
+      ch.ok = true; ch.cand = i;
+      ch.fbp = cands[i].fbp; ch.fbw = cands[i].fbw;
+      ch.psm = cands[i].psm;
+      ch.disp_is_z = true;  // disp era alias/copia (skip_z se falhar)
+      return ch;
+    }
+    if (ch.disp_is_z && cand_ok(2)) {
+      ch.ok = true; ch.cand = 2;
+      ch.fbp = cands[2].fbp; ch.fbw = cands[2].fbw;
+      ch.psm = cands[2].psm;
+      return ch;
+    }
+    if (ch.disp_is_z) return ch;  // fallback scanout (skip_z)
   }
-  return ch;  // sem FRAME: fallback CPU (direct_skip_z)
+  if (disp_fbw > 0 && gpu_direct_psm_ok(disp_psm)) {
+    ch.ok = true; ch.cand = -1;
+    ch.fbp = disp_fbp; ch.fbw = disp_fbw; ch.psm = disp_psm;
+  }
+  return ch;
 }
 
 // Intervalo amostrado de um eixo UV apos wrap (mesma logica do
@@ -577,6 +666,16 @@ inline uint32_t gpu_blend_model(uint32_t src, uint32_t dst,
   return out;
 }
 
+// Blend dual-source com C>128 possivel (As>128 ou FIX>128): o
+// fator Src1Alpha/InvSrc1Alpha do Tegra com alfa>1 nao era
+// provado; sonda de bringup decide (falhou = recusa contada,
+// nunca massa recusada sem prova -- alpha 0x44 e a maioria).
+inline bool gpu_blend_c_over_128(const GpuBlendState& s) {
+  return s.supported && (s.c_is_src_alpha || s.fix > 128u) &&
+         (s.dst_factor == GpuBlendFactor::Src1Alpha ||
+          s.dst_factor == GpuBlendFactor::InvSrc1Alpha);
+}
+
 // Fog (forma padrao, NAO provada contra GS; core ignora fog):
 // rgb = (src*F + fogcol*(255-F))/255, alfa intacto.
 inline uint32_t gpu_fog_apply(uint32_t rgba, uint32_t fogcol, uint8_t f) {
@@ -735,6 +834,13 @@ inline bool gpu_plan_full_cover_quad(const GpuDrawPlan& p, int rx0,
 inline bool gpu_plan_seed_color_needed(const GpuDrawPlan& p, int rx0,
                                        int ry0, int rx1, int ry1) {
   if (p.abe || p.atest_keep || p.fbmsk != 0) return true;
+  // rt11: ztest!=ALWAYS rejeita pixel do sprite/full-cover e o
+  // merge devolvia lixo do RT nesse pixel (seed_skip=13840 no
+  // log 77lx com bug visual em massa). Cobertura geometrica nao
+  // e cobertura escrita quando o depth decide.
+  if (p.ztest && p.zfunc != 1u) return true;
+  for (const GpuSegState& g : p.tri_segs)
+    if (g.ztest && g.zfunc != 1u) return true;
   if (p.sprite_quads) return false;  // quad cobre o subrect todo
   return !gpu_plan_full_cover_quad(p, rx0, ry0, rx1, ry1);
 }
@@ -832,6 +938,18 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
     if (!sw::psm_known(p.texture.tex0.psm) ||
         p.texture.tex0.psm >= 0x30u)  // Z nao e textura
       return GpuSinkRefusal::TexPsm;
+    // rt11: T8/T4 pagina 128px: tbw impar/<2 trunca o stride
+    // (tbw>>1) e footprint/hash deixam de provar as paginas do
+    // decode. Recusa contada + replay (classifier barra antes).
+    // Excecao exata: textura numa pagina so (T8 128x64, T4
+    // 128x128) nao usa stride de linha de paginas.
+    if ((p.texture.tex0.psm == sw::PSMT8 ||
+         p.texture.tex0.psm == sw::PSMT4) &&
+        (p.texture.tex0.tbw < 2u || (p.texture.tex0.tbw & 1u)) &&
+        !((1 << int(p.texture.tex0.tw & 15u)) <= 128 &&
+          (1 << int(p.texture.tex0.th & 15u)) <=
+              (p.texture.tex0.psm == sw::PSMT8 ? 64 : 128)))
+      return GpuSinkRefusal::TexPsm;
   }
   return GpuSinkRefusal::None;
 }
@@ -859,6 +977,7 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
     g.test_reg = st.test_reg; g.tex1_reg = st.tex1_reg;
     g.fogcol = st.fogcol; g.scissor = st.scissor;
     g.abe = st.abe; g.fge = st.fge;
+    g.pabe = st.pabe; g.colclamp = st.colclamp;
     g.atest = st.atest; g.atest_func = st.atest_func;
     g.atest_ref = st.atest_ref;
     g.ztest = b.ztest; g.zwrite = b.zwrite; g.zfunc = b.zfunc;
@@ -886,7 +1005,7 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
     if (g.abe && !blend_identity &&
         !gpu_blend_state(g.alpha_reg).supported)
       return GpuSinkRefusal::BlendReal;  // dual-source +-1LSB
-    if (g.abe && (st.pabe || !st.colclamp))
+    if (g.abe && (g.pabe || !g.colclamp))  // rt11 por segmento
       return GpuSinkRefusal::BlendReal;
     // Atest: fail qualquer (Keep discard; resto dual-pass).
     if (g.zfunc < 1 || g.zfunc > 3) return GpuSinkRefusal::ZFunc;
@@ -908,7 +1027,19 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
   for (const GpuSegState& g : segs) {
     p.ztest |= g.ztest; p.zwrite |= g.zwrite;
   }
+  // rt11: scissor do plano = UNIAO dos segmentos (era o da 1a
+  // prim: clipava prim posterior com scissor maior no sink).
+  // Cada draw segue clipado pelo scissor do seu segmento.
   p.scissor = b.scissor;
+  for (const GpuSegState& g : segs) {
+    p.scissor.x0 = std::min(p.scissor.x0, g.scissor.x0);
+    p.scissor.y0 = std::min(p.scissor.y0, g.scissor.y0);
+    p.scissor.x1 = std::max(p.scissor.x1, g.scissor.x1);
+    p.scissor.y1 = std::max(p.scissor.y1, g.scissor.y1);
+  }
+  p.pabe = false; p.colclamp = true;
+  for (const GpuSegState& g : segs)
+    if (g.abe) { p.pabe |= g.pabe; p.colclamp &= g.colclamp; }
   p.bx0 = b.bx0; p.by0 = b.by0; p.bx1 = b.bx1; p.by1 = b.by1;
   p.abe = false;  // identidade/ausente: desenha Src exato
   for (const GpuSegState& g : segs)
@@ -925,17 +1056,10 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
     // (<=13,9k): >=98% era ClampMode (REGION_REPEAT do atlas).
     // Mode 2/3 agora desenha: shader aplica gpu_wrap_axis com
     // MIN/MAX do CLAMP, identico ao WrapAxis da CPU.
+    // rt11: textura/crop preenchidos ANTES da recusa ClampMode
+    // (refuse_fine usa o footprint p/ materializar o dirty que
+    // o replay CPU vai ler; plano vazio lia textura velha).
     GpuTextureUpload clamp_tmp;
-    for (const GpuSegState& g : segs) {
-      gpu_clamp_decode(g.clamp_reg, clamp_tmp);
-      if (!gpu_clamp_axis_ok(clamp_tmp.wrap_u, clamp_tmp.clamp_min_u,
-                             clamp_tmp.clamp_max_u,
-                             1 << int(st.tex_tw & 15u)) ||
-          !gpu_clamp_axis_ok(clamp_tmp.wrap_v, clamp_tmp.clamp_min_v,
-                             clamp_tmp.clamp_max_v,
-                             1 << int(st.tex_th & 15u)))
-        return GpuSinkRefusal::ClampMode;
-    }
     gpu_clamp_decode(segs.empty() ? st.clamp_reg : segs[0].clamp_reg,
                      clamp_tmp);
     if (st.tex_psm >= 0x30u || !sw::psm_known(st.tex_psm))
@@ -1009,10 +1133,14 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
           note_uv(u_lo, u_hi, v_lo, v_hi, segs[i]);
         }
       }
-      ux0 = std::max(0, std::min(tw, ux0));
-      uy0 = std::max(0, std::min(th, uy0));
-      ux1 = std::max(ux0, std::min(tw, ux1));
-      uy1 = std::max(uy0, std::min(th, uy1));
+      // rt11: margem de 1 texel (clamp nos limites da textura):
+      // interpolacao float/nearest na borda do crop amostravam
+      // fora do slot do atlas (vizinho = lixo). Footprint e
+      // hash incluem a margem via crop.
+      ux0 = std::max(0, std::min(tw, ux0 - 1));
+      uy0 = std::max(0, std::min(th, uy0 - 1));
+      ux1 = std::max(ux0, std::min(tw, ux1 + 1));
+      uy1 = std::max(uy0, std::min(th, uy1 + 1));
       if (ux1 > ux0 && uy1 > uy0 &&
           int64_t(ux1 - ux0) * (uy1 - uy0) * 4 <
               int64_t(tw) * th * 3) {
@@ -1021,6 +1149,16 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
         t.crop_w = std::min(tw, ((ux1 + 63) / 64) * 64) - t.crop_x;
         t.crop_h = std::min(th, ((uy1 + 63) / 64) * 64) - t.crop_y;
       }
+    }
+    for (const GpuSegState& g : segs) {
+      gpu_clamp_decode(g.clamp_reg, clamp_tmp);
+      if (!gpu_clamp_axis_ok(clamp_tmp.wrap_u, clamp_tmp.clamp_min_u,
+                             clamp_tmp.clamp_max_u,
+                             1 << int(st.tex_tw & 15u)) ||
+          !gpu_clamp_axis_ok(clamp_tmp.wrap_v, clamp_tmp.clamp_min_v,
+                             clamp_tmp.clamp_max_v,
+                             1 << int(st.tex_th & 15u)))
+        return GpuSinkRefusal::ClampMode;
     }
   }
   if (st.tier == 2) {
@@ -1149,14 +1287,58 @@ struct GpuTexAtlas {
   int shelf_x = 0, shelf_y = 0, shelf_h = 0;
   uint64_t clock = 0;
   uint64_t evictions = 0;  // rt9: slot LRU reusado (sem reset)
+  uint64_t splits = 0;     // rt11: resto do slot vira free slot
   Slot* find(uint64_t key) {
+    if (key == 0) return nullptr;  // key 0 = free slot (rt11)
     for (Slot& sl : slots)
       if (sl.key == key) { sl.last_use = ++clock; return &sl; }
     return nullptr;
   }
+  // rt11 split: resto a direita/abaixo de um slot reusado vira
+  // free slot (key=0) em vez de pegada orfa da shelf -- sem
+  // isso o evict so reusava slot >= crop e a fragmentacao
+  // forcava reset (log 77lx resets=804, evict=83).
+  void split_rest(Slot& sl, int w, int h) {
+    const size_t idx = size_t(&sl - slots.data());
+    const int rx = sl.x + w, rw = sl.w - w;
+    const int by = sl.y + h, bh = sl.h - h;
+    const int ox = sl.x, oy = sl.y, ow = sl.w;
+    if (rw >= 32 && h >= 32) {
+      Slot f; f.key = 0; f.x = rx; f.y = oy; f.w = rw; f.h = h;
+      slots.push_back(f); ++splits;
+    }
+    if (bh >= 32 && ow >= 32) {
+      Slot f; f.key = 0; f.x = ox; f.y = by; f.w = ow; f.h = bh;
+      slots.push_back(f); ++splits;
+    }
+    slots[idx].w = w; slots[idx].h = h;  // push_back realoca
+  }
   // Aloca slot w x h; nullptr = sem espaco na shelf.
   Slot* alloc(uint64_t key, int w, int h) {
     if (w > kW || h > kH) return nullptr;
+    // rt11: free slot (split) que cabe, menor area primeiro.
+    Slot* free_best = nullptr;
+    for (Slot& sl : slots) {
+      if (sl.key != 0 || sl.w < w || sl.h < h) continue;
+      if (!free_best ||
+          int64_t(sl.w) * sl.h < int64_t(free_best->w) * free_best->h)
+        free_best = &sl;
+    }
+    if (free_best) {
+      split_rest(*free_best, w, h);
+      // split_rest pode realocar slots: re-acha pelo ponteiro nao
+      // vale; o slot usado e o de key==0 com dims w/h na posicao.
+      for (Slot& sl : slots)
+        if (sl.key == 0 && sl.w == w && sl.h == h &&
+            sl.x + w <= kW && sl.y + h <= kH) {
+          // pode haver outro free igual: qualquer um serve, mas
+          // precisa ser um que nao foi o resto recem-criado com
+          // dims coincidentes -- ambos sao area livre valida.
+          sl.key = key; sl.uploaded = false;
+          sl.last_use = ++clock;
+          return &sl;
+        }
+    }
     // rt10: transacional -- falha nao destroi a shelf atual
     // (antes avancava shelf_y e alloc pequeno posterior que
     // cabia passava a falhar, forcando evict/reset).
@@ -1183,22 +1365,28 @@ struct GpuTexAtlas {
     if (Slot* sl = alloc(key, w, h)) return sl;
     Slot* best = nullptr;
     for (Slot& sl : slots) {
-      if (sl.w < w || sl.h < h) continue;
+      if (sl.key == 0 || sl.w < w || sl.h < h) continue;
       bool prot = sl.key == key;
       for (uint64_t k : protect) prot = prot || sl.key == k;
       if (prot) continue;
       if (!best || sl.last_use < best->last_use) best = &sl;
     }
     if (!best) return nullptr;
-    // rt10: NAO encolher o slot. w/h sao a pegada alocada na
-    // shelf; encolher deixava o resto da pegada orfao (nunca
-    // reusavel). Manter a pegada: o proximo evict pode reusar
-    // o slot inteiro; o upload cobre so o crop novo na origem.
-    (void)w; (void)h;
-    best->key = key;
-    best->uploaded = false; best->last_use = ++clock;
+    // rt11: split do resto (rt10 mantinha a pegada inteira e o
+    // slot grande ficava preso a crop pequeno; shelf fragmentava
+    // ate reset). Resto vira free slot reusavel; upload cobre o
+    // crop novo na origem do slot.
+    const int bx = best->x, by = best->y;
+    split_rest(*best, w, h);
     ++evictions;
-    return best;
+    for (Slot& sl : slots)
+      if (sl.x == bx && sl.y == by && sl.w == w && sl.h == h &&
+          sl.key != key) {
+        sl.key = key;
+        sl.uploaded = false; sl.last_use = ++clock;
+        return &sl;
+      }
+    return nullptr;  // inalcancavel: split mantem o slot origem
   }
   void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
   bool empty() const { return slots.empty(); }

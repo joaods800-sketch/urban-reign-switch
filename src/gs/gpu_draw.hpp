@@ -130,6 +130,9 @@ struct GpuSegState {
   uint32_t fogcol = 0;
   Scissor scissor{0, 0, 0, 0};
   bool abe = false, fge = false;
+  // rt11: PABE/COLCLAMP por prim (eram so do batch = 1a prim:
+  // replay/blend de prim posterior usava o valor errado).
+  bool pabe = false, colclamp = true;
   bool atest = false;
   uint32_t atest_func = 1, atest_ref = 0;
   bool ztest = false, zwrite = false;
@@ -155,7 +158,8 @@ struct GpuSegState {
            fogcol == o.fogcol && scissor.x0 == o.scissor.x0 &&
            scissor.y0 == o.scissor.y0 && scissor.x1 == o.scissor.x1 &&
            scissor.y1 == o.scissor.y1 && abe == o.abe &&
-           fge == o.fge && atest == o.atest &&
+           fge == o.fge && pabe == o.pabe &&
+           colclamp == o.colclamp && atest == o.atest &&
            atest_func == o.atest_func && atest_ref == o.atest_ref &&
            ztest == o.ztest && zwrite == o.zwrite &&
            zfunc == o.zfunc && tex_tfx == o.tex_tfx &&
@@ -571,32 +575,46 @@ struct GpuResidentState {
   int64_t subtract_write_pages(
       const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
     if (!key_valid) return 0;
+    // rt11: ranges podem cruzar a pagina 511 (wrap VRAM) e a base
+    // do epoch tambem: pagina fisica = &511. Conjunto de paginas
+    // escritas (512) e subtracao por celula de pagina do epoch --
+    // o offset linear lo-base quebrava no wrap (valid stale ->
+    // seed pulado sobre pixel escrito pela CPU).
+    bool written[512] = {};
+    bool any = false;
+    for (const auto& rg : ranges) {
+      if (rg.second <= rg.first) continue;
+      const uint32_t n = std::min<uint32_t>(rg.second - rg.first, 512u);
+      for (uint32_t i = 0; i < n; ++i) {
+        written[(rg.first + i) & 511u] = true;
+        any = true;
+      }
+    }
+    if (!any) return 0;
     int64_t px = 0;
     const uint32_t w = std::max<uint32_t>(1, fbw);
     auto sub = [&](std::vector<GpuRect>& valid, bool& approx,
                    uint32_t base, uint32_t psm) {
+      if (valid.empty()) return;
       const int32_t ph = (psm == 0x02u || psm == 0x0Au ||
                           psm == 0x32u || psm == 0x3Au) ? 64 : 32;
-      for (const auto& rg : ranges) {
-        if (rg.second <= base) continue;
-        const uint32_t lo = std::max(rg.first, base) - base;
-        const uint32_t hi = rg.second - base;
-        if (hi <= lo || lo >= w * 64u) continue;
-        // Intervalo de paginas pode cruzar linhas: subtrai por
-        // linha de paginas (retangulo exato por trecho).
-        for (uint32_t p = lo; p < hi;) {
-          const uint32_t row = p / w, col = p % w;
-          const uint32_t take = std::min(hi - p, w - col);
-          const GpuRect cut{int32_t(col * 64u), int32_t(row) * ph,
-                            int32_t((col + take) * 64u),
-                            int32_t(row + 1) * ph};
+      const GpuRect u = gpu_rects_union(valid);
+      const int32_t c0 = std::max(0, u.x0) >> 6;
+      const int32_t c1 = (std::max(1, u.x1) - 1) >> 6;
+      const int32_t r0 = std::max(0, u.y0) / ph;
+      const int32_t r1 = (std::max(1, u.y1) - 1) / ph;
+      for (int32_t row = r0; row <= r1; ++row)
+        for (int32_t col = c0; col <= c1; ++col) {
+          const uint32_t pg =
+              (base + uint32_t(row) * w + uint32_t(col)) & 511u;
+          if (!written[pg]) continue;
+          const GpuRect cut{col * 64, row * ph, (col + 1) * 64,
+                            (row + 1) * ph};
           const int64_t before = gpu_rects_area(valid);
           gpu_rects_subtract(valid, cut);
           px += before - gpu_rects_area(valid);
-          p += take;
-          if (row >= 64u) break;
+          if (valid.empty()) break;
         }
-      }
       if (valid.empty()) approx = false;
     };
     sub(color_valid_rects, color_valid_approx, fbp, frame_psm);

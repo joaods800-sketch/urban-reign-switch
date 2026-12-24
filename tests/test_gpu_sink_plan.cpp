@@ -197,6 +197,7 @@ static void test_fog_and_validate() {
   // Log z1hu: atlas combate T4 512x1024 recusava TexTooBig.
   q = p; q.texture.present = true; q.texture.tex0.tw = 9;   // 512
   q.texture.tex0.th = 10; q.texture.tex0.psm = sw::PSMT4;   // 1024
+  q.texture.tex0.tbw = 8;  // rt11: tbw par (stride exato)
   CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
   q.texture.tex0.tw = 10;  // 1024x1024: teto GS inteiro
   CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);
@@ -619,7 +620,9 @@ static void test_rt9_pure() {
   CHECK(ch.ok && !ch.disp_is_z && ch.cand == -1 && ch.fbp == 0);
   ch = gpu_direct_choose(140, 10, sw::PSMCT16S, 210, 210,
                          frame0, frame0);
-  CHECK(ch.ok && ch.cand == -1 && ch.fbp == 140);  // HUD legit
+  // rt11: disp140/CT16S com FRAME0 vivo apresenta FRAME, nunca
+  // o alias 140 (era o lixo do log 77lx).
+  CHECK(ch.ok && ch.cand == 0 && ch.fbp == 0);
   ch = gpu_direct_choose(0, 10, sw::PSMT8, 140, 140,
                          frame210, frame210);
   CHECK(!ch.ok && !ch.disp_is_z);
@@ -653,8 +656,11 @@ static void test_rt9_pure() {
   CHECK(sl != nullptr && !sl->uploaded && at.evictions == 1);
   CHECK(at.find(2) == nullptr && at.find(1) != nullptr &&
         at.find(3) != nullptr);
+  // rt11: split deixou free slots: evict protegido ainda acha
+  // area livre (antes: nullptr -> reset do atlas).
   sl = at.alloc_evict(4, 512, 512, std::vector<uint64_t>{1, 3});
-  CHECK(sl == nullptr);  // tudo protegido: reset e do sink
+  CHECK(sl != nullptr && at.find(1) != nullptr &&
+        at.find(3) != nullptr);
   std::printf("rt9_pure: direct z-alias/CT24, paginas exatas, "
               "atlas LRU OK\n");
 }
@@ -680,13 +686,14 @@ static void test_rt10_pure() {
     strips.push_back(GpuRect{i * 64, 0, i * 64 + 64, 32});
   const auto co = gpu_rects_coalesce(strips);
   CHECK(co.size() == 1u && co[0].area() == 640 * 32);
-  // Atlas evict nao encolhe slot (pegada preservada p/ reuso).
+  // Atlas evict rt11: split do resto (rt10 mantinha pegada).
   GpuTexAtlas at;
   CHECK(at.alloc(1, 1024, 1024) != nullptr);
   CHECK(at.alloc(2, 1024, 1024) != nullptr);
   CHECK(at.find(1) != nullptr);
   auto* sl = at.alloc_evict(3, 512, 512, std::vector<uint64_t>{});
-  CHECK(sl != nullptr && sl->w == 1024 && sl->h == 1024);
+  CHECK(sl != nullptr && sl->w == 512 && sl->h == 512);
+  CHECK(at.splits >= 1u);
   // Lista de rects: max/clear_valid (teto do sink).
   GpuResidentState rt;
   rt.begin_epoch(0, 10, 140, 0x30, 0);
@@ -765,6 +772,157 @@ static void test_rt10_pure() {
               "encolher, teto listas, fragmentado exato OK\n");
 }
 
+static void test_rt11_pure() {
+  // 1 seed_color ztest!=ALWAYS sprite/full-cover.
+  {
+    GpuDrawPlan p; p.sprite_quads = true;
+    p.ztest = true; p.zfunc = 2; p.abe = false; p.fbmsk = 0;
+    CHECK(gpu_plan_seed_color_needed(p, 0, 0, 640, 448));
+    p.zfunc = 1; CHECK(!gpu_plan_seed_color_needed(p, 0, 0, 640, 448));
+    p.sprite_quads = false; p.zfunc = 3;
+    p.tri_segs.push_back(GpuSegState{});
+    p.tri_segs[0].ztest = true; p.tri_segs[0].zfunc = 3;
+    CHECK(gpu_plan_seed_color_needed(p, 0, 0, 640, 448));
+  }
+  // 4 Z satura.
+  CHECK(gpu_z_saturate(0x1FFFFFFu) == 0xFFFFFFu);
+  CHECK(gpu_z_saturate(0x123456u) == 0x123456u);
+  // 5 footprint spill tbp0%32: T8 tbp0=33 (pagina 1 + 64 palavras)
+  // crop 128x64 tbw=2: celula logica vaza p/ pagina 2.
+  {
+    GpuTextureUpload t; t.present = true;
+    t.tex0.tbp0 = 33; t.tex0.tbw = 2; t.tex0.psm = 0x13;
+    t.tex0.tw = 7; t.tex0.th = 6;
+    std::vector<uint32_t> pg;
+    gpu_tex_footprint_page_list(t, pg);
+    bool has1 = false, has2 = false;
+    for (uint32_t x : pg) { has1 |= x == 1u; has2 |= x == 2u; }
+    CHECK(has1 && has2);
+    uint32_t lo, hi; gpu_tex_footprint_pages(t, lo, hi);
+    CHECK(lo == 1u && hi >= 3u);
+    // TBW impar T8 validate recusa (fora da pagina unica).
+    GpuDrawPlan p;
+    gpu_sprite_quad(p, 0, 0, 64, 64, 0, 0, 64, 64, 0xFFFFFFFFu, 0);
+    p.zpsm = 0x31; p.texture = t; p.texture.tex0.tbw = 3;
+    p.texture.tex0.th = 7;  // 128 alto: usa stride
+    CHECK(gpu_plan_validate(p) == GpuSinkRefusal::TexPsm);
+    p.texture.tex0.tbw = 1;
+    CHECK(gpu_plan_validate(p) == GpuSinkRefusal::TexPsm);
+  }
+  // 7 split wrap + ordem materialize.
+  {
+    auto sp = gpu_split_page_ranges({{500u, 520u}, {10u, 12u}});
+    CHECK(sp.size() == 3u);
+    CHECK(gpu_page_in_ranges(511u, sp));
+    CHECK(gpu_page_in_ranges(7u, sp));
+    CHECK(!gpu_page_in_ranges(100u, sp));
+    int f, sec;
+    gpu_materialize_order(5, 3, 2, f, sec);
+    CHECK(f == 1 && sec == 0);
+    gpu_materialize_order(3, 5, 2, f, sec);
+    CHECK(f == 0 && sec == 1);
+    gpu_materialize_order(0, 5, 2, f, sec);
+    CHECK(f == 1 && sec == 0);
+    gpu_materialize_order(0, 0, 2, f, sec);
+    CHECK(f == 0 && sec == 1);
+  }
+  // 10 blend C>128 exposicao (0x44 As, FIX 200, FIX 100 nao).
+  CHECK(gpu_blend_c_over_128(gpu_blend_state(alpha_reg(0,1,0,1,0))));
+  CHECK(gpu_blend_c_over_128(gpu_blend_state(alpha_reg(0,1,2,1,200))));
+  CHECK(!gpu_blend_c_over_128(gpu_blend_state(alpha_reg(0,1,2,1,100))));
+  // Direct rt11: disp140/CT16S zbp210 FRAME0/CT24 -> cand FRAME.
+  {
+    auto ch = gpu_direct_choose(140, 10, 0x0A, 210, 210,
+        GpuDirectCand{0, 10, 0x01}, GpuDirectCand{140, 10, 0x0A},
+        GpuDirectCand{0, 10, 0});
+    CHECK(ch.ok && ch.fbp == 0u && ch.psm == 0x01u);
+    // FRAME ctx = proprio alias 140, zbp140: c2 fixo 0/CT32.
+    ch = gpu_direct_choose(140, 10, 0x0A, 140, 140,
+        GpuDirectCand{140, 10, 0x0A}, GpuDirectCand{140, 10, 0x0A},
+        GpuDirectCand{0, 10, 0});
+    CHECK(ch.ok && ch.cand == 2 && ch.fbp == 0u && ch.psm == 0u);
+    // Sem c2: fallback contado, nunca 140.
+    ch = gpu_direct_choose(140, 10, 0x0A, 140, 140,
+        GpuDirectCand{140, 10, 0x0A}, GpuDirectCand{140, 10, 0x0A});
+    CHECK(!ch.ok && ch.disp_is_z);
+  }
+  // 2 scissor uniao + 3 pabe por segmento + 6 textura antes
+  // ClampMode + 9 crop margem.
+  {
+    GpuTriBatch b = batch_base(3);
+    b.st.tme = true; b.st.tex_psm = 0x00; b.st.tex_tbp0 = 3200;
+    b.st.tex_tbw = 4; b.st.tex_tw = 8; b.st.tex_th = 8;  // 256x256
+    b.st.tex_tfx = 1; b.st.tex_tcc = true;
+    b.st.abe = true; b.st.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
+    b.st.pabe = false; b.st.colclamp = true;
+    GpuVertex v0 = gpu_vertex_uv(Vertex{0,0,Rgba8{128,128,128,255},7}, 64<<16, 0, 100);
+    GpuVertex v1 = gpu_vertex_uv(Vertex{1024,0,Rgba8{128,128,128,255},7}, 127<<16, 0, 100);
+    GpuVertex v2 = gpu_vertex_uv(Vertex{0,1024,Rgba8{128,128,128,255},7}, 64<<16, 64<<16, 100);
+    b.tris.push_back({v0, v1, v2});
+    b.tris.push_back({v0, v1, v2});
+    GpuSegState g0, g1;
+    g0.scissor = Scissor{0, 0, 100, 100};
+    g1.scissor = Scissor{50, 50, 640, 448};
+    g0.abe = g1.abe = true;
+    g0.alpha_reg = g1.alpha_reg = b.st.alpha_reg;
+    g0.pabe = false; g1.pabe = true;  // so 2o prim pabe
+    g0.ztest = g1.ztest = true; g0.zfunc = g1.zfunc = 2;
+    b.tri_segs = {g0, g1};
+    GpuDrawPlan p;
+    // pabe no 2o segmento recusa (antes: st.pabe=false aceitava).
+    CHECK(gpu_plan_from_batch_gated(b, p) ==
+          GpuSinkRefusal::BlendReal);
+    b.tri_segs[1].pabe = false;
+    CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+    CHECK(p.scissor.x0 == 0 && p.scissor.y0 == 0 &&
+          p.scissor.x1 == 640 && p.scissor.y1 == 448);
+    // Crop margem: UV 64..127 -> margem 63..128 quantiza x=0.
+    CHECK(p.texture.crop_x == 0);
+    // ClampMode recusa com textura/crop preenchidos.
+    b.st.clamp_reg = 3u | (15u << 4) | (300u << 14);
+    b.tri_segs[0].clamp_reg = b.tri_segs[1].clamp_reg =
+        b.st.clamp_reg;
+    CHECK(gpu_plan_from_batch_gated(b, p) ==
+          GpuSinkRefusal::ClampMode);
+    CHECK(p.texture.present && p.texture.tex0.tbp0 == 3200);
+  }
+  // 8 atlas split/reuse: free slot reusado sem shelf nova.
+  {
+    GpuTexAtlas at;
+    CHECK(at.alloc(1, 1024, 1024) != nullptr);
+    CHECK(at.alloc(2, 1024, 1024) != nullptr);
+    CHECK(at.find(1) != nullptr);
+    auto* sl = at.alloc_evict(3, 512, 512, std::vector<uint64_t>{});
+    CHECK(sl != nullptr && sl->w == 512);
+    const int sx = at.shelf_x, sy = at.shelf_y;
+    auto* free_sl = at.alloc(4, 512, 512);
+    CHECK(free_sl != nullptr);
+    CHECK(at.shelf_x == sx && at.shelf_y == sy);  // veio do split
+    CHECK(at.find(4) != nullptr);
+    CHECK(at.find(0) == nullptr);
+  }
+  // subtract wrap: valid em pagina 500.. , escrita cruzando 511.
+  {
+    GpuResidentState rt;
+    rt.begin_epoch(500, 10, 210, 0x01, 0x31);
+    rt.note_draw(GpuRect{0, 0, 640, 448}, true, true);
+    rt.after_materialize(true);
+    auto area = [&] {
+      int64_t a = 0;
+      for (const GpuRect& r : rt.color_valid_rects) a += r.area();
+      return a;
+    };
+    const int64_t before = area();
+    CHECK(before > 0);
+    rt.subtract_write_pages({{510u, 520u}});
+    CHECK(area() < before);
+  }
+  std::printf("rt11_pure: seed_z scissor pabe-seg spill tbw "
+              "wrap ordem atlas-split crop-margem direct blend "
+              "OK\n");
+}
+
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -793,6 +951,7 @@ int main() {
   test_rt8_pure();
   test_rt9_pure();
   test_rt10_pure();
+  test_rt11_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

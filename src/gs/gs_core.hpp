@@ -345,8 +345,12 @@ class GsCore {
   // Paginas [lo,hi) de um retangulo (x,y,w,h) num buffer psm/bw
   // (base em paginas). Geometria por PSM (B3: y>>5 p/ todo PSM
   // errava CT16/Z16 e o dsay do xfer sumia do range).
+  // rt11: base em BLOCOS de 64 palavras (fbp/zbp em paginas =
+  // *32; tbp0/dbp/sbp ja sao blocos). Base%32!=0 comeca no meio
+  // da pagina e vaza p/ a seguinte: intervalo pelo endereco de
+  // palavra real (pode passar de 512; sink parte no wrap).
   static std::pair<uint32_t, uint32_t> rect_pages(
-      uint32_t base_pages, uint32_t bw, uint32_t psm, int32_t x,
+      uint32_t base_blocks, uint32_t bw, uint32_t psm, int32_t x,
       int32_t y, int32_t w, int32_t h) {
     uint32_t page_w = 64, page_h = 32, stride = std::max(1u, bw);
     if (psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max(1u, bw >> 1); }
@@ -356,10 +360,14 @@ class GsCore {
     const int32_t x0 = std::max(0, x), y0 = std::max(0, y);
     const int32_t x1 = std::max(x0 + 1, x + w);
     const int32_t y1 = std::max(y0 + 1, y + h);
-    return {base_pages + uint32_t(y0) / page_h * stride +
-                uint32_t(x0) / page_w,
-            base_pages + uint32_t(y1 - 1) / page_h * stride +
-                uint32_t(x1 - 1) / page_w + 1u};
+    const uint32_t base_word = base_blocks * 64u;
+    const uint32_t first_cell =
+        uint32_t(y0) / page_h * stride + uint32_t(x0) / page_w;
+    const uint32_t last_cell =
+        uint32_t(y1 - 1) / page_h * stride +
+        uint32_t(x1 - 1) / page_w;
+    return {(base_word + first_cell * 2048u) / 2048u,
+            (base_word + (last_cell + 1u) * 2048u + 2047u) / 2048u};
   }
   // Prim CPU: touch so importa com batch pendente ou epoch dirty;
   // sem isso nao calcula nem aloca (rt5 alocava vector por prim
@@ -380,9 +388,9 @@ class GsCore {
     int32_t bx0, by0, bx1, by1;
     prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
     const uint32_t fbw = std::max<uint32_t>(1, fbw_[c]);
-    write_out.push_back(rect_pages(fbp_[c], fbw, psm_[c], bx0, by0,
+    write_out.push_back(rect_pages(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
                                    bx1 - bx0, by1 - by0));
-    write_out.push_back(rect_pages(zbp_[c], fbw, zpsm_[c], bx0, by0,
+    write_out.push_back(rect_pages(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
                                    bx1 - bx0, by1 - by0));
     if ((prim_ >> 4) & 1u) {  // footprint amostrado (leitura)
       int u_lo = vq_[0].u16 >> 16, u_hi = u_lo;
@@ -403,7 +411,7 @@ class GsCore {
                        int((clamp_[c] >> 34) & 0x3FFu),
                        int(tex0_[c].height()), sv_lo, sv_hi);
       read_out.push_back(rect_pages(
-          tex0_[c].tbp0 / 32u, std::max<uint16_t>(1, tex0_[c].tbw),
+          tex0_[c].tbp0, std::max<uint16_t>(1, tex0_[c].tbw),
           tex0_[c].psm, su_lo, sv_lo, su_hi - su_lo, sv_hi - sv_lo));
     }
   }
@@ -936,13 +944,13 @@ class GsCore {
       const int32_t rrh = int32_t((trxreg_ >> 32) & 0xFFFu);
       std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
       if (dir == 0 || dir == 2)
-        wr.push_back(rect_pages(dbp / 32u, dbw, dpsm, dsax, dsay,
+        wr.push_back(rect_pages(dbp, dbw, dpsm, dsax, dsay,
                                 rrw, rrh));
       if (dir == 2)
-        rd.push_back(rect_pages(sbp / 32u, sbw, spsm, ssax, ssay,
+        rd.push_back(rect_pages(sbp, sbw, spsm, ssax, ssay,
                                 rrw, rrh));
       if (dir == 1)  // LOCAL->HOST: leitura do src
-        rd.push_back(rect_pages(sbp / 32u, sbw, spsm, ssax, ssay,
+        rd.push_back(rect_pages(sbp, sbw, spsm, ssax, ssay,
                                 rrw, rrh));
       flush_gpu_batch_touch2(GpuFlushReason::Xfer, wr, rd);
     }
@@ -1374,11 +1382,27 @@ class GsCore {
       // as duas (feedback_whole_only = superestimativa).
       const uint32_t fb1 = fbp_[c] + s.fbw * 16u;
       const uint32_t z1 = zbp_[c] + s.fbw * 16u;
-      const uint32_t whole0 = tex0_[c].tbp0 / 32u;
+      // rt11: spill tbp0%32 + wrap 511 (intervalos modulo VRAM).
+      auto overlap_wrap = [](uint32_t a0, uint32_t a1, uint32_t b0,
+                             uint32_t b1) {
+        if (a1 - a0 >= 512u || b1 - b0 >= 512u) return true;
+        for (int sh = -512; sh <= 512; sh += 512) {
+          const int64_t bb0 = int64_t(b0) + sh;
+          const int64_t bb1 = int64_t(b1) + sh;
+          if (int64_t(a0) < bb1 && bb0 < int64_t(a1)) return true;
+        }
+        return false;
+      };
+      const uint32_t whole_word = uint32_t(tex0_[c].tbp0) * 64u;
+      const uint32_t whole0 = whole_word / 2048u;
       const uint32_t whole_rows = (tex0_[c].height() + 31u) / 32u;
-      const uint32_t whole1 = whole0 + s.tex_tbw * whole_rows + 1u;
-      s.tex_fb_overlap_whole = (whole0 < fb1 && fbp_[c] < whole1) ||
-                               (whole0 < z1 && zbp_[c] < whole1);
+      const uint32_t whole1 =
+          (whole_word +
+           (uint32_t(s.tex_tbw) * whole_rows + 1u) * 2048u + 2047u) /
+          2048u;
+      s.tex_fb_overlap_whole =
+          overlap_wrap(whole0, whole1, fbp_[c], fb1) ||
+          overlap_wrap(whole0, whole1, zbp_[c], z1);
       int u_lo = vq_[0].u16 >> 16, u_hi = u_lo;
       int v_lo = vq_[0].v16 >> 16, v_hi = v_lo;
       for (int i = 1; i < nv; ++i) {
@@ -1406,15 +1430,19 @@ class GsCore {
       if (stride == 0 || su_hi <= su_lo || sv_hi <= sv_lo) {
         s.tex_fb_overlap = s.tex_fb_overlap_whole;  // sem prova: conservador
       } else {
-        const uint32_t src0 = whole0 +
+        const uint32_t first_cell =
             uint32_t(std::max(0, sv_lo) / int(page_h)) * stride +
             uint32_t(std::max(0, su_lo) / int(page_w));
-        const uint32_t src1 = whole0 +
+        const uint32_t last_cell =
             uint32_t(std::max(0, sv_hi - 1) / int(page_h)) * stride +
-            uint32_t(std::max(0, su_hi - 1) / int(page_w)) + 1u;
-        s.tex_fb_overlap = src1 > 512u ||
-            (src0 < fb1 && fbp_[c] < src1) ||
-            (src0 < z1 && zbp_[c] < src1);
+            uint32_t(std::max(0, su_hi - 1) / int(page_w));
+        const uint32_t src0 =
+            (whole_word + first_cell * 2048u) / 2048u;
+        const uint32_t src1 =
+            (whole_word + (last_cell + 1u) * 2048u + 2047u) / 2048u;
+        s.tex_fb_overlap =
+            overlap_wrap(src0, src1, fbp_[c], fb1) ||
+            overlap_wrap(src0, src1, zbp_[c], z1);
       }
     }
     return s;
@@ -1503,6 +1531,7 @@ class GsCore {
     g.fogcol = fogcol_; g.scissor = scissor(c);
     g.abe = ((prim_ >> 6) & 1u) != 0;
     g.fge = ((prim_ >> 5) & 1u) != 0;
+    g.pabe = pabe_; g.colclamp = colclamp_;  // rt11 por prim
     const AlphaTestConfig at = decode_alpha_test(test_[c]);
     g.atest = at.enabled;
     g.atest_func = uint32_t(at.func); g.atest_ref = at.ref;
@@ -2334,7 +2363,7 @@ class GsCore {
                           uint32_t(std::max(0, rx0) >> 6);
     const uint32_t dst1 = fbp_[c] + uint32_t(std::max(0, ry1 - 1) >> 5) * fbw +
                           uint32_t(std::max(0, rx1 - 1) >> 6) + 1u;
-    if (src1 > 512u || dst1 > 512u) return -1;
+    if (src1 + ((tex0_[c].tbp0 % 32u) ? 1u : 0u) > 512u || dst1 > 512u) return -1;  // rt11 spill
     if (src0 < dst1 && dst0 < src1) return -1;
     return px;
   }
@@ -3741,6 +3770,7 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
         tex0_[c].tcc = g.tex_tcc;
         prim_ = (prim_ & ~((1u << 5) | (1u << 6))) |
                 (g.fge ? (1u << 5) : 0u) | (g.abe ? (1u << 6) : 0u);
+        pabe_ = g.pabe; colclamp_ = g.colclamp;  // rt11
       }
       ++tri_i;
       Vertex vs[3];
@@ -3771,6 +3801,7 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
         tex0_[c].tcc = g.tex_tcc;
         prim_ = (prim_ & ~((1u << 5) | (1u << 6))) |
                 (g.fge ? (1u << 5) : 0u) | (g.abe ? (1u << 6) : 0u);
+        pabe_ = g.pabe; colclamp_ = g.colclamp;  // rt11
       }
       ++spr_i;
       for (int i = 0; i < 2; ++i) {

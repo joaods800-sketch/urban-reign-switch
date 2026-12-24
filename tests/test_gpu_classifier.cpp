@@ -66,6 +66,15 @@ static void test_classifier() {
   }
   flip([](GpuPrimState& s) { s.prim |= 1u << 6; s.alpha_reg = 0x54; },
        kRejBlendEq);  // C=DstAlpha sem forma dual
+  {  // rt11: T4/T8 tbw impar/<2 -> CPU (stride truncado)
+    GpuPrimState s = tex_tri_state(); s.tex_tbw = 3; s.tex_th = 8;
+    GpuDecision dd = gpu_classify(s);
+    CHECK(!dd.eligible && (dd.reject & kRejTexFormat) != 0);
+    s.tex_tbw = 1;
+    CHECK(!gpu_classify(s).eligible);
+    s.tex_tbw = 2;
+    CHECK(gpu_classify(s).eligible);
+  }
   // rt8 estados gratis (CPU ignora / dual-pass / byte-mask):
   // elegivel, bit segue contado no survey.
   auto soft = [&](auto fn, uint32_t bit) {

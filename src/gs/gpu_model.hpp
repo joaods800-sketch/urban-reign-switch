@@ -151,7 +151,8 @@ class GpuModelSink final : public GpuDrawSink {
       GpuSegState g;
       g.clamp_reg = b.st.clamp_reg; g.alpha_reg = b.st.alpha_reg;
       g.test_reg = b.st.test_reg; g.scissor = b.scissor;
-      g.abe = b.st.abe; g.atest = b.st.atest;
+      g.abe = b.st.abe; g.pabe = b.st.pabe;
+      g.colclamp = b.st.colclamp; g.atest = b.st.atest;
       g.atest_func = b.st.atest_func; g.atest_ref = b.st.atest_ref;
       g.ztest = b.ztest; g.zwrite = b.zwrite; g.zfunc = b.zfunc;
       g.tex_tfx = b.st.tex_tfx; g.tex_tcc = b.st.tex_tcc;
@@ -167,8 +168,8 @@ class GpuModelSink final : public GpuDrawSink {
             (g.test_reg >> 12) & 3u);  // dual-pass no sink (rt8)
       }
       return GsPixelPipe<DirtySink, OffsetDepth>{
-          sink, dep, atest, g.abe, g.alpha_reg, b.st.pabe,
-          b.st.colclamp, g.ztest, g.zwrite,
+          sink, dep, atest, g.abe, g.alpha_reg, g.pabe,
+          g.colclamp, g.ztest, g.zwrite,
           static_cast<DepthFunc>(g.zfunc & 3u), b.st.fbmsk,
           zmax_for_zpsm(b.zpsm)};
     };

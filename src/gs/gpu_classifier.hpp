@@ -262,6 +262,14 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
           s.tex_psm != kGpuPsmT8H && s.tex_psm != kGpuPsmT4Hl &&
           s.tex_psm != kGpuPsmT4Hh)
         r |= kRejTexFormat;
+      // rt11: T8/T4 tbw impar/<2 trunca stride (tbw>>1): footprint
+      // nao prova paginas do decode. CPU direto, sem ciclo sink.
+      if ((s.tex_psm == kGpuPsmT8 || s.tex_psm == kGpuPsmT4) &&
+          (s.tex_tbw < 2u || (s.tex_tbw & 1u)) &&
+          !((1 << int(s.tex_tw & 15u)) <= 128 &&
+            (1 << int(s.tex_th & 15u)) <=
+                (s.tex_psm == kGpuPsmT8 ? 64 : 128)))
+        r |= kRejTexFormat;
     }
   }
   // Blend real entra (T3 tri, T2 sprite) quando a equacao tem
