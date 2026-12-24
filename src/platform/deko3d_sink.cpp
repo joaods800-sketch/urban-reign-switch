@@ -734,7 +734,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt9_fbexact_skip=%llu rt9_atlas_evict=%llu "
       "rt10_maxsegs=%llu rt10_maxstrips=%llu rt10_maxtex=%llu "
       "rt10_maxchunk=%llu rt10_maxdirty=%llu rt10_maxvalid=%llu "
-      "rt10_listmat=%llu rt10_evictprot=%llu",
+      "rt10_listmat=%llu rt10_evictprot=%llu "
+      "rt10b_dchunks=%llu rt10b_prechunks=%llu rt10b_maxcmd=%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -826,7 +827,10 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.max_dirty_rects,
       (unsigned long long)s.max_valid_rects,
       (unsigned long long)s.rect_list_materializes,
-      (unsigned long long)s.evict_protected_recent);
+      (unsigned long long)s.evict_protected_recent,
+      (unsigned long long)s.direct_seed_chunks,
+      (unsigned long long)s.seed_pre_chunks,
+      (unsigned long long)s.max_cmd_bytes_est);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1431,19 +1435,12 @@ bool Deko3dSink::Impl::flush_aggregate() {
       for (const GpuRect& r : sg.subrects)
         if (color || sg.depth_ensured) gpu_rects_add(valid, r);
     }
-    // rt10: coalesce exato + teto de contagem. Acima de 1024
-    // strips, seed = uniao(need) - uniao(valid0): area extra e
-    // gap nao-valido (VRAM autoridade; dirty esta dentro de
-    // valid) e copies vem antes de todos os draws, entao draw
-    // anterior redesenha por cima e blend le valid preservado.
-    strips = gpu_rects_coalesce(std::move(strips));
-    if (strips.size() > 1024) {
-      const GpuRect vu = gpu_rects_union(valid0);
-      strips = vu.empty()
-          ? std::vector<GpuRect>{need}
-          : gpu_rect_minus_list(need, std::vector<GpuRect>{vu});
-    }
-    return strips;
+    // rt10b: coalesce EXATO, sem fallback uniao (bloqueio
+    // GPT: uniao(need)-uniao(valid) semeia gaps validos/dirty
+    // com VRAM velha e/ou deixa gap sem seed). Fragmentado
+    // emite copies em chunks pre-submit por contagem+bytes.
+    (void)need;
+    return gpu_rects_coalesce(std::move(strips));
   };
   const std::vector<GpuRect> strips_color =
       seed_strips(pend_segs, true, rt_[active_].color_valid_rects);
@@ -1525,50 +1522,118 @@ bool Deko3dSink::Impl::flush_aggregate() {
     tex_off += uint32_t(e->pixels.size());
   }
 
-  DkCmdBuf cb = cmdbuf;
-  dkCmdBufClear(cb);
-  dkCmdBufAddMemory(cb, cmd_mem, slot * kCmdSlotBytes, kCmdSlotBytes);
   DkImageView color_view, depth_view, tex_view;
   dkImageViewDefaults(&color_view, &rt_color_[active_]);
   dkImageViewDefaults(&depth_view, &rt_depth_[active_]);
   dkImageViewDefaults(&tex_view, &tex_image);
-  auto copy_in = [&](const std::vector<GpuRect>& strips,
-                     const std::vector<uint32_t>& offs,
-                     uint32_t base_off, DkImageView* view) {
+  // rt10b: copies unificadas (seed cor/depth + atlas) com
+  // orcamento de bytes do cmdbuf. Se copies+draws estouram
+  // kGpuCmdBudgetBytes, copies saem em pre-submits chunkados
+  // (contagem+bytes, fence wait entre chunks: reuso seguro do
+  // cmd slot; staging fica no slot original) e o submit
+  // principal leva so draws. Nunca fallback uniao/gap.
+  struct CopyCmd { DkImageView* view; DkImageRect rect;
+                   DkGpuAddr buf; };
+  std::vector<CopyCmd> copies;
+  auto add_copies = [&](const std::vector<GpuRect>& strips,
+                        const std::vector<uint32_t>& offs,
+                        uint32_t base_off, DkImageView* view) {
     for (size_t i = 0; i < strips.size(); ++i) {
       const GpuRect r = strips[i];
-      const DkImageRect rect{uint32_t(r.x0), uint32_t(r.y0), 0,
-                             uint32_t(r.x1 - r.x0),
-                             uint32_t(r.y1 - r.y0), 1};
-      const DkCopyBuf buf{staging_gpu + base_off + offs[i] * 4, 0, 0};
-      dkCmdBufCopyBufferToImage(cb, &buf, view, &rect, 0);
+      copies.push_back(CopyCmd{view,
+          DkImageRect{uint32_t(r.x0), uint32_t(r.y0), 0,
+                      uint32_t(r.x1 - r.x0),
+                      uint32_t(r.y1 - r.y0), 1},
+          staging_gpu + base_off + offs[i] * 4});
     }
   };
-  // rt10: barreira ANTES das copies (auditoria: copy 2D de
-  // seed/atlas podia sobrescrever recurso ainda amostrado por
-  // draw anterior; a barreira pos-copy nao ordenava isso).
-  dkCmdBufBarrier(cb, DkBarrier_Full,
-                  DkInvalidateFlags_L2Cache |
-                      DkInvalidateFlags_Shader |
-                      DkInvalidateFlags_Image |
-                      DkInvalidateFlags_Descriptors |
-                      DkInvalidateFlags_Zcull);
-  copy_in(strips_color, color_strip_off, kOffColor, &color_view);
-  copy_in(strips_depth, depth_strip_off, kOffDepth, &depth_view);
-  for (const TexUp& up : tex_ups) {
-    const DkImageRect tex_rect{uint32_t(up.slot->x),
-                               uint32_t(up.slot->y), 0,
-                               uint32_t(up.w),
-                               uint32_t(up.h), 1};
-    const DkCopyBuf tex_buf{staging_gpu + kOffTex + up.off * 4, 0, 0};
-    dkCmdBufCopyBufferToImage(cb, &tex_buf, &tex_view, &tex_rect, 0);
+  add_copies(strips_color, color_strip_off, kOffColor, &color_view);
+  add_copies(strips_depth, depth_strip_off, kOffDepth, &depth_view);
+  for (const TexUp& up : tex_ups)
+    copies.push_back(CopyCmd{&tex_view,
+        DkImageRect{uint32_t(up.slot->x), uint32_t(up.slot->y), 0,
+                    uint32_t(up.w), uint32_t(up.h), 1},
+        staging_gpu + kOffTex + up.off * 4});
+  auto barrier_full = [](DkCmdBuf cb) {
+    dkCmdBufBarrier(cb, DkBarrier_Full,
+                    DkInvalidateFlags_L2Cache |
+                        DkInvalidateFlags_Shader |
+                        DkInvalidateFlags_Image |
+                        DkInvalidateFlags_Descriptors |
+                        DkInvalidateFlags_Zcull);
+  };
+  auto emit_copies = [&](DkCmdBuf cb, size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) {
+      const DkCopyBuf buf{copies[i].buf, 0, 0};
+      dkCmdBufCopyBufferToImage(cb, &buf, copies[i].view,
+                                &copies[i].rect, 0);
+    }
+  };
+  const uint32_t est_total = gpu_cmd_estimate_bytes(
+      copies.size(), pend_segs.size());
+  size_t copies_in_main = copies.size();
+  bool sync_after_main = false;
+  if (est_total > kGpuCmdBudgetBytes) {
+    size_t b = 0;
+    while (b < copies.size()) {
+      const size_t e = gpu_cmd_rect_chunk_end(
+          copies.size(), b, kChunkMaxRects, kGpuCmdBudgetBytes);
+      const uint32_t cslot = uint32_t(seq % 3);
+      if (seq >= 3 && !wait_fence(cslot)) {
+        kill("deko3d sink fence timeout (seed pre-chunk)");
+        return false;
+      }
+      DkCmdBuf pcb = cmdbuf;
+      dkCmdBufClear(pcb);
+      dkCmdBufAddMemory(pcb, cmd_mem, cslot * kCmdSlotBytes,
+                        kCmdSlotBytes);
+      barrier_full(pcb);  // antes das copies (auditoria rt10)
+      emit_copies(pcb, b, e);
+      barrier_full(pcb);
+      const DkCmdList plist = dkCmdBufFinishList(pcb);
+      {
+        std::unique_lock<std::mutex> lock;
+        if (!own_queue_created && submit_mutex)
+          lock = std::unique_lock<std::mutex>(*submit_mutex);
+        dkQueueSubmitCommands(queue, plist);
+        dkQueueSignalFence(queue, &fences[cslot], true);
+        fence_used[cslot] = true;
+        dkQueueFlush(queue);
+      }
+      ++seq;
+      ++stats.seed_pre_chunks;
+      stats.max_rects_chunk = std::max<uint64_t>(
+          stats.max_rects_chunk, e - b);
+      stats.max_cmd_bytes_est = std::max<uint64_t>(
+          stats.max_cmd_bytes_est,
+          gpu_cmd_estimate_bytes(e - b, 0));
+      if (!wait_fence(cslot)) {
+        kill("deko3d sink fence timeout (seed pre-chunk done)");
+        return false;
+      }
+      b = e;
+    }
+    copies_in_main = 0;
+    // seq avancou nos pre-chunks: staging[slot] nao e mais o
+    // slot do fence principal; espera o draw terminar p/ nao
+    // reciclar staging ainda lido (caminho raro fragmentado).
+    sync_after_main = true;
   }
-  // Copy 2D -> draw: barreira cheia + invalidate (padrao card).
-  dkCmdBufBarrier(cb, DkBarrier_Full,
-                  DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
-                      DkInvalidateFlags_Image |
-                      DkInvalidateFlags_Descriptors |
-                      DkInvalidateFlags_Zcull);
+  const uint32_t main_slot = uint32_t(seq % 3);
+  if (seq >= 3 && main_slot != slot && !wait_fence(main_slot)) {
+    kill("deko3d sink fence timeout (main slot)");
+    return false;
+  }
+  stats.max_cmd_bytes_est = std::max<uint64_t>(
+      stats.max_cmd_bytes_est,
+      gpu_cmd_estimate_bytes(copies_in_main, pend_segs.size()));
+  DkCmdBuf cb = cmdbuf;
+  dkCmdBufClear(cb);
+  dkCmdBufAddMemory(cb, cmd_mem, main_slot * kCmdSlotBytes,
+                    kCmdSlotBytes);
+  barrier_full(cb);
+  emit_copies(cb, 0, copies_in_main);
+  barrier_full(cb);
   bool any_depth = false;
   for (const Seg& s : pend_segs) any_depth |= s.use_z || s.zwrite;
   // Depth so anexa se algum draw usa (suspeito do hang gpu5).
@@ -1645,11 +1710,15 @@ bool Deko3dSink::Impl::flush_aggregate() {
     if (!own_queue_created && submit_mutex)
       lock = std::unique_lock<std::mutex>(*submit_mutex);
     dkQueueSubmitCommands(queue, list);
-    dkQueueSignalFence(queue, &fences[slot], true);
-    fence_used[slot] = true;
+    dkQueueSignalFence(queue, &fences[main_slot], true);
+    fence_used[main_slot] = true;
     dkQueueFlush(queue);  // kickoff: licacao do log xull
   }
   ++seq;
+  if (sync_after_main && !wait_fence(main_slot)) {
+    kill("deko3d sink fence timeout (fragmented main)");
+    return false;
+  }
   ++stats.submits;
   ++stats.agg_flushes;
   stats.max_segs_submit =
@@ -2137,24 +2206,11 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
     std::vector<GpuRect> strips = gpu_rects_coalesce(
         gpu_rect_minus_list(GpuRect{0, 0, w, h},
                             rt.color_valid_rects));
-    // rt10: teto de comandos do seed direct (cmdbuf). Acima de
-    // 128 strips, seed = frame - uniao(valid) (<=4 rects; area
-    // extra e gap nao-valido, VRAM autoridade).
-    if (strips.size() > 128) {
-      const GpuRect vu = gpu_rects_union(rt.color_valid_rects);
-      strips = vu.empty()
-          ? std::vector<GpuRect>{GpuRect{0, 0, w, h}}
-          : gpu_rect_minus_list(GpuRect{0, 0, w, h},
-                                std::vector<GpuRect>{vu});
-    }
-    im.stats.max_rects_chunk = std::max<uint64_t>(
-        im.stats.max_rects_chunk, strips.size());
+    // rt10b (bloqueio GPT): >128 strips NAO vira
+    // frame-uniao(valid) -- gap dentro da uniao ficava com
+    // pixel velho do RT. Seed EXATO em chunks por
+    // contagem+bytes de cmd, um submit/fence por chunk.
     if (!strips.empty()) {
-      const uint32_t slot = uint32_t(im.seq % 3);
-      if (im.seq >= 3 && !im.wait_fence(slot)) {
-        im.kill("deko3d sink fence timeout (direct seed)");
-        return fallback();
-      }
       if (im.scratch.size() < size_t(kRegionBytes) / 4)
         im.scratch.resize(size_t(kRegionBytes) / 4);
       uint32_t* seed = im.scratch.data();
@@ -2169,61 +2225,79 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
             const uint32_t raw = sw::read_px(
                 vram_words, psm, rt.fbp * 32u, fbw2, uint32_t(x),
                 uint32_t(y));
-            // rt10: alfa FF no seed direct (scanout CPU forca
-            // FF; 0x80/0 sai translucido se o present compoe).
             seed[off++] = ((psm == sw::PSMCT16 ||
                             psm == sw::PSMCT16S)
                                ? expand16(raw, Texa{})
                                : raw) |
-                          0xFF000000u;
+                          0xFF000000u;  // alfa FF (rt10)
           }
       }
-      uint8_t* staging =
-          static_cast<uint8_t*>(dkMemBlockGetCpuAddr(im.staging[slot]));
-      const DkGpuAddr staging_gpu =
-          dkMemBlockGetGpuAddr(im.staging[slot]);
-      std::memcpy(staging + kOffColor, seed, off * 4);
       im.stats.seed_bytes += uint64_t(off) * 4;
-      DkCmdBuf cb = im.cmdbuf;
-      dkCmdBufClear(cb);
-      dkCmdBufAddMemory(cb, im.cmd_mem, slot * kCmdSlotBytes,
-                        kCmdSlotBytes);
       DkImageView color_view;
       dkImageViewDefaults(&color_view, &im.rt_color_[slot_i]);
-      dkCmdBufBarrier(cb, DkBarrier_Full,
-                      DkInvalidateFlags_L2Cache |
-                          DkInvalidateFlags_Shader |
-                          DkInvalidateFlags_Image |
-                          DkInvalidateFlags_Descriptors |
-                          DkInvalidateFlags_Zcull);
-      for (size_t i = 0; i < strips.size(); ++i) {
-        const GpuRect r = strips[i];
-        const DkImageRect rect{uint32_t(r.x0), uint32_t(r.y0), 0,
-                               uint32_t(r.x1 - r.x0),
-                               uint32_t(r.y1 - r.y0), 1};
-        const DkCopyBuf buf{staging_gpu + kOffColor + offs[i] * 4,
-                            0, 0};
-        dkCmdBufCopyBufferToImage(cb, &buf, &color_view, &rect, 0);
+      size_t b = 0;
+      while (b < strips.size()) {
+        const size_t e = gpu_cmd_rect_chunk_end(
+            strips.size(), b, kChunkMaxRects, kGpuCmdBudgetBytes);
+        const uint32_t slot = uint32_t(im.seq % 3);
+        if (im.seq >= 3 && !im.wait_fence(slot)) {
+          im.kill("deko3d sink fence timeout (direct seed)");
+          return fallback();
+        }
+        const uint32_t chunk_off = offs[b];
+        const uint32_t chunk_px =
+            (e < strips.size() ? offs[e] : off) - chunk_off;
+        uint8_t* staging = static_cast<uint8_t*>(
+            dkMemBlockGetCpuAddr(im.staging[slot]));
+        const DkGpuAddr staging_gpu =
+            dkMemBlockGetGpuAddr(im.staging[slot]);
+        std::memcpy(staging + kOffColor, seed + chunk_off,
+                    chunk_px * 4);
+        DkCmdBuf cb = im.cmdbuf;
+        dkCmdBufClear(cb);
+        dkCmdBufAddMemory(cb, im.cmd_mem, slot * kCmdSlotBytes,
+                          kCmdSlotBytes);
+        auto barrier_full = [](DkCmdBuf c) {
+          dkCmdBufBarrier(c, DkBarrier_Full,
+                          DkInvalidateFlags_L2Cache |
+                              DkInvalidateFlags_Shader |
+                              DkInvalidateFlags_Image |
+                              DkInvalidateFlags_Descriptors |
+                              DkInvalidateFlags_Zcull);
+        };
+        barrier_full(cb);
+        for (size_t i = b; i < e; ++i) {
+          const GpuRect r = strips[i];
+          const DkImageRect rect{uint32_t(r.x0), uint32_t(r.y0), 0,
+                                 uint32_t(r.x1 - r.x0),
+                                 uint32_t(r.y1 - r.y0), 1};
+          const DkCopyBuf buf{staging_gpu + kOffColor +
+                                  (offs[i] - chunk_off) * 4,
+                              0, 0};
+          dkCmdBufCopyBufferToImage(cb, &buf, &color_view, &rect, 0);
+        }
+        barrier_full(cb);
+        const DkCmdList list = dkCmdBufFinishList(cb);
+        {
+          std::unique_lock<std::mutex> lock;
+          if (!im.own_queue_created && im.submit_mutex)
+            lock = std::unique_lock<std::mutex>(*im.submit_mutex);
+          dkQueueSubmitCommands(im.queue, list);
+          dkQueueSignalFence(im.queue, &im.fences[slot], true);
+          im.fence_used[slot] = true;
+          dkQueueFlush(im.queue);
+        }
+        ++im.seq;
+        ++im.stats.direct_seed_chunks;
+        im.stats.max_rects_chunk = std::max<uint64_t>(
+            im.stats.max_rects_chunk, e - b);
+        im.stats.max_cmd_bytes_est = std::max<uint64_t>(
+            im.stats.max_cmd_bytes_est,
+            gpu_cmd_estimate_bytes(e - b, 0));
+        for (size_t i = b; i < e; ++i)
+          gpu_rects_add(rt.color_valid_rects, strips[i]);
+        b = e;
       }
-      dkCmdBufBarrier(cb, DkBarrier_Full,
-                      DkInvalidateFlags_L2Cache |
-                          DkInvalidateFlags_Shader |
-                          DkInvalidateFlags_Image |
-                          DkInvalidateFlags_Descriptors |
-                          DkInvalidateFlags_Zcull);
-      const DkCmdList list = dkCmdBufFinishList(cb);
-      {
-        std::unique_lock<std::mutex> lock;
-        if (!im.own_queue_created && im.submit_mutex)
-          lock = std::unique_lock<std::mutex>(*im.submit_mutex);
-        dkQueueSubmitCommands(im.queue, list);
-        dkQueueSignalFence(im.queue, &im.fences[slot], true);
-        im.fence_used[slot] = true;
-        dkQueueFlush(im.queue);
-      }
-      ++im.seq;
-      for (const GpuRect& r : strips)
-        gpu_rects_add(rt.color_valid_rects, r);
     }
   }
   if (im.seq > 0 && !im.wait_fence(uint32_t((im.seq - 1) % 3))) {

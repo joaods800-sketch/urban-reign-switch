@@ -10,7 +10,7 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt10, aguardando revisao; rt9 crashou)
+## Estado em 24/12/2026 (snapshot rt10b, aguardando revisao; rt9 crashou)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
@@ -27,7 +27,14 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   present=300 (ponto cego de 18,3s): submit 96,8% GPU, direct CT24=0
   (skip_incomplete=107), fbpartial=368/fbexact_skip=0, atlas evict=388 de
   tex_up=397, agregado 52 segs/submit, readback 712MB.
-- **rt10 (este snapshot, NÃO entregue nem liberada em revisão)**: tetos de
+- **rt10b (este snapshot, NÃO entregue nem liberada em revisão)**:
+  correcao do bloqueio GPT na rt10 — fallback >128 regioes NAO colapsa
+  p/ uniao (gap valid/dirty); minus_list exato sempre, seed direct e
+  copies do flush em chunks por contagem (128) E bytes estimados de
+  cmd (budget 192KB < slot 256KB), pre-submits fragmentados com fence,
+  telemetria rt10b_dchunks/prechunks/maxcmd, teste checkerboard
+  >128 valid com cobertura exata pixel a pixel. NRO 3dff3d4f.
+- **rt10 (snapshot anterior, bloqueada pelo GPT)**:  tetos de
   segurança do crash — cmdbuf 64KB→256KB, segs/submit 64→32, chunk de
   materialize por área E contagem (128 rects), seed/direct strips com
   coalesce exato + teto, subrects>32 colapsa forçando seed, listas

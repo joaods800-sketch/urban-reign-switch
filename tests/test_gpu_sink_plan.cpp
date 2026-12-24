@@ -719,8 +719,50 @@ static void test_rt10_pure() {
     CHECK(at2.alloc(2, 64, 64) == nullptr);
     CHECK(at2.shelf_x == sx && at2.shelf_y == sy);
   }
+  // rt10b fragmentado (bloqueio GPT): valid checkerboard
+  // 16x16 em 640x448 -> strips frame-valid >>128. Seed exato
+  // chunkado cobre frame-valid pixel a pixel, sem gap e sem
+  // tocar valid; cada chunk <=128 e bytes cmd <= budget.
+  {
+    std::vector<GpuRect> valid;
+    for (int y = 0; y < 448; y += 32)
+      for (int x = 0; x < 640; x += 32)
+        valid.push_back(GpuRect{x, y, x + 16, y + 16});
+    CHECK(valid.size() > 128u);
+    const auto strips = gpu_rects_coalesce(gpu_rect_minus_list(
+        GpuRect{0, 0, 640, 448}, valid));
+    CHECK(strips.size() > 128u);
+    std::vector<uint8_t> cover(640 * 448, 0);
+    for (const GpuRect& r : valid)
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) cover[y * 640 + x] = 1;
+    size_t b = 0; int chunks = 0;
+    while (b < strips.size()) {
+      const size_t e = gpu_cmd_rect_chunk_end(
+          strips.size(), b, 128, kGpuCmdBudgetBytes);
+      CHECK(e > b && e - b <= 128u);
+      CHECK(gpu_cmd_estimate_bytes(e - b, 0) <=
+            kGpuCmdBudgetBytes);
+      for (size_t i = b; i < e; ++i) {
+        const GpuRect& r = strips[i];
+        for (int y = r.y0; y < r.y1; ++y)
+          for (int x = r.x0; x < r.x1; ++x) {
+            CHECK(cover[y * 640 + x] == 0);  // nao toca valid
+            cover[y * 640 + x] = 2;
+          }
+      }
+      b = e; ++chunks;
+    }
+    CHECK(chunks > 1);
+    for (uint8_t c : cover) CHECK(c != 0);  // sem gap
+    // Budget de bytes morde antes da contagem se apertado.
+    CHECK(gpu_cmd_rect_chunk_end(1000, 0, 128,
+          gpu_cmd_estimate_bytes(10, 0)) == 10u);
+    CHECK(gpu_cmd_estimate_bytes(128, 32) <=
+          kGpuCmdBudgetBytes);
+  }
   std::printf("rt10_pure: chunk contagem, coalesce, atlas sem "
-              "encolher, teto listas OK\n");
+              "encolher, teto listas, fragmentado exato OK\n");
 }
 
 int main() {

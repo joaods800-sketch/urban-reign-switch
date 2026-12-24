@@ -403,13 +403,15 @@ inline std::vector<GpuRect> gpu_rect_minus_list(
       for (int i = 0; i < st.n; ++i) next.push_back(st.r[i]);
     }
     cur.swap(next);
-    if (cur.empty() || cur.size() > 512) break;
+    if (cur.empty()) break;
   }
-  if (cur.size() > 512) {  // teto de seguranca: uniao (seed maior)
-    const GpuRect u = gpu_rects_union(cur);
-    cur.clear();
-    if (!u.empty()) cur.push_back(u);
-  }
+  // rt10b (bloqueio GPT): NUNCA colapsa p/ uniao. Uniao de
+  // strips fragmentadas inclui gaps validos/dirty: seed da
+  // uniao sobrescreve dirty GPU com VRAM velha e fallback
+  // frame-uniao(valid) deixa gap velho no RT (tela errada).
+  // Lista exata sempre; quem emite copies chunka por
+  // contagem+bytes de cmd (gpu_cmd_rect_chunk_end). Strips
+  // sao disjuntas, area total <= need (staging cabe).
   return cur;
 }
 // rt10: coalesce EXATO (vizinhos alinhados adjacentes/sobrepostos
@@ -424,6 +426,36 @@ inline std::vector<GpuRect> gpu_rects_coalesce(
 inline bool gpu_rects_cover(const std::vector<GpuRect>& have,
                             GpuRect need) {
   return gpu_rect_minus_list(need, have).empty();
+}
+// rt10b: orcamento de BYTES do cmdbuf (bloqueio GPT: teto so
+// por contagem nao prova caber no slot). Estimativa
+// conservadora por comando deko3d; slot = 256KB, budget
+// 192KB deixa margem p/ estado/barreiras/bind nao contados.
+inline constexpr uint32_t kGpuCmdCopyBytes = 256;
+inline constexpr uint32_t kGpuCmdDrawBytes = 1024;
+inline constexpr uint32_t kGpuCmdOverheadBytes = 8192;
+inline constexpr uint32_t kGpuCmdBudgetBytes = 192 * 1024;
+inline constexpr uint32_t gpu_cmd_estimate_bytes(size_t copies,
+                                                 size_t draws) {
+  return kGpuCmdOverheadBytes +
+         uint32_t(copies) * kGpuCmdCopyBytes +
+         uint32_t(draws) * kGpuCmdDrawBytes;
+}
+// Fim exclusivo do chunk de rects/copy respeitando contagem
+// E bytes estimados; sempre avanca >=1.
+inline size_t gpu_cmd_rect_chunk_end(size_t total, size_t begin,
+                                     size_t cap_count,
+                                     uint32_t byte_budget) {
+  size_t i = begin;
+  while (i < total) {
+    const size_t n = i - begin + 1;
+    if (i > begin &&
+        (n > cap_count ||
+         gpu_cmd_estimate_bytes(n, 0) > byte_budget))
+      break;
+    ++i;
+  }
+  return i;
 }
 
 // Estado puro do RT residente (host-testavel; o sink deko3d e o

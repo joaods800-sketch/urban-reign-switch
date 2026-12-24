@@ -1320,3 +1320,23 @@ provou boot; prova é o Switch do Victor.
   transacional, direct prefere epoch ativo e seed alfa FF.
   NRO rt10 final sha256 56872bf3 (90775608 B), substitui o
   f935f181 acima. NAO entregue; revisao IA antes.
+- rt10b (bloqueio GPT): fallback >128 regioes NAO colapsa
+  p/ uniao (gap valid/dirty semeado com VRAM velha ou gap
+  sem seed no direct). gpu_rect_minus_list exato sempre;
+  seed direct e copies do flush em chunks por contagem
+  (128) E bytes estimados de cmd (gpu_cmd_estimate_bytes,
+  budget 192KB < slot 256KB; copy 256B, draw 1KB, overhead
+  8KB). Flush fragmentado: copies em pre-submits chunkados
+  + fence, principal so draws, sync apos main (staging).
+  Telemetria rt10b_dchunks/prechunks/maxcmd. Teste
+  fragmentado checkerboard >128 valid: cobertura exata
+  pixel a pixel sem tocar valid, chunks dentro do budget.
+  Prova: test_gpu_sink_plan rc0 + ASan/UBSan, classifier
+  rc0, test_gif rc0 golden D1195719, sink Switch linka,
+  sync ur_novo diff vazio, threaded -O3 + sink -O2, ar 74,
+  relink libdeko3d nao-debug, elf2nro --nacp, strings
+  rt10b_* no ELF. NRO rt10b sha256 3dff3d4f (90775608 B)
+  substitui rt10 em entrega-jogo/urban-gpu-rt10.nro.
+  NAO entregue; revisao IA do pai antes. Gate log:
+  rt10b_maxcmd<=196608, chunk<=128, sem crash combate,
+  HUD 100%, zero artefato/gap, present vs 25/100/150.

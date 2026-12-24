@@ -99,6 +99,9 @@ struct Deko3dSinkStats {
   uint64_t max_dirty_rects = 0, max_valid_rects = 0;
   uint64_t rect_list_materializes = 0;  // lista > teto: mat full
   uint64_t evict_protected_recent = 0;  // evict barrado em-voo
+  // rt10b: fallback fragmentado exato em chunks (GPT).
+  uint64_t direct_seed_chunks = 0, seed_pre_chunks = 0;
+  uint64_t max_cmd_bytes_est = 0;  // <= kGpuCmdBudgetBytes
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
