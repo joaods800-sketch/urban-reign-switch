@@ -307,6 +307,88 @@ inline void gpu_materialize_order(uint64_t seq0, uint64_t seq1,
     first = 1; second = 0;
   }
 }
+// --- rt12c: refuse_fine fundindo o touch da barreira seguinte --
+// Bug (auditoria ALTA): refuse_fine limpava touch_hint/touch_
+// write/touch_read sem usar. A recusa comum (replay CPU do
+// batch) nao materializava dirty que cruza a LEITURA do prim
+// CPU/xfer seguinte (lia VRAM velha), a escrita seguinte nao
+// subtraia do valid nem registrava no memo de textura, e o
+// merge posterior sobrescrevia o prim CPU. Correcao pura:
+// materializacao parcial = footprint u bbox u touch_read u
+// touch_write (paginas fisicas &511, teto 512); subtract =
+// bbox_wr u touch_write (subtract_valid_all tambem registra a
+// escrita no memo por pagina). Sem touch: conjunto antigo.
+struct GpuRefuseTouchPlan {
+  std::vector<uint32_t> mat_pages;  // ordenado, unico, <=512
+  std::vector<std::pair<uint32_t, uint32_t>> subtract_ranges;
+  bool had_touch = false;
+};
+inline GpuRefuseTouchPlan gpu_refuse_touch_plan(
+    const std::vector<uint32_t>& footprint_pages,
+    const std::vector<std::pair<uint32_t, uint32_t>>& bbox_wr,
+    bool touch_set,
+    const std::vector<std::pair<uint32_t, uint32_t>>& touch_read,
+    const std::vector<std::pair<uint32_t, uint32_t>>& touch_write) {
+  GpuRefuseTouchPlan out;
+  out.had_touch = touch_set;
+  out.mat_pages = footprint_pages;
+  auto add_ranges = [&](const std::vector<
+                        std::pair<uint32_t, uint32_t>>& ranges) {
+    for (const auto& rg : gpu_split_page_ranges(ranges))
+      for (uint32_t pg = rg.first; pg < rg.second; ++pg)
+        out.mat_pages.push_back(pg & 511u);
+  };
+  add_ranges(bbox_wr);
+  if (touch_set) {
+    add_ranges(touch_read);
+    add_ranges(touch_write);
+  }
+  std::sort(out.mat_pages.begin(), out.mat_pages.end());
+  out.mat_pages.erase(
+      std::unique(out.mat_pages.begin(), out.mat_pages.end()),
+      out.mat_pages.end());
+  if (out.mat_pages.size() > 512u) out.mat_pages.resize(512u);
+  out.subtract_ranges = bbox_wr;
+  if (touch_set)
+    out.subtract_ranges.insert(out.subtract_ranges.end(),
+                               touch_write.begin(),
+                               touch_write.end());
+  return out;
+}
+// --- rt12c: direct com dirty do OUTRO epoch cruzando o frame --
+// O epoch escolhido pode estar fresco, mas o outro epoch tem
+// dirty nao materializado cujas paginas (cor ou Z) cruzam o
+// frame exibido: seed da VRAM leria pixel velho nas strips
+// invalidas e o merge posterior do outro sobrescreveria fora
+// de ordem. Predicado puro por paginas exatas; o sink, se
+// cruza, materializa os dois em ordem cronologica ANTES do
+// seed e forca re-seed do frame (ou fallback scanout se a
+// materializacao falhar).
+inline bool gpu_direct_other_dirty_crosses(
+    const std::vector<GpuRect>& other_dirty,
+    const std::vector<GpuRect>& other_dirty_z, uint32_t other_fbp,
+    uint32_t other_zbp, uint32_t other_fbw, uint32_t other_frame_psm,
+    uint32_t other_zpsm, uint32_t disp_fbp, uint32_t disp_fbw,
+    uint32_t disp_psm, int w, int h) {
+  if (w <= 0 || h <= 0) return false;
+  if (other_dirty.empty() && other_dirty_z.empty()) return false;
+  std::vector<uint32_t> disp_pages;
+  gpu_rect_pages(GpuRect{0, 0, w, h}, disp_fbp, disp_fbw, disp_psm,
+                 disp_pages);
+  std::sort(disp_pages.begin(), disp_pages.end());
+  disp_pages.erase(
+      std::unique(disp_pages.begin(), disp_pages.end()),
+      disp_pages.end());
+  for (const GpuRect& r : other_dirty)
+    if (gpu_rect_hits_pages(r, other_fbp, other_fbw,
+                            other_frame_psm, disp_pages))
+      return true;
+  for (const GpuRect& r : other_dirty_z)
+    if (gpu_rect_hits_pages(r, other_zbp, other_fbw, other_zpsm,
+                            disp_pages))
+      return true;
+  return false;
+}
 // Z do vertice p/ GPU: satura em 0xFFFFFF (CPU/modelo clampam);
 // &0xFFFFFF enrolava z>=2^24 p/ perto de 0 e o pixel vencia o
 // depth test que a CPU rejeitaria.
@@ -731,6 +813,10 @@ struct GpuBlendState {
   // C = As (src_alpha) ou FIX (fix); out1.a = C/128 p/ o fator.
   bool c_is_src_alpha = true;
   uint8_t fix = 0;
+  // rt12c: premul fora de [0,1] com termo dst de sinal oposto
+  // (gs_alpha_premul_unsafe): clamp UNORM de out0 quebraria o
+  // pixel em silencio. supported=false, recusa PremulClamp.
+  bool premul_unsafe = false;
 };
 
 namespace gpu_plan_detail {
@@ -764,6 +850,7 @@ inline GpuBlendState gpu_blend_state(uint64_t alpha_reg) {
   using namespace gpu_plan_detail;
   const Coef cs = coef_of(e.a, e.b, e.d, AlphaColorSel::Source);
   const Coef cd = coef_of(e.a, e.b, e.d, AlphaColorSel::Destination);
+  s.premul_unsafe = gs_alpha_premul_unsafe(alpha_reg);
   int sign = 0;
   if (!dst_factor_for(cd, s.dst_factor, sign)) return s;
   // Add: out0+fd*dst; Sub: out0-fd*dst (beta negativo).
@@ -772,7 +859,7 @@ inline GpuBlendState gpu_blend_state(uint64_t alpha_reg) {
   s.src_coef_k = cs.k;
   s.c_is_src_alpha = e.c == AlphaFactorSel::SourceAlpha;
   s.fix = e.fix;
-  s.supported = true;
+  s.supported = !s.premul_unsafe;
   return s;
 }
 
@@ -796,6 +883,41 @@ inline uint32_t gpu_blend_model(uint32_t src, uint32_t dst,
   uint32_t out = (src & 0xFF000000u);  // alfa = As
   for (int ch = 0; ch < 3; ++ch) {
     const float sv = float((src >> (8 * ch)) & 0xFFu) * premul;
+    const float dv = float((dst >> (8 * ch)) & 0xFFu);
+    const float v = s.op == GpuBlendOp::Sub ? sv - fd * dv
+                                            : sv + fd * dv;
+    const int iv = int(std::lround(std::clamp(v, 0.0f, 255.0f)));
+    out |= uint32_t(iv) << (8 * ch);
+  }
+  return out;
+}
+
+// rt12c modelo COM clamp UNORM de out0.rgb e out1.a em [0,1]
+// antes do blend (pior caso do hardware): prova host exaustiva
+// de que o conjunto suportado (fora do dominio dual C>128 da
+// sonda) sai a +-1 LSB mesmo se o Tegra clampar a saida do
+// fragmento. Dentro do dominio dual, so C<=128 e provado aqui;
+// C>128 depende da sonda estagio5 (pixel logado) ou recusa.
+inline uint32_t gpu_blend_model_clamped(uint32_t src, uint32_t dst,
+                                        const GpuBlendState& s) {
+  const float sa = float(src >> 24);
+  const float c = (s.c_is_src_alpha ? sa : float(s.fix)) / 128.0f;
+  const float c_clamped = std::clamp(c, 0.0f, 1.0f);  // out1.a
+  const float premul = float(s.src_coef_base) + float(s.src_coef_k) * c;
+  const auto factor = [c_clamped](GpuBlendFactor f) {
+    switch (f) {
+      case GpuBlendFactor::Zero: return 0.0f;
+      case GpuBlendFactor::One: return 1.0f;
+      case GpuBlendFactor::Src1Alpha: return c_clamped;
+      case GpuBlendFactor::InvSrc1Alpha: return 1.0f - c_clamped;
+    }
+    return 0.0f;
+  };
+  const float fd = factor(s.dst_factor);
+  uint32_t out = (src & 0xFF000000u);
+  for (int ch = 0; ch < 3; ++ch) {
+    const float sv = std::clamp(
+        float((src >> (8 * ch)) & 0xFFu) * premul, 0.0f, 255.0f);
     const float dv = float((dst >> (8 * ch)) & 0xFFu);
     const float v = s.op == GpuBlendOp::Sub ? sv - fd * dv
                                             : sv + fd * dv;
@@ -856,6 +978,7 @@ enum class GpuSinkRefusal : uint8_t {
                    // bbox do batch: decode snapshot != amostra CPU
   FbZAlias,        // FB e Z nas mesmas paginas com zwrite: merge de
                    // depth sobrescreveria o merge de cor (log bqtd)
+  PremulClamp,     // rt12c: premul fora de [0,1] c/ dst oposto
   Count
 };
 inline constexpr int kGpuSinkRefusals = int(GpuSinkRefusal::Count);
@@ -884,6 +1007,7 @@ inline const char* gpu_sink_refusal_name(GpuSinkRefusal r) {
     case GpuSinkRefusal::SmallBatch: return "small_batch";
     case GpuSinkRefusal::Feedback: return "feedback";
     case GpuSinkRefusal::FbZAlias: return "fb_z_alias";
+    case GpuSinkRefusal::PremulClamp: return "premul_clamp";
     default: return "?";
   }
 }
@@ -1073,6 +1197,8 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
   if (p.abe) {
     if (p.pabe) return GpuSinkRefusal::BlendPabe;
     if (!p.colclamp) return GpuSinkRefusal::BlendWrap;
+    if (gpu_blend_state(p.alpha_reg).premul_unsafe)
+      return GpuSinkRefusal::PremulClamp;  // rt12c contado
     if (!gpu_blend_state(p.alpha_reg).supported)
       return GpuSinkRefusal::BlendEquation;
   }
@@ -1142,6 +1268,11 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
         g.abe && (g.alpha_reg & 3u) == ((g.alpha_reg >> 2) & 3u) &&
         ((g.alpha_reg >> 6) & 3u) == 0u &&
         (g.alpha_reg & 3u) <= 2u && ((g.alpha_reg >> 4) & 3u) <= 2u;
+    if (g.abe && !blend_identity &&
+        gpu_blend_state(g.alpha_reg).premul_unsafe) {
+      p.alpha_reg = g.alpha_reg;  // telemetria da recusa rt12c
+      return GpuSinkRefusal::PremulClamp;
+    }
     if (g.abe && !blend_identity &&
         !gpu_blend_state(g.alpha_reg).supported)
       return GpuSinkRefusal::BlendReal;  // dual-source +-1LSB

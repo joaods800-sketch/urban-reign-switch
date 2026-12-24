@@ -125,6 +125,16 @@ struct Deko3dSinkStats {
   // rt12b: direct escolheu o epoch fresco por cima do exato
   // stale/velho que a busca exato-primeiro apresentaria.
   uint64_t rt12b_direct_fresh = 0;
+  // rt12c: refuse+touch fundido, premul recusado (+alpha_reg),
+  // dual recusado vs colateral, pixel da sonda estagio5 (1=clamp
+  // out1.a, 2=clamp out0>1), direct outro-epoch materializado.
+  uint64_t rt12c_refuse_touch = 0, rt12c_refuse_touch_pages = 0;
+  uint64_t rt12c_premul_refused = 0, rt12c_premul_alpha_reg = 0;
+  uint64_t rt12c_dual_refused_prims = 0;
+  uint64_t rt12c_dual_collateral_prims = 0;
+  uint32_t rt12c_blend_probe_px = 0xDEADBEEFu;
+  uint32_t rt12c_blend_probe2_px = 0xDEADBEEFu;
+  uint64_t rt12c_direct_other_mat = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

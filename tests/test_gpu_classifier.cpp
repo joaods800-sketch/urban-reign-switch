@@ -266,6 +266,34 @@ static void test_classifier() {
     // feedback suspeito elegivel (sink decide).
     s = t; s.alpha_reg = 0x44;  // (Src-Dst)*As+Dst
     CHECK(gpu_classify(s).eligible);
+    // rt12c state_key por classe blend: identidade (0), dual
+    // C>128 (1) e outro real (2) nao dividem batch -- recusa
+    // dual nao arrasta os outros p/ replay.
+    {
+      GpuPrimState id = t;  // alpha 0xa identidade
+      GpuPrimState du = t; du.alpha_reg = 0x44;
+      GpuPrimState ot = t;
+      ot.alpha_reg = (0u) | (2u << 2) | (2u << 4) | (1u << 6) |
+                     (64ull << 32);  // (Src-0)*FIX64+Dst
+      CHECK(gpu_classify(id).blend_class == 0);
+      CHECK(gpu_classify(du).blend_class == 1);
+      CHECK(gpu_classify(ot).blend_class == 2);
+      CHECK(gpu_classify(du).state_key != gpu_classify(id).state_key);
+      CHECK(gpu_classify(ot).state_key != gpu_classify(id).state_key);
+      CHECK(gpu_classify(ot).state_key != gpu_classify(du).state_key);
+      CHECK(gpu_classify(ot).eligible);
+      // Premul nocivo (Src-Dst)*As+Src: inelegivel contado.
+      GpuPrimState pm = t;
+      pm.alpha_reg = (0u) | (1u << 2) | (0u << 4) | (0u << 6);
+      GpuDecision dp = gpu_classify(pm);
+      CHECK(!dp.eligible && (dp.reject & kRejBlendEq));
+      GpuSurvey sv2;
+      sv2.note(pm, dp);
+      sv2.note(du, gpu_classify(du));
+      CHECK(sv2.premul_prims == 1 && sv2.premul_px == pm.bbox_px);
+      CHECK(sv2.premul_alpha_reg == pm.alpha_reg);
+      CHECK(sv2.blend_class_px[1] == 2 * du.bbox_px);  // pm+du dual
+    }
     s = t; s.alpha_reg = 0x54;  // C=DstAlpha: sem forma dual
     CHECK(!gpu_classify(s).eligible);
     s = t; s.tex_psm = kGpuPsmCt32;
@@ -924,7 +952,10 @@ static void test_segment_stream() {
     CHECK(g.stats().gpu_fallback_replays == 0);
   }
   CHECK(diverted == 31);
-  CHECK(submits <= 4);  // segmento: nao quebra por clamp/alpha/test
+  // rt12c: classe blend na state_key quebra batch a cada troca
+  // identidade<->dual (stream alterna a cada 3 prims: 18); clamp/
+  // atest/test seguem segmento. Sink agrega pend entre batches.
+  CHECK(submits <= 20);
   CHECK(same_vram(va, vb));
   // Replay do batch segmentado (sink recusa 1o): identico.
   Vram vc; seed_vram(vc);

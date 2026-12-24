@@ -50,6 +50,7 @@
 // - Fallback explicito: toda recusa tem bit contado no survey.
 #pragma once
 #include <cstdint>
+#include "gs/alpha.hpp"  // rt12c premul/classe blend puros
 
 namespace ur::gs {
 
@@ -180,6 +181,7 @@ struct GpuDecision {
   bool ztest = false, zwrite = false;
   uint32_t zfunc = 1;        // ztst efetivo (ALWAYS se so escreve)
   bool blend_identity = false;  // ABE1 com equacao identidade
+  int blend_class = 0;  // rt12c: 0 sem/ident 1 dual C>128 2 outro
   bool atest_keep = false;      // atest ligado, fail=Keep
   bool feedback = false;        // amostrado cruza FB/Z: sink
                                 // decide (dirty/bbox) ou recusa
@@ -220,6 +222,7 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
   const bool is_tri = type >= 3 && type <= 5;
   const bool is_sprite = type == 6;
   d.blend_identity = abe && alpha_identity(s.alpha_reg);
+  d.blend_class = gs_alpha_blend_class(abe, s.alpha_reg, s.frame_psm);
   d.atest_keep = atest && afail == 0;
 
   // Familia (mutuamente exclusiva, ordem = custo/semantica dominante).
@@ -279,9 +282,18 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
     const uint32_t bd = uint32_t((s.alpha_reg >> 6) & 3u);
     // C=DstAlpha com FRAME CT24: dst da CPU e 0x80 constante
     // (VramPsmSink get CT24 forca alfa 0x80) = FIX 128 exato.
+    // rt12c: premul fora de [0,1] c/ dst de sinal oposto =
+    // clamp UNORM de out0 quebraria o pixel (fora do dominio
+    // dual C>128 da sonda): recusa contada, replay CPU.
+    const uint64_t eff_reg =
+        (bc == 1u && s.frame_psm == kGpuPsmCt24)
+            ? ((s.alpha_reg & ~0x30ull & ~(0xFFull << 32)) |
+               (2ull << 4) | (128ull << 32))
+            : s.alpha_reg;
     const bool dual_ok = (is_tri || is_sprite) && alpha_valid(s.alpha_reg) &&
                          (bc != 1u || s.frame_psm == kGpuPsmCt24) &&
-                         !(ba == 1u && bb != 1u && bd == 1u);
+                         !(ba == 1u && bb != 1u && bd == 1u) &&
+                         !gs_alpha_premul_unsafe(eff_reg);
     if (!dual_ok) r |= kRejBlendEq;
   }
   if (abe && (s.pabe || !s.colclamp)) r |= kRejBlendEq;  // CPU pula
@@ -376,6 +388,10 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
   // epoch residente), textura/CLUT/texa (decode/upload unico).
   uint64_t h = 0x243F6A8885A308D3ull;
   h = mix(h, uint64_t(d.tier));
+  // rt12c: classe de blend na chave (0 sem/identidade, 1 dual
+  // C>128, 2 outro real): recusa dual do sink (sonda) nao
+  // arrasta prim de outra classe no mesmo batch p/ replay.
+  h = mix(h, uint64_t(d.blend_class) + 0xB1E4Dull);
   h = mix(h, s.prim & (1u << 4));  // tme
   if (tme && is_tri) h = mix(h, iip ? 1u : 0u);
   h = mix(h, uint64_t(s.fbp) | (uint64_t(s.fbw) << 16) |
@@ -415,6 +431,10 @@ struct GpuSurvey {
            blend_bad_px = 0;  // invalida/PABE/COLCLAMP=0 (CPU pula)
   uint64_t eq_a_px[3] = {}, eq_b_px[3] = {}, eq_c_px[3] = {},
            eq_d_px[3] = {};   // so equacao valida com ABE
+  // rt12c: premul recusado (px/prims + ultimo alpha_reg) e
+  // px por classe de blend (0 sem/ident 1 dual 2 outro).
+  uint64_t premul_px = 0, premul_prims = 0, premul_alpha_reg = 0;
+  uint64_t blend_class_px[3] = {};
   uint64_t tfx_px[4] = {}, tcc_px[2] = {};          // TME
   uint64_t tex_psm_px[10] = {};  // ct32 ct24 ct16 ct16s t8 t4 t8h t4hl t4hh outra
   uint64_t clut_cpsm_px[4] = {};  // indexado: ct32 ct16 ct16s outra
@@ -470,6 +490,11 @@ struct GpuSurvey {
       }
       if (abe) {
         ++abe_prims; abe_px += px;
+        blend_class_px[d.blend_class] += px;
+        if (!d.blend_identity && gs_alpha_premul_unsafe(s.alpha_reg)) {
+          premul_px += px; ++premul_prims;
+          premul_alpha_reg = s.alpha_reg;
+        }
         if (!gpu_detail::alpha_valid(s.alpha_reg) || s.pabe || !s.colclamp)
           blend_bad_px += px;
         else {

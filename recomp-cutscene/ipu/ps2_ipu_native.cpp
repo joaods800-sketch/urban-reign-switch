@@ -684,5 +684,8 @@ extern "C" uint64_t ps2_ipu_stats_now_us(void) {
 
 extern "C" uint64_t ps2_ipu_native_pictures(void) {
     std::lock_guard<std::mutex> lk(g_mu);
-    return g_dec_pictures;
+    /* rt12c: cumulativo monotonico, NUNCA g_dec_pictures: o
+     * reset zera g_dec_pictures e o delta do census
+     * (cur-base, u64) underflowava p/ drop astronomico. */
+    return g_cum_pics;
 }

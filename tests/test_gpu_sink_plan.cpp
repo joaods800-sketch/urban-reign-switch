@@ -11,7 +11,9 @@
 // - Validate: cada recusa com motivo proprio; anel de fence 3:
 //   slot so reusa apos fence de seq-3.
 // NAO prova rasterizador Tegra/shader: isso e o gate A no Switch.
+#include <algorithm>
 #include <cmath>
+#include <utility>
 #include <cstdio>
 #include <vector>
 #include "check.hpp"
@@ -37,8 +39,11 @@ static void test_blend_algebra() {
         for (int c = 0; c < 3; ++c) {  // 0=As 1=Ad 2=FIX
           const uint64_t reg = alpha_reg(a, b, c, d, 96);
           const GpuBlendState s = gpu_blend_state(reg);
+          // rt12c: + premul nocivo (0,1,0),(1,0,2),(2,0,1)
+          // p/ C=As/FIX96 (clamp out0 c/ dst oposto).
           const bool expect_refused =
-              c == 1 || (a == 1 && b != 1 && d == 1);
+              c == 1 || (a == 1 && b != 1 && d == 1) ||
+              gs_alpha_premul_unsafe(reg);
           CHECK(s.supported == !expect_refused);
           if (!s.supported) { ++refused; continue; }
           ++supported;
@@ -59,9 +64,9 @@ static void test_blend_algebra() {
             }
         }
   // 27 combos A/B/D x 3 C = 81; recusadas: C=Ad (27) + beta=1+C/128
-  // com C!=Ad (A=Dst,B in {Src,0},D=Dst: 2 combos x 2 C = 4).
-  CHECK(supported == 50);
-  CHECK(refused == 31);
+  // com C!=Ad (4) + premul rt12c (3 combos x 2 C = 6).
+  CHECK(supported == 44);
+  CHECK(refused == 37);
   std::printf("gpu_blend: supported=%d refused=%d max_diff=%d LSB\n",
               supported, refused, max_diff);
   // Equacao padrao do combate (A=Src,B=Dst,C=As,D=Dst): InvSrc1Alpha.
@@ -1154,6 +1159,139 @@ static void test_rt12b_pure() {
 }
 
 
+static void test_rt12c_pure() {
+  // 1) Blend exaustivo com clamp out0/out1: A/B/D x Csel x
+  // FIX x As x Src x Dst. Suportado fora do dominio dual
+  // C>128: modelo clampado == GS a +-1 LSB sempre. Dual:
+  // provado C<=128; C>128 e dominio da sonda estagio5.
+  // Premul nocivo: nunca suportado.
+  const int fixs[] = {0, 1, 64, 127, 128, 129, 192, 255};
+  const int alphas[] = {0, 1, 64, 127, 128, 129, 192, 255};
+  const int vals[] = {0, 1, 64, 128, 200, 255};
+  int sup = 0, premul_ref = 0, dual_dom = 0;
+  for (int a = 0; a < 3; ++a)
+    for (int b = 0; b < 3; ++b)
+      for (int d = 0; d < 3; ++d)
+        for (int csel = 0; csel < 3; csel += 2)  // As, FIX
+          for (int fix : fixs) {
+            const uint64_t reg = alpha_reg(a, b, csel, d, fix);
+            const GpuBlendState bs = gpu_blend_state(reg);
+            if (gs_alpha_premul_unsafe(reg)) {
+              CHECK(!bs.supported && bs.premul_unsafe);
+              ++premul_ref;
+              continue;
+            }
+            if (!bs.supported) continue;  // beta=1+C/128
+            ++sup;
+            const bool dual = gpu_blend_c_over_128(bs);
+            if (dual) ++dual_dom;
+            for (int sa : alphas) {
+              const int cval = csel == 0 ? sa : fix;
+              if (dual && cval > 128) continue;  // sonda decide
+              for (int sv : vals)
+                for (int dv : vals) {
+                  const uint32_t src = (uint32_t(sa) << 24) |
+                      (uint32_t(sv) << 16) | (uint32_t(sv) << 8) |
+                      uint32_t(sv);
+                  const uint32_t dst = 0x80000000u |
+                      (uint32_t(dv) << 16) | (uint32_t(dv) << 8) |
+                      uint32_t(dv);
+                  const uint32_t exact = gs_alpha_blend_eq(
+                      src, dst, decode_alpha(reg), true, false);
+                  const uint32_t model =
+                      gpu_blend_model_clamped(src, dst, bs);
+                  for (int ch = 0; ch < 3; ++ch) {
+                    const int diff = std::abs(
+                        int((model >> (8 * ch)) & 0xFFu) -
+                        int((exact >> (8 * ch)) & 0xFFu));
+                    CHECK(diff <= 1);
+                  }
+                }
+            }
+          }
+  CHECK(sup > 0 && premul_ref > 0 && dual_dom > 0);
+  // Conjunto explicito: 0x44 suportado dual (sonda); premul
+  // nocivo recusado; premul fora mas inofensivo suportado.
+  CHECK(gpu_blend_state(0x44).supported);
+  CHECK(gs_alpha_dual_c128(0x44));
+  CHECK(gs_alpha_premul_unsafe(alpha_reg(0, 1, 0, 0, 0)));
+  CHECK(gs_alpha_premul_unsafe(alpha_reg(1, 0, 0, 2, 0)));
+  CHECK(gs_alpha_premul_unsafe(alpha_reg(2, 0, 2, 1, 96)));
+  CHECK(!gs_alpha_premul_unsafe(alpha_reg(2, 0, 2, 1, 0)));
+  CHECK(gpu_blend_state(alpha_reg(0, 2, 0, 0, 0)).supported);
+  CHECK(gpu_blend_state(alpha_reg(2, 0, 0, 2, 0)).supported);
+  CHECK(gs_alpha_blend_class(false, 0x44, 0) == 0);
+  CHECK(gs_alpha_blend_class(true, 0xa, 0) == 0);
+  CHECK(gs_alpha_blend_class(true, 0x44, 0) == 1);
+  CHECK(gs_alpha_blend_class(true, alpha_reg(0, 2, 2, 1, 64), 0) == 2);
+  std::printf("rt12c blend clamp: sup=%d premul_ref=%d dual=%d\n",
+              sup, premul_ref, dual_dom);
+
+  // 2) refuse+touch: dirty so no touch_read entra na
+  // materializacao; touch_write entra no subtract (e memo via
+  // subtract_valid_all); sem touch = conjunto antigo; wrap.
+  {
+    const std::vector<uint32_t> foot = {10, 11};
+    const std::vector<std::pair<uint32_t, uint32_t>> wr = {{20, 22}};
+    const auto tp = gpu_refuse_touch_plan(
+        foot, wr, true, {{100, 103}}, {{200, 201}});
+    auto has = [&](uint32_t pg) {
+      return std::binary_search(tp.mat_pages.begin(),
+                                tp.mat_pages.end(), pg);
+    };
+    CHECK(tp.had_touch && has(10) && has(20) && has(21));
+    CHECK(has(100) && has(101) && has(102));  // so touch_read
+    CHECK(has(200));                          // touch_write
+    CHECK(tp.subtract_ranges.size() == 2);
+    CHECK(tp.subtract_ranges[1] ==
+          std::make_pair(200u, 201u));  // touch_write subtrai
+    const auto old = gpu_refuse_touch_plan(foot, wr, false,
+                                           {{100, 103}}, {{200, 201}});
+    CHECK(!old.had_touch && old.mat_pages.size() == 4);
+    CHECK(old.subtract_ranges.size() == 1);
+    const auto wrap = gpu_refuse_touch_plan(
+        {}, {}, true, {{510, 514}}, {});
+    CHECK(wrap.mat_pages.size() == 4);  // 510,511,0,1
+    const auto full = gpu_refuse_touch_plan(
+        {}, {}, true, {{0, 9999}}, {});
+    CHECK(full.mat_pages.size() == 512);  // teto
+  }
+
+  // 3) Direct outro epoch: cruza cor/Z, disjunto, gap stride.
+  {
+    const std::vector<GpuRect> none;
+    // Frame exibido fbp0 fbw10 CT32 640x448: paginas 0..139
+    // (linhas de 10, colunas 0..9).
+    CHECK(!gpu_direct_other_dirty_crosses(
+        none, none, 0, 210, 10, sw::PSMCT32, sw::PSMZ24,
+        0, 10, sw::PSMCT32, 640, 448));
+    CHECK(gpu_direct_other_dirty_crosses(
+        {{0, 0, 64, 32}}, none, 0, 210, 10, sw::PSMCT32,
+        sw::PSMZ24, 0, 10, sw::PSMCT32, 640, 448));
+    // Outro epoch em fbp=300: disjunto do frame.
+    CHECK(!gpu_direct_other_dirty_crosses(
+        {{0, 0, 640, 448}}, none, 300, 210, 10, sw::PSMCT32,
+        sw::PSMZ24, 0, 10, sw::PSMCT32, 640, 448));
+    // Dirty Z do outro (zbp=0) cruza; zbp=210 nao.
+    CHECK(gpu_direct_other_dirty_crosses(
+        none, {{0, 0, 64, 32}}, 300, 0, 10, sw::PSMCT32,
+        sw::PSMZ24, 0, 10, sw::PSMCT32, 640, 448));
+    CHECK(!gpu_direct_other_dirty_crosses(
+        none, {{0, 0, 64, 32}}, 300, 210, 10, sw::PSMCT32,
+        sw::PSMZ24, 0, 10, sw::PSMCT32, 640, 448));
+    // Gap de stride: frame 320px fbw=10 usa paginas 0..4,
+    // 10..14, ...; dirty na pagina 5 (coluna 5) e gap.
+    CHECK(!gpu_direct_other_dirty_crosses(
+        {{5 * 64, 0, 6 * 64, 32}}, none, 0, 210, 16,
+        sw::PSMCT32, sw::PSMZ24, 0, 10, sw::PSMCT32, 320, 448));
+    CHECK(gpu_direct_other_dirty_crosses(
+        {{4 * 64, 0, 5 * 64, 32}}, none, 0, 210, 16,
+        sw::PSMCT32, sw::PSMZ24, 0, 10, sw::PSMCT32, 320, 448));
+  }
+  std::printf("rt12c_pure: blend clamp/refuse-touch/direct-"
+              "outro OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -1185,6 +1323,7 @@ int main() {
   test_rt11_pure();
   test_rt12_pure();
   test_rt12b_pure();
+  test_rt12c_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

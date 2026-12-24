@@ -1495,3 +1495,70 @@ Gate do próximo log (mesmo clock/cena, tela manda): igual ao
 da rt12 + rt12b_direct_fresh>0 prova que o conserto engatou
 sem pixel velho (HUD 100%, zero artefato), direct_frame
 maioria, nokey~0, psmflex>0, present vs 33/100/250.
+
+## rt12c (24/12/2026) — auditorias: refuse+touch, premul, census, classe blend, direct outro epoch
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+
+1. [ALTA] refuse_fine descartava touch_hint/touch_write/
+touch_read sem usar: recusa comum nao materializava dirty
+que cruza a leitura do prim CPU/xfer seguinte, escrita nao
+subtraia valid nem registrava memo, merge sobrescrevia o
+prim. Correcao: capturar touch antes de limpar e fundir via
+helper puro gpu_refuse_touch_plan (gpu_sink_plan.hpp):
+materializacao parcial = footprint u bbox u touch_read u
+touch_write (paginas &511, teto 512), subtract_valid_all(
+bbox_wr u touch_write) (registra memo por pagina dentro).
+Telemetria rt12c_refuse_touch/paginas. Teste: dirty so no
+touch_read entra; touch_write entra no subtract; wrap; teto.
+2. Premul clamp: out0.rgb=Src*(base+k*C/128)/255 em RT UNORM
+clampa fora de [0,1] antes do blend; nocivo so com termo dst
+de sinal oposto (premul<0/beta>0 ou premul>1/beta<0), resto
+o clamp final absorve. gs_alpha_premul_unsafe (alpha.hpp)
+recusa contado no classificador (kRejBlendEq, survey
+premul_px/prims/alpha_reg) e no plano (recusa PremulClamp,
+rt12c_premul/alpha_reg). Dominio C>128 com fator dual segue
+da sonda estagio5 (ja provou clamp de out1.a: dual C>128
+recusado contado, alpha 0x44 incluso). Modelo host com clamp
+out0/out1 exaustivo A/B/C/D x FIX x As x Src x Dst contra
+gs_alpha_blend_eq: suportado fora do dominio dual = +-1 LSB
+sempre; conjunto explicito (sup=361 premul_ref=54 dual=94 na
+grade do teste). Sonda estagio5 ganhou probe2 (clamp out0>1:
+dst255 src200 As255 -> 145 sem clamp, 255 com) e pixels
+logados rt12c_probe_px=probe1/probe2.
+3. Census filme: ps2_ipu_native_pictures devolvia
+g_dec_pictures (reset zera) e delta u64 cur-base underflowava
+(drop astronomico). Agora devolve g_cum_pics cumulativo
+monotonico + delta clampado em st_format. Snapshot
+recomp-cutscene sincronizado com a arvore recomp.
+4. state_key por classe blend (0 sem/identidade, 1 dual
+C>128, 2 outro real): recusa dual nao arrasta batch inteiro.
+Contador rt12c_dual_refused_prims/colateral (colateral ~0
+prova isolamento; stream sintetico alternando identidade/
+dual fragmentou submits 4->18 no teste -- sink agrega pend
+entre batches, gate confere flush_state/refuse_small).
+5. Direct com dirty do outro epoch cruzando o frame exibido:
+predicado puro gpu_direct_other_dirty_crosses (paginas
+exatas cor/Z); se cruza, materializa os dois em ordem
+cronologica antes do seed e forca re-seed do frame da VRAM,
+falha = fallback scanout. rt12c_direct_other_mat conta.
+
+Mantidos: HUD intocado, golden D1195719, fallback/watchdog,
+nunca alias140, blend C>128 recusado (sonda), NVDEC fora.
+Host -O1 rc0: test_gpu_sink_plan (rt12c_pure), test_gpu_
+classifier, test_gif golden, test_ipu_native_dup/resync,
+sintaxe ps2_ipu.c; ASan+UBSan sink_plan rc0. Sem Eden
+(memoria). Build Switch: sync ur_novo diff vazio, threaded
+-O3 + sink/ipu/native -O2, ar 74 objetos, relink libdeko3d,
+elf2nro --nacp. NRO entrega-jogo/urban-gpu-rt12.nro NOVO
+sha256 e5f6c3a9d83827f8e4be538b9c844e1be1eea2eb8eb24b4d539d57937284277b
+(90796088 B, NRO0, strings rt12c_/MOVIE-END/GS-DIRECT;
+substitui e493e29e da rt12b).
+
+Gate do proximo log (mesmo clock/cena, tela manda): igual ao
+da rt12b + rt12c_probe_px logado (esperado clamp: probe1
+~127, probe2 255, dual segue recusado), rt12c_dual_
+colateral~0, refuse_premul/survey premul so equacao nociva,
+rt12c_refuse_touch>0 sem artefato, rt12c_direct_other_mat
+sem frame velho, census drop sao (sem underflow), HUD 100%,
+zero artefato, direct maioria, present vs 33/100/250.

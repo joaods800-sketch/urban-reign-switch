@@ -104,8 +104,12 @@ static int st_format(char *buf, size_t n, const char *tag,
     /* rt12 census honesto: shown era comandos CSC (meia-frame
      * cada, drop_est=0 falso). Frame 640x448 = 1120 MB; shown_
      * frames = csc_mb/1120, drop = pics - shown_frames. */
-    u64 shown = (cur->csc_mb - base->csc_mb) / 1120u;
-    u64 pics = cur->pics - base->pics;
+    /* rt12c: delta clampado (defesa: pics agora e cumulativo
+     * monotonico via g_cum_pics, reset nao zera; qualquer
+     * contador que volte atras vira 0, nunca underflow u64). */
+    u64 shown = (cur->csc_mb >= base->csc_mb
+                     ? cur->csc_mb - base->csc_mb : 0) / 1120u;
+    u64 pics = cur->pics >= base->pics ? cur->pics - base->pics : 0;
     u64 mp1 = cur->mp1 - base->mp1, mp2 = cur->mp2 - base->mp2;
     return snprintf(buf, n,
         "%s gen=%llu clock=steady shown_frames=%llu csc_cmd=%llu pics=%llu drop=%llu "

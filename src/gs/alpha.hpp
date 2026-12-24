@@ -81,6 +81,102 @@ inline uint32_t gs_alpha_blend(uint32_t src, uint32_t dst, uint64_t alpha_reg) {
          static_cast<uint32_t>(channel(sr, dr));
 }
 
+// --- rt12c: premul clamp + classe de blend ---------------------
+// O shader do sink escreve out0.rgb = Src*(base+k*C/128)/255 e
+// out1.a = C/128 num RT UNORM: se o hardware clampa a saida do
+// fragmento em [0,1] ANTES do blend, coeficiente Src fora de
+// [0,1] so sai errado quando o termo dst tem sinal oposto
+// (premul<0 com beta>0, ou premul>1 com beta<0: o clamp
+// intermediario nao e absorvido pelo clamp final do GS). Nos
+// demais casos o clamp final absorve (premul>1/beta>=0 -> 255,
+// premul<0/beta<=0 -> 0) e a equacao e segura.
+// Coeficientes: alfa(C)=cs.base+cs.k*c, beta(C)=cd.base+cd.k*c,
+// c=C/128, base em {0,1}, k em {-1,0,1}: sinais constantes em
+// c em (0,1) e em (1,2), representantes c=1/2 e c=3/2 bastam.
+// Faixa de C: FIX e valor exato; As varia 0..255. Dominio
+// C>128 com fator dst dual-source (Src1Alpha/InvSrc1Alpha:
+// cd=(0,+-1) ou (1,-1)) NAO entra aqui: e o dominio da sonda
+// de bringup estagio5 (rt11/rt12c, prova clamp de out0 E de
+// out1.a no hardware; sonda reprovada = recusa dual C>128
+// contada no sink, nunca desenho silencioso). Fora desse
+// dominio, premul nocivo = recusa contada (classificador +
+// plano), replay CPU bit-identico.
+namespace alpha_detail {
+struct Coef { int base; int k; };
+constexpr Coef coef_of(AlphaColorSel a, AlphaColorSel b,
+                       AlphaColorSel d, AlphaColorSel which) {
+  Coef c{0, 0};
+  if (a == which) c.k += 1;
+  if (b == which) c.k -= 1;
+  if (d == which) c.base += 1;
+  return c;
+}
+constexpr bool coef_is(Coef c, int base, int k) {
+  return c.base == base && c.k == k;
+}
+// beta tem forma de fator dual-source (depende de out1.a).
+constexpr bool beta_dual(Coef cd) {
+  return coef_is(cd, 0, 1) || coef_is(cd, 0, -1) ||
+         coef_is(cd, 1, -1);
+}
+constexpr bool premul_harmful_at(Coef cs, Coef cd, double c) {
+  const double premul = cs.base + cs.k * c;
+  const double beta = cd.base + cd.k * c;
+  return (premul < 0.0 && beta > 0.0) ||
+         (premul > 1.0 && beta < 0.0);
+}
+}  // namespace alpha_detail
+
+constexpr bool gs_alpha_identity(uint64_t reg) {
+  return valid_alpha_equation(reg) &&
+         (reg & 3u) == ((reg >> 2) & 3u) && ((reg >> 6) & 3u) == 0u;
+}
+// C>128 possivel E fator dst dual-source: dominio da sonda.
+constexpr bool gs_alpha_dual_c128(uint64_t reg) {
+  if (!valid_alpha_equation(reg)) return false;
+  const AlphaEquation e = decode_alpha(reg);
+  if (e.c == AlphaFactorSel::DestinationAlpha) return false;
+  const alpha_detail::Coef cd = alpha_detail::coef_of(
+      e.a, e.b, e.d, AlphaColorSel::Destination);
+  if (!alpha_detail::beta_dual(cd)) return false;
+  return e.c == AlphaFactorSel::SourceAlpha || e.fix > 128u;
+}
+constexpr bool gs_alpha_premul_unsafe(uint64_t reg) {
+  if (!valid_alpha_equation(reg)) return false;  // outra recusa
+  const AlphaEquation e = decode_alpha(reg);
+  if (e.c == AlphaFactorSel::DestinationAlpha)
+    return false;  // sem Ad no shader: recusa BlendEquation
+  const alpha_detail::Coef cs = alpha_detail::coef_of(
+      e.a, e.b, e.d, AlphaColorSel::Source);
+  const alpha_detail::Coef cd = alpha_detail::coef_of(
+      e.a, e.b, e.d, AlphaColorSel::Destination);
+  if (e.c == AlphaFactorSel::Fix) {
+    if (e.fix > 128u && alpha_detail::beta_dual(cd))
+      return false;  // dominio da sonda dual C>128
+    return alpha_detail::premul_harmful_at(cs, cd, e.fix / 128.0);
+  }
+  // C=As: (0,128] sempre; (128,255] so fora do dominio dual.
+  if (alpha_detail::premul_harmful_at(cs, cd, 0.5)) return true;
+  if (!alpha_detail::beta_dual(cd) &&
+      alpha_detail::premul_harmful_at(cs, cd, 1.5))
+    return true;
+  return false;
+}
+// Classe p/ state_key (rt12c): recusa dual C>128 nao arrasta
+// prim sem/identidade nem outro blend real no mesmo batch.
+// 0 = sem ABE/identidade, 1 = dual C>128 (sonda), 2 = outro
+// real. frame_psm CT24 (0x01): C=DstAlpha vira FIX128 exato
+// (dst alfa CPU=0x80), nao e dual C>128.
+constexpr int gs_alpha_blend_class(bool abe, uint64_t reg,
+                                   uint32_t frame_psm) {
+  if (!abe || gs_alpha_identity(reg)) return 0;
+  if (!valid_alpha_equation(reg)) return 2;
+  const AlphaEquation e = decode_alpha(reg);
+  if (e.c == AlphaFactorSel::DestinationAlpha && frame_psm == 0x01u)
+    return 2;  // FIX128: fator dual, mas C nunca passa de 128
+  return gs_alpha_dual_c128(reg) ? 1 : 2;
+}
+
 template <class Sink>
 struct GsAlphaSink {
   Sink& target;

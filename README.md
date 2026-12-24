@@ -10,7 +10,7 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt12b, aguardando revisao IA; rt11 testada log tpv6)
+## Estado em 24/12/2026 (snapshot rt12c, aguardando revisao IA; rt11 testada log tpv6)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
@@ -125,7 +125,29 @@ Fluidez só se mede no Switch real, mesmo clock e mesma cena.
   585.040, blend C>128 recusado 281.486 (sonda: Tegra clampa
   out1.a em [0,1]), gpu_busy estourou (fence_ts sem submit).
   Filme: served 48,2%, ~43% pictures dropadas, census escondia.
-- **rt12b (este snapshot, NÃO entregue; revisão IA antes)**:
+- **rt12c (este snapshot, NÃO entregue; revisão IA antes)**:
+  auditorias fechadas: (1) refuse_fine descartava o touch da
+  barreira seguinte — agora funde via `gpu_refuse_touch_plan`
+  (materializa footprint∪bbox∪touch_read∪touch_write, teto
+  512 páginas; subtract bbox∪touch_write + memo); (2) premul
+  clamp UNORM de out0 — equação nociva (premul fora de [0,1]
+  com dst de sinal oposto) recusa contada no classificador e
+  no plano (`PremulClamp`), modelo host com clamp out0/out1
+  exaustivo A/B/C/D×FIX×As, sonda estágio5 com probe2 de
+  clamp out0>1 e pixels logados (dual C>128 segue recusado:
+  sonda provou clamp); (3) census do filme sem underflow
+  (pics cumulativo `g_cum_pics` + delta clampado); (4)
+  state_key por classe blend (sem/identidade, dual C>128,
+  outro real) + contador dual vs colateral; (5) direct com
+  dirty do outro epoch cruzando o frame materializa em ordem
+  cronológica antes do seed ou fallback scanout (predicado
+  puro testado). Host -O1 rc0 sink_plan/classifier/gif
+  golden D1195719/ipu + ASan sink_plan rc0; sem Eden
+  (memória). NRO e5f6c3a9 (90796088 B, NRO0) fora do repo
+  público. Gate: igual rt12b + probe_px logado, colateral~0,
+  premul só nocivo, refuse_touch/direct_other sem artefato,
+  census drop são, HUD 100%, present vs 33/100/250.
+- **rt12b (snapshot anterior, NÃO entregue)**: 
   correção do bloqueio da revisão da rt12 — a busca do epoch
   do direct em 2 passadas (psm exato primeiro, família
   CT32/CT24 depois) apresentava epoch exato stale/velho no
