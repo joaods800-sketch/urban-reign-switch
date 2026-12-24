@@ -187,6 +187,13 @@ struct Deko3dSinkStats {
   // content-hash (footprint*2048) p/ atribuir o add restante.
   uint64_t rt18_barrier_fast_skip = 0, rt18_hit_sample_n = 0;
   uint64_t rt18_hash_words = 0, rt18_atlas_adj_victim = 0;
+  // rt19 anti-flicker: retry atlas SEM protecao (ultimo
+  // recurso; gate ~0), tamanho do frame-set protegido
+  // (prev acumulado), gate cross-epoch (materializou outro /
+  // subtraiu valid cruzado / px subtraidos).
+  uint64_t rt19_retry_unprotected = 0, rt19_prev_texes = 0;
+  uint64_t rt19_cross_mat = 0, rt19_cross_valid_sub = 0;
+  uint64_t rt19_cross_sub_px = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

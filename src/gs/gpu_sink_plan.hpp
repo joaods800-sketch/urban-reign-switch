@@ -1600,6 +1600,17 @@ struct GpuTexAtlasT {
       if (sl.key == key) { sl.last_use = ++clock; return &sl; }
     return nullptr;
   }
+  // rt19: leitura sem bump de LRU. Os loops de chunk/flush so
+  // conferem o slot ja gravado nos Params; bump ali marcava
+  // TODA textura do pend como recem-usada a cada flush e
+  // distorcia a ordem de eviction (quente de verdade e quem o
+  // add_plan pediu, find() na alocacao/uso).
+  Slot* find_peek(uint64_t key) {
+    if (key == 0) return nullptr;
+    for (Slot& sl : slots)
+      if (sl.key == key) return &sl;
+    return nullptr;
+  }
   // Split guillotine exato: resto SEMPRE representado (sem
   // teto 32px que descartava area). Orientacao preserva o
   // maior retangulo livre: sobra larga -> faixa direita alta;
@@ -1818,6 +1829,107 @@ struct GpuTexAtlasT {
   }
 };
 using GpuTexAtlas = GpuTexAtlasT<>;
+
+// --- rt19 anti-flicker (log rt18b: textura piscando) ----------
+// Furo 1 DIRECT x HELD STALE: Present direct com sucesso
+// retornava cedo sem invalidar held_frame_/cache do scanout
+// CPU; o fallback seguinte exibia held velho (ate held_age>6,
+// cinza sem teto) ou cache hit (!dirty_ apos direct) com frame
+// CPU pre-direct. Alternancia direct atual x held/cache velho
+// = textura piscando. Gate puro: direct sucesso invalida os
+// dois (contado); caminho CPU puro nao muda (guards anti-cinza/
+// preto seguem valendo sobre held nascido de scanout CPU).
+struct GpuPresentStaleGate {
+  bool cached_valid = false;
+  bool held_valid = false;
+  uint64_t held_invalidated = 0, cache_invalidated = 0;
+  void note_cpu_cache() { cached_valid = true; }
+  void note_cpu_held() { held_valid = true; }
+  void invalidate_cache() { cached_valid = false; }
+  void reset() {
+    cached_valid = false; held_valid = false;
+    held_invalidated = cache_invalidated = 0;
+  }
+  // Direct exibiu o frame atual na GPU: nada do scanout CPU
+  // anterior pode voltar a tela. Retorna true se algo caiu.
+  bool note_direct_success() {
+    const bool dropped = cached_valid || held_valid;
+    if (held_valid) ++held_invalidated;
+    if (cached_valid) ++cache_invalidated;
+    cached_valid = false;
+    held_valid = false;
+    return dropped;
+  }
+  bool cache_hit(bool dirty) const {
+    return !dirty && cached_valid;
+  }
+  bool held_usable() const { return held_valid; }
+};
+
+// Furo 2 ATLAS FRAME-SET: prev_texes era sobrescrito a cada
+// flush (so o ultimo agregado) e a 1a alocacao protegia so o
+// pend; alloc_evict single evictava textura quente do frame
+// (present A/B alternando) que re-subia no present seguinte.
+// prev vira uniao acumulada dos frames recentes com teto FIFO
+// (re-uso move p/ o fim: sai quem nao volta ha mais tempo).
+inline constexpr size_t kGpuTexProtectCap = 128;
+inline void gpu_tex_protect_accumulate(
+    std::vector<uint64_t>& set,
+    const std::vector<uint64_t>& frame,
+    size_t cap = kGpuTexProtectCap) {
+  for (uint64_t k : frame) {
+    if (k == 0) continue;
+    for (size_t i = 0; i < set.size(); ++i)
+      if (set[i] == k) {
+        set.erase(set.begin() + int(i));
+        break;
+      }
+    set.push_back(k);
+    while (set.size() > cap) set.erase(set.begin());
+  }
+}
+inline std::vector<uint64_t> gpu_tex_protect_union(
+    const std::vector<uint64_t>& a,
+    const std::vector<uint64_t>& b) {
+  std::vector<uint64_t> out = a;
+  for (uint64_t k : b) {
+    bool seen = false;
+    for (uint64_t x : out) seen = seen || x == k;
+    if (!seen) out.push_back(k);
+  }
+  return out;
+}
+inline bool gpu_tex_protect_contains(
+    const std::vector<uint64_t>& set, uint64_t k) {
+  for (uint64_t x : set)
+    if (x == k) return true;
+  return false;
+}
+
+// Furo 3 VALID STALE CROSS-EPOCH: draw GPU no epoch ativo nao
+// subtraia o valid do OUTRO epoch nem materializava o dirty
+// dele cruzando o dst (so escrita CPU/xfer subtrai os dois, e
+// o guard A-B-A so olhava dirty x dirty com os dois sujos).
+// Outro limpo-mas-valido sobre paginas que o ativo escreve:
+// valid vira stale e o seed seguinte pula a reposicao (pixel
+// pre-escrita volta). Outro dirty cruzando o dst: seed/blend
+// le VRAM velha e o merge dele pode reverter gap do ativo.
+// Gate conservador contado no sink: dirty cruzado materializa
+// o outro ANTES do draw; valid cruzado subtrai as paginas do
+// dst do valid do outro (resto da residencia sobrevive).
+enum class GpuCrossEpochAction : int {
+  None = 0,
+  SubtractValid = 1,
+  MaterializeThenSubtract = 2,
+};
+inline GpuCrossEpochAction gpu_cross_epoch_action(
+    bool other_dirty_cross, bool other_valid_cross) {
+  if (other_dirty_cross)
+    return GpuCrossEpochAction::MaterializeThenSubtract;
+  if (other_valid_cross)
+    return GpuCrossEpochAction::SubtractValid;
+  return GpuCrossEpochAction::None;
+}
 
 // rt15: quantizacao Z24 do merge sem lround por pixel
 // (merge_us=80% do mat_us no dn1d). f clampado [0,1]:

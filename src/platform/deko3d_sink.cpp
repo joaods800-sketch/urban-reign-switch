@@ -181,8 +181,13 @@ struct Deko3dSink::Impl {
   // usadas pelo pend; slot residente no atlas nao re-sobe.
   GpuTexAtlas atlas;
   std::vector<uint64_t> pend_texes;
-  // rt18: chaves do ultimo flush (present corrente); retry
-  // pos-flush protege estas antes de evictar sem protecao.
+  // rt19 furo 2: frame-set acumulado (uniao dos flushes
+  // recentes, teto FIFO 128) -- rt18 sobrescrevia a cada
+  // flush e so o ultimo agregado ficava protegido; textura
+  // quente do frame A/B caia no alloc single e re-subia no
+  // present seguinte (piscando). 1a alocacao protege
+  // pend u prev; retry idem; sem protecao so ultimo recurso
+  // contado (rt19_retry_unprotected).
   std::vector<uint64_t> prev_texes;
   // rt14: protecao de evict = SO pend_texes. A protecao dos 3
   // flushes recentes (rt11) protegia o working set inteiro
@@ -258,6 +263,8 @@ struct Deko3dSink::Impl {
     return true;
   }
   void tex_cache_clear() {
+    prev_texes.clear();  // rt19: atlas reseta junto
+    stats.rt19_prev_texes = 0;
     tex_cache.clear();
     tex_cache_px = 0;
     atlas.reset();
@@ -936,7 +943,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt16_fbref=%llu/%llu/0x%llx/%lld,%lld,%lld,%lld/%lld,%lld,%lld,%lld "
       "rt17_us=%llu/%llu/%llu/%llu/%llu rt17_n=%llu/%llu "
       "rt17_small=%llu/%llu/%llu/%llu rt17_img=%llu/%llu "
-      "rt18=%llu/%llu/%llu/%llu",
+      "rt18=%llu/%llu/%llu/%llu "
+      "rt19=%llu/%llu/%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1117,7 +1125,12 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt18_barrier_fast_skip,
       (unsigned long long)s.rt18_hit_sample_n,
       (unsigned long long)s.rt18_hash_words,
-      (unsigned long long)s.rt18_atlas_adj_victim);
+      (unsigned long long)s.rt18_atlas_adj_victim,
+      (unsigned long long)s.rt19_retry_unprotected,
+      (unsigned long long)s.rt19_prev_texes,
+      (unsigned long long)s.rt19_cross_mat,
+      (unsigned long long)s.rt19_cross_valid_sub,
+      (unsigned long long)s.rt19_cross_sub_px);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1450,6 +1463,71 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                                plan.zpsm, plan.frame_psm);
     }
   }
+  // rt19 furo 3 VALID STALE CROSS-EPOCH (gate conservador
+  // contado; mecanismo em gpu_sink_plan.hpp): dst do plano
+  // (paginas FB+Z dos subrects) x dirty/valid do OUTRO epoch.
+  // Dirty cruzado: materializa o outro ANTES deste draw
+  // (seed/blend nao le VRAM velha, merge dele nao reverte
+  // gap). Valid cruzado: subtrai as paginas do dst do valid
+  // do outro (seed seguinte repoe da VRAM; resto residente
+  // sobrevive). Pend do ativo nao submetido nao entra: foi
+  // gated no add dele; materializar o outro nao flush o pend.
+  if (epochs_ > 1) {
+    const int other_i = 1 - active_;
+    GpuResidentState& ort = rt_[other_i];
+    if (ort.key_valid &&
+        (!ort.dirty_rects.empty() || !ort.dirty_z_rects.empty() ||
+         !ort.color_valid_rects.empty() ||
+         !ort.depth_valid_rects.empty())) {
+      std::vector<uint32_t> dst_pages;
+      for (const GpuRect& r : subrects) {
+        gpu_rect_pages(r, plan.fbp, plan.fbw, plan.frame_psm,
+                       dst_pages);
+        gpu_rect_pages(r, plan.zbp, plan.fbw, plan.zpsm,
+                       dst_pages);
+      }
+      std::sort(dst_pages.begin(), dst_pages.end());
+      dst_pages.erase(
+          std::unique(dst_pages.begin(), dst_pages.end()),
+          dst_pages.end());
+      auto crosses = [&](const std::vector<GpuRect>& rects,
+                         uint32_t base, uint32_t psm) {
+        for (const GpuRect& r : rects)
+          if (gpu_rect_hits_pages(r, base, ort.fbw, psm,
+                                  dst_pages))
+            return true;
+        return false;
+      };
+      const bool dirty_cross =
+          crosses(ort.dirty_rects, ort.fbp, ort.frame_psm) ||
+          crosses(ort.dirty_z_rects, ort.zbp, ort.zpsm);
+      const bool valid_cross =
+          crosses(ort.color_valid_rects, ort.fbp,
+                  ort.frame_psm) ||
+          crosses(ort.depth_valid_rects, ort.zbp, ort.zpsm);
+      const GpuCrossEpochAction act =
+          gpu_cross_epoch_action(dirty_cross, valid_cross);
+      if (act == GpuCrossEpochAction::MaterializeThenSubtract) {
+        if (!materialize_slot(other_i, true))
+          return GpuSinkRefusal::Dead;
+        ++stats.rt19_cross_mat;
+      }
+      if (act != GpuCrossEpochAction::None) {
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        for (uint32_t pg : dst_pages) {
+          if (!ranges.empty() && ranges.back().second == pg)
+            ++ranges.back().second;
+          else
+            ranges.push_back({pg, pg + 1u});
+        }
+        const int64_t sub_px = ort.subtract_write_pages(ranges);
+        if (sub_px > 0) {
+          ++stats.rt19_cross_valid_sub;
+          stats.rt19_cross_sub_px += uint64_t(sub_px);
+        }
+      }
+    }
+  }
   // Hit residente: telemetria pura (nao decide seed/flush).
   // rt18: amostra 1/64 e sem copiar eff_color/eff_depth nem
   // gpu_rects_add do pend por batch (q7yw add 41ms/p).
@@ -1595,6 +1673,8 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
           const uint64_t k = tex_cache[i].key;
           if (k == tkey) continue;
           if (pend_has_tex(k)) continue;
+          // rt19: mesma protecao frame-set no LRU de decode.
+          if (gpu_tex_protect_contains(prev_texes, k)) continue;
           if (lru == tex_cache.size() ||
               tex_cache[i].last_use < tex_cache[lru].last_use)
             lru = i;
@@ -1621,9 +1701,12 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       // Budget de 4 vitimas com pend vivo: fail_prot destrutivo
       // evictava todos os nao-protegidos antes do flush-retry
       // (revisao rt15); acima do budget, flush preserva mais.
-      slot = atlas.alloc_evict_multi(tkey, plan.texture.upload_w(),
-                                     plan.texture.upload_h(),
-                                     pend_texes, 4);
+      // rt19 furo 2: 1a chamada protege pend u prev (frame-set
+      // acumulado), nao so o pend -- alloc single nao mata
+      // textura quente do frame.
+      slot = atlas.alloc_evict_multi(
+          tkey, plan.texture.upload_w(), plan.texture.upload_h(),
+          gpu_tex_protect_union(pend_texes, prev_texes), 4);
       if (!slot) {
         if (!pend_segs.empty() && !flush_aggregate())
           return GpuSinkRefusal::Dead;
@@ -1634,11 +1717,13 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                                        plan.texture.upload_w(),
                                        plan.texture.upload_h(),
                                        prev_texes, 4);
-        if (!slot)
+        if (!slot) {
+          ++stats.rt19_retry_unprotected;  // gate: ~0
           slot = atlas.alloc_evict_multi(tkey,
                                          plan.texture.upload_w(),
                                          plan.texture.upload_h(),
                                          {});
+        }
       }
       stats.atlas_evictions = atlas.evictions;
       stats.rt11_atlas_split = atlas.splits;
@@ -1668,7 +1753,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     if (!slot->uploaded && !pend_segs.empty()) {
       uint64_t pend_up_px = 0;
       for (uint64_t k : pend_texes) {
-        GpuTexAtlas::Slot* sl = atlas.find(k);
+        GpuTexAtlas::Slot* sl = atlas.find_peek(k);  // rt19
         if (sl && !sl->uploaded)
           pend_up_px += uint64_t(sl->w) * uint64_t(sl->h);
       }
@@ -1678,7 +1763,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       if ((pend_up_px + this_px) * 4u > kTexBytes) {
         if (!flush_aggregate()) return GpuSinkRefusal::Dead;
         ++stats.rt16_tex_chunk_flush;
-        slot = atlas.find(tkey);
+        slot = atlas.find_peek(tkey);  // rt19: sem bump
         if (!slot) return GpuSinkRefusal::Dead;  // bind perdido
         tex_slot_x = slot->x;
         tex_slot_y = slot->y;
@@ -2045,7 +2130,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
   std::vector<TexUp> tex_ups;
   uint32_t tex_off = 0;
   for (uint64_t k : pend_texes) {
-    GpuTexAtlas::Slot* sl = atlas.find(k);
+    GpuTexAtlas::Slot* sl = atlas.find_peek(k);  // rt19
     if (!sl) {  // bind de textura perdida: mata contado
       kill("deko3d sink atlas slot lost (bind recusado)");
       return false;
@@ -2296,7 +2381,8 @@ bool Deko3dSink::Impl::flush_aggregate() {
   pend_verts.clear();
   pend_segs.clear();
   pend_tris = 0;
-  prev_texes = pend_texes;
+  gpu_tex_protect_accumulate(prev_texes, pend_texes);
+  stats.rt19_prev_texes = prev_texes.size();
   pend_texes.clear();
   return true;
 }

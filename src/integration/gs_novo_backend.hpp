@@ -54,6 +54,8 @@ struct GsNovoBackendStats {
   uint64_t rt11_direct_prepare_fail = 0, rt11_direct_cb_fail = 0;
   uint64_t rt11_direct_no_cb = 0;
   uint64_t nz_buf_log_lines = 0;
+  // rt19: held/cache invalidados por direct sucesso (furo 1).
+  uint64_t rt19_held_inv = 0, rt19_cache_inv = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -68,7 +70,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);  // invalida epoch
     vram_.clear(0);
     stats_ = GsNovoBackendStats{};
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); cached_present_valid_=false; held_frame_.clear(); held_age_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     gif_capture_.clear();
     has_vsync_ = false;
     latest_dispfb1_ = 0;
@@ -85,7 +87,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.reset_stats();
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);
     vram_.clear(0);
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); cached_present_valid_=false; held_frame_.clear(); held_age_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     dirty_ = true;
   }
 
@@ -288,6 +290,15 @@ class GsNovoBackend final : public GSRasterBackend {
         if (prepared && !cb_ok) ++stats_.rt11_direct_cb_fail;
         if (cb_ok) {
           dirty_ = false;
+          // rt19 furo 1: direct exibiu o frame atual; held/cache
+          // do scanout CPU sao pre-direct e NUNCA podem voltar
+          // (fallback exibia held velho/cache hit = piscando).
+          if (present_gate_.note_direct_success()) {
+            stats_.rt19_held_inv = present_gate_.held_invalidated;
+            stats_.rt19_cache_inv = present_gate_.cache_invalidated;
+            held_frame_.clear(); held_age_ = 0;
+            held_w_ = held_h_ = 0;
+          }
           if (choice.cand >= 0) ++stats_.direct_frame;
           stats_.last_presented_fbp = choice.fbp;
           stats_.last_presented_psm = choice.psm;
@@ -295,7 +306,7 @@ class GsNovoBackend final : public GSRasterBackend {
               (stats_.present_count % 30u) == 0) {
             char dl[640];
             std::snprintf(dl, sizeof(dl),
-              "GS-DIRECT rt11 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu\n",
+              "GS-DIRECT rt11 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu rt19_inv=%llu/%llu\n",
               (unsigned long long)stats_.present_count, fbp, psm,
               choice.fbp, choice.fbw, choice.psm, choice.cand, w, h,
               (unsigned long long)stats_.direct_frame,
@@ -303,7 +314,9 @@ class GsNovoBackend final : public GSRasterBackend {
               (unsigned long long)stats_.direct_skip_incomplete,
               (unsigned long long)core_.stats().gpu_diverted_tris,
               (unsigned long long)core_.stats().gpu_submit_tier_prims[3],
-              (unsigned long long)core_.stats().gpu_fallback_tris);
+              (unsigned long long)core_.stats().gpu_fallback_tris,
+              (unsigned long long)stats_.rt19_held_inv,
+              (unsigned long long)stats_.rt19_cache_inv);
 #ifdef UR_NOVO_HAS_LOG
             urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
             if (gpu_sink_owned_) { char gsl[6144];  // rt16: cauda rt16_* nao trunca;
@@ -388,7 +401,7 @@ class GsNovoBackend final : public GSRasterBackend {
     const uint64_t cache_key = eff_dispfb ^ (display << 1) ^ (uint64_t(w) << 40) ^ (uint64_t(h) << 52) ^ pmode
         ^ (uint64_t(core_.active_fbp(0)) << 21) ^ (uint64_t(core_.active_fbp(1)) << 30)
         ^ (uint64_t(core_.active_psm(0)) << 12) ^ (uint64_t(core_.active_psm(1)) << 17);
-    if (!dirty_ && cached_present_valid_ && cache_key == cached_key_) {
+    if (present_gate_.cache_hit(dirty_) && cache_key == cached_key_) {
       ++stats_.present_cache_hits;
       PresentationFrame frame;
       frame.width = cached_w_; frame.height = cached_h_;
@@ -529,14 +542,22 @@ class GsNovoBackend final : public GSRasterBackend {
         black_uniform = black*10>tot*9;
         held_has_content = held_nz*10>tot;
       }
-      if (gray_uniform || (black_uniform && held_has_content && held_age_<=12u))
+      // rt19: held so segura se nasceu de scanout CPU e nao foi
+      // invalidado por direct (held vazio pos-direct nao pode
+      // virar frame vazio no guard anti-cinza).
+      const bool held_ok = present_gate_.held_usable() &&
+          held_frame_.size() == rgba.size();
+      if ((gray_uniform && held_ok) ||
+          (black_uniform && held_has_content && held_age_<=12u))
         { out = &held_frame_; ++held_age_; }
       else if (copy_phase || stats_.present_count <= 3u || held_frame_.size() != rgba.size() || held_age_ > 6u)
         { held_frame_.swap(rgba); out = &held_frame_;
-          held_w_ = w; held_h_ = h; held_age_ = 0; }
+          held_w_ = w; held_h_ = h; held_age_ = 0;
+          present_gate_.note_cpu_held(); }
       else
         { out = &held_frame_; ++held_age_; }
-    } else if (disp_nz <= 32u && held_frame_.size() == rgba.size() && held_w_ == w && held_h_ == h) {
+    } else if (disp_nz <= 32u && present_gate_.held_usable() &&
+               held_frame_.size() == rgba.size() && held_w_ == w && held_h_ == h) {
       out = &held_frame_;
       presented_fbp = 0u; presented_psm = sw::PSMCT32;
     }
@@ -952,12 +973,12 @@ class GsNovoBackend final : public GSRasterBackend {
       cached_rgba_.swap(rgba);
       cached_w_ = w; cached_h_ = h; cached_fbp_ = presented_fbp;
       cached_seq_ = content_seq_;
-      cached_key_ = cache_key; cached_present_valid_ = true;
+      cached_key_ = cache_key; present_gate_.note_cpu_cache();
     } else {
       // Held: copiar 1,1MB/present p/ cache que no combate nunca
       // acerta (cache_hits=1 no log) era fila pura. Invalida: o
       // present idle seguinte recomputa o scanout, mesmo resultado.
-      cached_present_valid_ = false;
+      present_gate_.invalidate_cache();
     }
     return frame;
   }
@@ -1107,7 +1128,7 @@ class GsNovoBackend final : public GSRasterBackend {
   uint32_t cached_w_ = 0, cached_h_ = 0, cached_fbp_ = 0;
   uint64_t cached_seq_ = 0;
   uint64_t cached_key_ = 0;
-  bool cached_present_valid_ = false;
+  GpuPresentStaleGate present_gate_;  // rt19 furo 1
   void append_qword(const uint8_t* bytes) {
     if (raw_batch_.push_qword(bytes)) flush_raw_batch();
   }

@@ -10,7 +10,31 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt18b NAO entregue; rt17 testada log q7yw)
+## Estado em 24/12/2026 (snapshot rt19 NAO entregue; rt17 testada log q7yw)
+
+- **rt19 (snapshot d4c13a6 local, NAO entregue)**: Joao
+  ainda ve textura piscando pos-rt18b; tres furos auditados
+  corrigidos em pilha unica. (1) DIRECT x HELD STALE
+  (hipotese principal): direct sucesso nao invalidava
+  held/cache do scanout CPU e o fallback exibia frame
+  pre-direct; gate puro invalida os dois contado
+  (rt19_inv), guards anti-cinza/preto do CPU puro intactos.
+  (2) ATLAS FRAME-SET: prev_texes sobrescrito a cada flush
+  e 1a alocacao so protegia pend; prev vira uniao acumulada
+  FIFO teto128, 1a chamada protege pend u prev, find_peek
+  sem bump em chunk/flush, mesma protecao no LRU decode,
+  contador retry desprotegido. (3) VALID STALE CROSS-EPOCH:
+  draw GPU nao subtraia valid do outro epoch nem
+  materializava dirty dele cruzando o dst; gate conservador
+  contado materializa outro antes / subtrai valid cruzado
+  (rt19=retry_unprot/prev/cross_mat/cross_sub/cross_px).
+  Host sink_plan/classifier/gif rc0 golden D1195719,
+  ASan+UBSan rc0, traces novos dos tres furos. NRO fora do
+  repo sha256
+  330ab0250cbd394aaa495a05ced7630cee794682a0b59d0cad616735c9975e59
+  (90812472 B). Eden nao rodado. Gate: flicker zero,
+  direct>=78%, evict/p<2, retry desprotegido ~0, tex_up/p<3,
+  HUD 100%, barra segmentada, zero artefato, tela manda.
 
 - **rt18b (snapshot 4bafbec local, NAO entregue)**:
   bloqueio GPT rt18: rollback atlas incompleto (snapshot

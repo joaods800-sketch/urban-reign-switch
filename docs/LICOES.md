@@ -1942,3 +1942,54 @@ fail_*/evictions/multi_* nao contam tentativa multi falha
 Gate proximo log igual rt18 (flicker zero, evict/p<2,
 retry/p<0,2, tex_up/p<3, barrier/add/strips caindo,
 direct>=78%, HUD100%, zero artefato, tela manda).
+
+rt19 (24/12/2026, Joao ainda ve textura piscando pos-rt18b;
+tres furos auditados, pilha unica, HUD/fallback/watchdog
+intocados, NVDEC fora):
+1. DIRECT x HELD STALE (hipotese principal): Present direct
+sucesso retornava cedo sem invalidar held/cache do scanout
+CPU; fallback exibia held velho (ate held_age>6, cinza sem
+teto) ou cache hit (!dirty_ pos-direct) pre-direct --
+alternancia direct atual x held/cache velho = piscando.
+Gate puro GpuPresentStaleGate: direct sucesso invalida
+held+cache contado (rt19_inv no GS-DIRECT); guards
+anti-cinza/preto do CPU puro intactos (held pos-direct
+vazio nao vira frame vazio no anti-cinza).
+2. ATLAS FRAME-SET: prev_texes sobrescrito a cada flush e
+1a alocacao protegia so pend (alloc single matava quente
+A/B). prev = uniao acumulada FIFO teto128 (re-uso move p/
+fim), 1a chamada protege pend u prev, find_peek sem bump
+nos loops chunk/flush, mesma protecao no LRU de decode,
+contador rt19_retry_unprotected (gate ~0).
+3. VALID STALE CROSS-EPOCH (mecanismo achado): draw GPU no
+ativo nao subtraia valid do outro nem materializava dirty
+dele cruzando o dst (so CPU/xfer subtrai os dois; A-B-A so
+dirty x dirty com os dois sujos). Outro limpo-valido sobre
+paginas escritas = valid stale, seed pula reposicao; outro
+dirty cruzando dst = seed/blend le VRAM velha e merge dele
+reverte gap. Gate conservador contado em add_plan pos-
+selecao de epoch: dirty cruzado materializa outro antes
+(rt19_cross_mat), valid cruzado subtrai paginas do dst do
+valid do outro (rt19_cross_valid_sub/px); telemetria
+rt19=retry_unprot/prev_texes/cross_mat/cross_sub/cross_px.
+Provas host: test_rt19_pure (trace direct->fallback sem
+held/cache; atlas A/B single-fit sem prev mata quente, com
+pend u prev mata frio; FIFO/find_peek; tabela cross +
+subtract valid fullscreen), sink_plan/classifier/gif rc0
+golden D1195719, ASan+UBSan sink_plan rc0. Revisao
+read-only do diff na mesma sessao (spawn indisponivel na
+profundidade): LIBERA com ressalvas -- protecao 128 pode
+forcar flush-retry (contador prova), gate cross pode
+materializar outro em alternancia cena/HUD (contador
+prova custo), cinza pos-direct renova held com o cinza
+atual (verdade da VRAM materializada, nao stale).
+Build: devkitpro restaurado backup, sync ur_novo 4
+arquivos diff vazio, threaded -O3 + sink -O2, ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp HOMEBREW/NRO0,
+strings rt19=/rt19_inv no ELF. NRO
+entrega-jogo/urban-gpu-rt19.nro sha256
+330ab0250cbd394aaa495a05ced7630cee794682a0b59d0cad616735c9975e59
+(90812472 B), NAO entregue ao Joao. Eden nao rodado.
+Gate proximo log (mesmo clock/cena, tela manda): flicker
+zero, direct>=78%, evict/p<2, retry desprotegido ~0,
+tex_up/p<3, HUD 100%, barra segmentada, zero artefato.

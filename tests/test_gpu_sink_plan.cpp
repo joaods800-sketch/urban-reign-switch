@@ -2354,6 +2354,104 @@ static void test_rt18_pure() {
   std::printf("rt18_pure: minus/coalesce oraculo + atlas adj OK\n");
 }
 
+static void test_rt19_pure() {
+  // Furo 1: CPU frame -> direct -> fallback NAO pode reusar
+  // held/cache pre-direct; CPU puro segue reusando.
+  {
+    GpuPresentStaleGate g;
+    g.note_cpu_held(); g.note_cpu_cache();
+    CHECK(g.held_usable() && g.cache_hit(false));
+    CHECK(!g.cache_hit(true));  // dirty nunca hit
+    CHECK(g.note_direct_success());
+    CHECK(!g.held_usable() && !g.cache_hit(false));
+    CHECK(g.held_invalidated == 1 && g.cache_invalidated == 1);
+    CHECK(!g.note_direct_success());  // nada p/ invalidar
+    CHECK(g.held_invalidated == 1);
+    // Fallback CPU recomputa e volta a segurar (guards puros).
+    g.note_cpu_held(); g.note_cpu_cache();
+    CHECK(g.held_usable() && g.cache_hit(false));
+    g.invalidate_cache();  // held nao vira cache
+    CHECK(g.held_usable() && !g.cache_hit(false));
+    g.reset();
+    CHECK(!g.held_usable() && g.held_invalidated == 0);
+  }
+  // Furo 2 trace A/B: atlas 256 cheio A,B quentes (frame-set),
+  // D no pend, C frio. Sem prev (so pend) o alloc single mata
+  // A (LRU quente); com pend u prev mata C e A/B sobrevivem.
+  {
+    auto build = []() {
+      GpuTexAtlasT<256, 256> at;
+      CHECK(at.alloc(11, 128, 128));  // A quente frame
+      CHECK(at.alloc(22, 128, 128));  // B quente frame
+      CHECK(at.alloc(33, 128, 128));  // C frio
+      CHECK(at.alloc(44, 128, 128));  // D pend
+      CHECK(at.find(22) && at.find(33) && at.find(44));
+      return at;  // A = LRU
+    };
+    {  // sem correcao: protege so pend {44}
+      auto at = build();
+      CHECK(at.alloc_evict_multi(66, 128, 128, {44}, 4));
+      CHECK(at.find_peek(11) == nullptr);  // quente morreu
+    }
+    {  // rt19: pend u prev acumulado {44} u {11,22}
+      auto at = build();
+      const auto prot = gpu_tex_protect_union({44}, {11, 22});
+      CHECK(at.alloc_evict_multi(66, 128, 128, prot, 4));
+      CHECK(at.find_peek(11) && at.find_peek(22));
+      CHECK(at.find_peek(44) && at.find_peek(66));
+      CHECK(at.find_peek(33) == nullptr);  // frio pagou
+    }
+    // find_peek nao bumpa LRU nem clock.
+    auto at = build();
+    const uint64_t clk = at.clock;
+    const uint64_t lu = at.find_peek(11)->last_use;
+    CHECK(at.find_peek(11) && at.clock == clk);
+    CHECK(at.find_peek(11)->last_use == lu);
+    CHECK(at.find_peek(999) == nullptr);
+    // Uniao acumulada FIFO teto: re-uso move p/ fim.
+    std::vector<uint64_t> prev;
+    gpu_tex_protect_accumulate(prev, {1, 2}, 3);
+    gpu_tex_protect_accumulate(prev, {3, 1}, 3);
+    CHECK((prev == std::vector<uint64_t>{2, 3, 1}));
+    gpu_tex_protect_accumulate(prev, {4}, 3);
+    CHECK((prev == std::vector<uint64_t>{3, 1, 4}));
+    gpu_tex_protect_accumulate(prev, {0, 4}, 3);  // 0 fora
+    CHECK((prev == std::vector<uint64_t>{3, 1, 4}));
+    CHECK(gpu_tex_protect_contains(prev, 1));
+    CHECK(!gpu_tex_protect_contains(prev, 2));
+    // Frame A depois B: prev guarda os dois (rt18 so o ultimo).
+    std::vector<uint64_t> fs;
+    gpu_tex_protect_accumulate(fs, {11, 22});
+    gpu_tex_protect_accumulate(fs, {33});
+    CHECK(fs.size() == 3 && gpu_tex_protect_contains(fs, 11));
+  }
+  // Furo 3: tabela de acao + subtract do valid cruzado.
+  {
+    CHECK(gpu_cross_epoch_action(false, false) ==
+          GpuCrossEpochAction::None);
+    CHECK(gpu_cross_epoch_action(false, true) ==
+          GpuCrossEpochAction::SubtractValid);
+    CHECK(gpu_cross_epoch_action(true, false) ==
+          GpuCrossEpochAction::MaterializeThenSubtract);
+    CHECK(gpu_cross_epoch_action(true, true) ==
+          GpuCrossEpochAction::MaterializeThenSubtract);
+    // Outro epoch valido fullscreen; dst cobre tudo: valid
+    // subtraido nao pode mais pular seed (stale).
+    GpuResidentState rt;
+    rt.begin_epoch(0, 10, 140, 0x30, 0);
+    rt.note_draw(GpuRect{0, 0, 640, 448}, true, true);
+    CHECK(!rt.color_valid_rects.empty());
+    const int64_t sub = rt.subtract_write_pages({{0u, 140u}});
+    CHECK(sub > 0);
+    int64_t valid_px = 0;
+    for (const GpuRect& r : rt.color_valid_rects)
+      valid_px += r.area();
+    CHECK(valid_px == 0);
+  }
+  std::printf("rt19_pure: direct x held, frame-set A/B, "
+              "cross-epoch OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2392,6 +2490,7 @@ int main() {
   test_rt16_pure();
   test_rt17_pure();
   test_rt18_pure();
+  test_rt19_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();
