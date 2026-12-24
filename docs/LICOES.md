@@ -1447,3 +1447,51 @@ direct_frame maioria, nokey~0, psmflex>0, HUD 100%, zero
 artefato, submit maioria real, replay/readback caindo,
 gpu_busy são, present vs 33/100/250, filme served% subindo
 com shown_frames/drop honestos e worker core3 rc ok.
+
+## rt12b (24/12/2026) — bloqueio revisão rt12: direct epoch fresco
+
+Revisão bloqueou a rt12 (fedfd11): em direct_present_prepare2
+a busca em 2 passadas (psm exato primeiro, família CT32/CT24
+depois) fazia epoch exato stale/velho no mesmo fbp vencer o
+epoch flex (CT24) mais novo — pixel velho silencioso, sem
+fallback (o frescor rt11b só rodava DEPOIS da escolha, e
+exato velho mas dirty passava nele). Correção: escolha única
+pura gpu_direct_epoch_pick (gpu_sink_plan.hpp) entre todos os
+candidatos fbp+fbw (exato ou família CT32/CT24; CT16/CT16S só
+exato, nunca flex; alias Z 16-bit fbp==zbp nunca, e não
+bloqueia o outro slot; fbw divergente conta nofbw e não casa)
+pelo mais fresco: seq da última escrita maior vence, empate
+ativo depois exato. Frescor rt11b virou filtro ANTES da
+escolha (não-ativo sem dirty novo = stale fora; sem dirty e
+sem valid = vazio fora; ambos stale = fallback scanout CPU).
+Detalhe: o sink passa last_draw_seq_ novo (não dirty_seq_
+cru, que zera no materialize — epoch ativo materializado,
+conteúdo mais novo já mergeado com valid mantido, perderia
+pra dirty velho do outro epoch; entre dirty os dois seqs
+ordenam igual). Seed segue lendo VRAM com frame_psm do epoch
+ESCOLHIDO. Telemetria rt12b_direct_fresh conta quando a
+escolha difere da busca exato-primeiro antiga; nokey agora só
+sem candidato fbp+fbw+compat (stale conta empty, alias conta
+zepoch/skip_z).
+
+Prova host pura test_rt12b_pure: exato stale vs flex novo,
+exato velho dirty vs flex novo, flex stale/velho vs exato
+novo (choice CT32 e CT24), ambos stale = fallback, ativo
+materializado vence dirty velho, CT16 fora do flex, alias
+140/Z bloqueado sem bloquear o outro, fbw divergente,
+empate de seq, epochs_=1. Host -O1 rc0: test_gpu_sink_plan
+(rt12b_pure), test_gpu_classifier, test_gif golden D1195719;
+ASan+UBSan sink_plan rc0. Sem Eden (memória, como rt12).
+Build Switch mesmo caminho rt12: sync ur_novo diff vazio,
+threaded -O3 + sink -O2, ar 74 objetos, relink libdeko3d
+(não-debug), elf2nro --nacp. NRO entrega-jogo/urban-gpu-rt12.nro
+NOVO sha256
+e493e29e8368c4a7b97cccab007edf2739c9eb5f24b1fd2afba04e3225599bbf
+(90759224 B, NRO0, strings GS-DIRECT/rt12b_direct_fresh/
+MOVIE-END; substitui o 84abf594 da rt12 bloqueada).
+NÃO entregue; revisão IA do pai decide libera/bloqueia.
+
+Gate do próximo log (mesmo clock/cena, tela manda): igual ao
+da rt12 + rt12b_direct_fresh>0 prova que o conserto engatou
+sem pixel velho (HUD 100%, zero artefato), direct_frame
+maioria, nokey~0, psmflex>0, present vs 33/100/250.

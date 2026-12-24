@@ -407,6 +407,96 @@ inline bool gpu_direct_psm_compat(uint32_t choice_psm,
                    epoch_psm == sw::PSMCT24;
   return c32 && e32;
 }
+// rt12b (bloqueio revisao rt12): a busca em 2 passadas (psm
+// exato primeiro, flex depois) apresentava epoch exato STALE
+// no mesmo fbp por cima do epoch flex (CT24) mais novo --
+// pixel velho silencioso, sem fallback. Escolha unica entre
+// TODOS os candidatos (fbp+fbw, exato ou familia CT32/CT24;
+// CT16/CT16S so exato, nunca flex; alias Z 16-bit fbp==zbp
+// nunca) pelo MAIS FRESCO: dirty_seq (seq da ultima escrita
+// no epoch) maior vence; empate: ativo, depois exato.
+// Frescor rt11b mantido como filtro ANTES da escolha:
+// nao-ativo sem dirty novo = stale fora; sem dirty e sem
+// valid = vazio fora. Sem candidato fresco: slot=-1
+// (fallback scanout CPU). O sink passa em dirty_seq o
+// last_draw_seq_ (NAO dirty_seq_ cru: esse zera no
+// materialize, e epoch ativo materializado -- conteudo mais
+// novo ja mergeado, valid mantido -- perderia p/ dirty velho
+// do outro epoch). Entre epochs dirty os dois seqs ordenam
+// igual (dirty_seq_ = ultima escrita enquanto dirty).
+struct GpuDirectEpochCand {
+  bool key_valid = false;
+  uint32_t fbp = 0, fbw = 0, frame_psm = 0, zbp = 0;
+  bool active = false;
+  uint64_t dirty_batches = 0;  // dirty nao materializado
+  uint64_t dirty_seq = 0;      // seq da ultima escrita
+  bool color_valid_empty = true;
+};
+struct GpuDirectEpochPick {
+  int slot = -1;          // -1 = fallback scanout CPU
+  bool psmflex = false;   // escolhido e familia, nao exato
+  bool key_found = false; // houve fbp+fbw+compat (mesmo stale/Z)
+  bool z_blocked = false; // candidato alias Z recusado
+  bool stale_blocked = false;  // candidato stale/vazio recusado
+  int nofbw = 0;          // fbp casa, fbw diverge
+  // Escolha difere da busca antiga (exato-primeiro, ativo
+  // primeiro dentro da passada): telemetria do conserto.
+  bool overrode_exact_first = false;
+};
+inline GpuDirectEpochPick gpu_direct_epoch_pick(
+    uint32_t fbp, uint32_t fbw, uint32_t psm,
+    const GpuDirectEpochCand* cands, int n) {
+  GpuDirectEpochPick pick;
+  int old_exact = -1, old_flex = -1;
+  // Ordem da busca antiga p/ telemetria: ativo primeiro.
+  int order[2] = {0, 1};
+  if (n > 1 && cands[1].active && !cands[0].active) {
+    order[0] = 1; order[1] = 0;
+  }
+  for (int oi = 0; oi < n; ++oi) {
+    const int i = order[oi];
+    const GpuDirectEpochCand& c = cands[i];
+    if (!c.key_valid || c.fbp != fbp) continue;
+    if (c.fbw != fbw) { ++pick.nofbw; continue; }
+    if (!gpu_direct_psm_compat(psm, c.frame_psm)) continue;
+    pick.key_found = true;
+    const bool exact = c.frame_psm == psm;
+    if (exact && old_exact < 0) old_exact = i;
+    if (!exact && old_flex < 0) old_flex = i;
+    // Alias depth/copia 16-bit (fbp==zbp, ex. 140): nunca
+    // apresenta, e nao bloqueia candidato fresco do outro slot.
+    if ((c.frame_psm == sw::PSMCT16 ||
+         c.frame_psm == sw::PSMCT16S) && c.fbp == c.zbp) {
+      pick.z_blocked = true;
+      continue;
+    }
+    // Frescor rt11b: nao-ativo sem dirty novo e stale.
+    if (!c.active && c.dirty_batches == 0) {
+      pick.stale_blocked = true;
+      continue;
+    }
+    if (c.dirty_batches == 0 && c.color_valid_empty) {
+      pick.stale_blocked = true;
+      continue;
+    }
+    if (pick.slot >= 0) {
+      const GpuDirectEpochCand& b = cands[pick.slot];
+      const bool b_exact = b.frame_psm == psm;
+      const bool better =
+          c.dirty_seq > b.dirty_seq ||
+          (c.dirty_seq == b.dirty_seq && c.active && !b.active) ||
+          (c.dirty_seq == b.dirty_seq && c.active == b.active &&
+           exact && !b_exact);
+      if (!better) continue;
+    }
+    pick.slot = i;
+    pick.psmflex = !exact;
+  }
+  const int old_pick = old_exact >= 0 ? old_exact : old_flex;
+  pick.overrode_exact_first =
+      pick.slot >= 0 && old_pick >= 0 && old_pick != pick.slot;
+  return pick;
+}
 // rt12 fence GPU%: delta submit->fence so conta com ts valido e
 // capado no timeout do fence (slot sem submit somava desde a
 // epoch do Clock: 1,4e16 us no log tpv6).

@@ -180,8 +180,12 @@ struct Deko3dSink::Impl {
       }
     return out;
   }
-  // rt11 cronologia: seq do 1o dirty nao materializado por epoch.
+  // rt11 cronologia: seq da ultima escrita dirty por epoch
+  // (zera no materialize: ordem de merge). last_draw_seq_ e a
+  // mesma seq SEM zerar no materialize: frescor do direct
+  // rt12b (epoch materializado segue sendo o conteudo novo).
   uint64_t dirty_seq_[2] = {};
+  uint64_t last_draw_seq_[2] = {};
   uint64_t draw_seq_ = 0;
   bool pend_has_tex(uint64_t k) const {
     for (uint64_t x : pend_texes) if (x == k) return true;
@@ -326,6 +330,7 @@ void Deko3dSink::Impl::account_lost() {
   dirty_batches_[0] = dirty_batches_[1] = 0;
   dirty_tris_[0] = dirty_tris_[1] = 0;
   dirty_seq_[0] = dirty_seq_[1] = 0;
+  last_draw_seq_[0] = last_draw_seq_[1] = 0;
   recent_flushes.clear();
   pend_verts.clear();
   pend_segs.clear();
@@ -854,7 +859,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt11_seed_z=%llu rt11_refuse_mat=%llu/%llu rt11_matorder=%llu "
       "rt11_atlas_split=%llu rt11_recent_prot=%llu rt11_dual_c128=%llu/%llu/%d "
       "rt11_direct_zepoch=%llu rt11_direct_nokey=%llu/%llu rt11_wrap=%llu rt11_gpu_busy_us_est=%llu/%llu "
-      "rt12_direct_psmflex=%llu rt12_direct_nofbw=%llu rt12_fence_ts_invalid=%llu rt12_feedback_snapshot=%llu",
+      "rt12_direct_psmflex=%llu rt12_direct_nofbw=%llu rt12_fence_ts_invalid=%llu rt12_feedback_snapshot=%llu "
+      "rt12b_direct_fresh=%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -968,7 +974,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt12_direct_psmflex,
       (unsigned long long)s.rt12_direct_nofbw,
       (unsigned long long)s.rt12_fence_ts_invalid,
-      (unsigned long long)s.rt12_feedback_snapshot);
+      (unsigned long long)s.rt12_feedback_snapshot,
+      (unsigned long long)s.rt12b_direct_fresh);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1265,6 +1272,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
           return GpuSinkRefusal::Dead;
       }
       active_ = target;
+      last_draw_seq_[active_] = 0;  // epoch novo, sem escrita
       rt_[active_].begin_epoch(plan.fbp, plan.fbw, plan.zbp,
                                plan.zpsm, plan.frame_psm);
     }
@@ -1585,6 +1593,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     i0 = i1;
   }
   dirty_seq_[active_] = ++draw_seq_;  // rt11b: ultima escrita
+  last_draw_seq_[active_] = draw_seq_;  // rt12b: nao zera no mat
   ++dirty_batches_[active_];
   dirty_tris_[active_] += plan.tris.size();
   ++stats.batches_accepted;
@@ -2470,62 +2479,47 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
   if (w <= 0 || h <= 0 || w > kGpuRtMaxW || h > kGpuRtMaxH)
     return fallback();
   if (!im.flush_aggregate()) return fallback();
-  int slot_i = -1;
-  bool psmflex = false;
-  // rt10: prefere o epoch ativo (draw recente); dois slots com
-  // a mesma chave nao apresentam o stale por ordem de loop.
-  // rt12: 1a passagem psm exato; 2a familia CT32<->CT24 (log
-  // tpv6 choice CT32 x epoch CT24, nokey=1113). fbw divergente
-  // nunca casa (layout do scanout != epoch): conta nofbw.
-  for (int pass = 0; pass < 2 && slot_i < 0; ++pass)
-    for (int n = 0; n < im.epochs_; ++n) {
-      const int i = n == 0 ? im.active_ : 1 - im.active_;
-      if (i >= im.epochs_ || !im.rt_[i].key_valid) continue;
-      if (im.rt_[i].fbp != fbp) continue;
-      if (im.rt_[i].fbw != fbw) {
-        if (pass == 0) ++im.stats.rt12_direct_nofbw;
-        continue;
-      }
-      const bool exact = im.rt_[i].frame_psm == psm;
-      if (pass == 0 && !exact) continue;
-      if (pass == 1 &&
-          !gpu_direct_psm_compat(psm, im.rt_[i].frame_psm))
-        continue;
-      slot_i = i;
-      psmflex = !exact;
-      break;
-    }
+  // rt12b (bloqueio revisao rt12): escolha UNICA entre exato
+  // e flex (familia CT32/CT24) pelo epoch mais fresco
+  // (gpu_direct_epoch_pick, prova host). A busca antiga em 2
+  // passadas (exato primeiro) apresentava exato stale/velho
+  // no mesmo fbp por cima do flex novo: pixel velho
+  // silencioso. Frescor rt11b e alias Z filtram ANTES;
+  // fbw divergente nunca casa (conta nofbw). Seed abaixo le
+  // VRAM com frame_psm do epoch ESCOLHIDO (rt12).
+  GpuDirectEpochCand cands[2];
+  for (int i = 0; i < im.epochs_; ++i) {
+    GpuDirectEpochCand& c = cands[i];
+    c.key_valid = im.rt_[i].key_valid;
+    c.fbp = im.rt_[i].fbp;
+    c.fbw = im.rt_[i].fbw;
+    c.frame_psm = im.rt_[i].frame_psm;
+    c.zbp = im.rt_[i].zbp;
+    c.active = i == im.active_;
+    c.dirty_batches = im.dirty_batches_[i];
+    c.dirty_seq = im.last_draw_seq_[i];
+    c.color_valid_empty = im.rt_[i].color_valid_rects.empty();
+  }
+  const GpuDirectEpochPick pick =
+      gpu_direct_epoch_pick(fbp, fbw, psm, cands, im.epochs_);
+  im.stats.rt12_direct_nofbw += uint64_t(pick.nofbw);
+  const int slot_i = pick.slot;
+  const bool psmflex = pick.psmflex;
   if (slot_i < 0) {
-    ++im.stats.direct_skip_epoch;
+    if (pick.z_blocked) {
+      // rt11: epoch 16-bit fbp==zbp e depth/copia alias,
+      // nunca apresenta (log 77lx fbp=140 era lixo/stale).
+      ++im.stats.rt11_direct_zepoch;
+      ++im.stats.direct_skip_z;
+    } else {
+      ++im.stats.direct_skip_epoch;
+    }
     ++im.stats.direct_skip_incomplete;
-    ++im.stats.rt11_direct_nokey;  // rt11: sem epoch da chave
+    if (pick.stale_blocked) ++im.stats.rt11_direct_empty;
+    if (!pick.key_found) ++im.stats.rt11_direct_nokey;
     return fallback();
   }
-  // rt11: epoch 16-bit com fbp==zbp e depth/copia alias, nunca
-  // apresenta (log 77lx direct fbp=140 era lixo/stale).
-  if ((im.rt_[slot_i].frame_psm == sw::PSMCT16 ||
-       im.rt_[slot_i].frame_psm == sw::PSMCT16S) &&
-      im.rt_[slot_i].fbp == im.rt_[slot_i].zbp) {
-    ++im.stats.rt11_direct_zepoch;
-    ++im.stats.direct_skip_z;
-    ++im.stats.direct_skip_incomplete;
-    return fallback();
-  }
-  // rt11b frescor: epoch nao-ativo sem dirty novo e stale
-  // (valid velho cheio apresentava frame antigo); fallback.
-  if (slot_i != im.active_ && im.dirty_batches_[slot_i] == 0) {
-    ++im.stats.direct_skip_epoch;
-    ++im.stats.direct_skip_incomplete;
-    ++im.stats.rt11_direct_empty;
-    return fallback();
-  }
-  if (im.dirty_batches_[slot_i] == 0 &&
-      im.rt_[slot_i].color_valid_rects.empty()) {
-    ++im.stats.direct_skip_epoch;
-    ++im.stats.direct_skip_incomplete;
-    ++im.stats.rt11_direct_empty;
-    return fallback();
-  }
+  if (pick.overrode_exact_first) ++im.stats.rt12b_direct_fresh;
   GpuResidentState& rt = im.rt_[slot_i];
   {
     std::vector<GpuRect> strips = gpu_rects_coalesce(

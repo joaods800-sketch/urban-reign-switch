@@ -122,6 +122,9 @@ struct Deko3dSinkStats {
   // snapshot disjunto aceito.
   uint64_t rt12_direct_psmflex = 0, rt12_direct_nofbw = 0;
   uint64_t rt12_fence_ts_invalid = 0, rt12_feedback_snapshot = 0;
+  // rt12b: direct escolheu o epoch fresco por cima do exato
+  // stale/velho que a busca exato-primeiro apresentaria.
+  uint64_t rt12b_direct_fresh = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

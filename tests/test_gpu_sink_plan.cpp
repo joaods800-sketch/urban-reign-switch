@@ -1017,6 +1017,143 @@ static void test_rt12_pure() {
 }
 
 
+// rt12b: escolha do epoch do direct pelo mais fresco entre
+// exato+flex (bloqueio revisao rt12: exato stale vencia flex
+// novo na busca em 2 passadas = pixel velho silencioso).
+static void test_rt12b_pure() {
+  auto cand = [](uint32_t psm, bool active, uint64_t dirty,
+                 uint64_t seq, bool valid_empty = false,
+                 uint32_t fbp = 0, uint32_t fbw = 10,
+                 uint32_t zbp = 210) {
+    GpuDirectEpochCand c;
+    c.key_valid = true;
+    c.fbp = fbp; c.fbw = fbw; c.frame_psm = psm; c.zbp = zbp;
+    c.active = active;
+    c.dirty_batches = dirty;
+    c.dirty_seq = seq;
+    c.color_valid_empty = valid_empty;
+    return c;
+  };
+  // 1a exato STALE (nao-ativo sem dirty novo, rt11b) vs flex
+  // CT24 novo ativo: flex vence, nao fallback nem exato.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT32, false, 0, 3),
+        cand(sw::PSMCT24, true, 2, 9)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == 1 && pk.psmflex && pk.stale_blocked &&
+          pk.overrode_exact_first);
+  }
+  // 1b exato velho mas dirty (passava no frescor rt11b e
+  // apresentava pixel antigo) vs flex novo: flex vence.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT32, false, 1, 3),
+        cand(sw::PSMCT24, true, 1, 9)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == 1 && pk.psmflex && pk.overrode_exact_first);
+  }
+  // 2a flex stale vs exato novo: exato vence.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT24, false, 0, 3),
+        cand(sw::PSMCT32, true, 1, 9)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == 1 && !pk.psmflex && pk.stale_blocked);
+  }
+  // 2b flex velho dirty vs exato novo (choice CT24: exato
+  // CT24 novo vence flex CT32 velho).
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT32, false, 1, 3),
+        cand(sw::PSMCT24, true, 1, 9)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT24, cs, 2);
+    CHECK(pk.slot == 1 && !pk.psmflex);
+  }
+  // 3 ambos stale = fallback (slot -1): nao-ativo sem dirty
+  // + ativo sem dirty e sem valid; e os dois nao-ativos.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT32, false, 0, 3),
+        cand(sw::PSMCT24, true, 0, 9, /*valid_empty=*/true)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == -1 && pk.key_found && pk.stale_blocked);
+    cs[1].active = false;
+    cs[1].color_valid_empty = false;
+    pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == -1 && pk.stale_blocked);
+  }
+  // 4 ativo materializado (dirty 0, valid cheio, seq da
+  // ultima escrita preservado) vence dirty velho do outro:
+  // dirty_seq cru zerado no materialize inverteria isso.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT32, true, 0, 9),
+        cand(sw::PSMCT24, false, 1, 3)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == 0 && !pk.psmflex &&
+          !pk.overrode_exact_first);
+  }
+  // 5 CT16 fora do flex: choice CT32 nao casa epoch CT16S
+  // fresco; choice CT16S nao casa CT16 (swizzle difere),
+  // exato CT16S mais velho vence.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT16S, true, 1, 9),
+        cand(sw::PSMCT32, false, 0, 3)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == -1 && pk.stale_blocked);
+    GpuDirectEpochCand cs16[2] = {
+        cand(sw::PSMCT16, true, 1, 9),
+        cand(sw::PSMCT16S, false, 1, 3)};
+    pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT16S, cs16, 2);
+    CHECK(pk.slot == 1 && !pk.psmflex);
+  }
+  // 6 alias Z nunca: fbp=140 CT16S com zbp=140 fresco nao
+  // apresenta nem bloqueia o exato fresco do outro slot;
+  // sozinho = fallback com z_blocked.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT16S, true, 1, 9, false, 140, 10, 140),
+        cand(sw::PSMCT16S, false, 1, 3, false, 140, 10, 210)};
+    auto pk = gpu_direct_epoch_pick(140, 10, sw::PSMCT16S, cs, 2);
+    CHECK(pk.slot == 1 && pk.z_blocked);
+    pk = gpu_direct_epoch_pick(140, 10, sw::PSMCT16S, cs, 1);
+    CHECK(pk.slot == -1 && pk.z_blocked && pk.key_found);
+  }
+  // 7 fbw divergente nunca casa (conta nofbw), mesmo exato
+  // fresco; flex com fbw certo vence.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT32, true, 1, 9, false, 0, 9),
+        cand(sw::PSMCT24, false, 1, 3, false, 0, 10)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == 1 && pk.psmflex && pk.nofbw == 1);
+    pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 1);
+    CHECK(pk.slot == -1 && pk.nofbw == 1 && !pk.key_found);
+  }
+  // 8 empate de seq: ativo vence; sem ativo, exato vence.
+  {
+    GpuDirectEpochCand cs[2] = {
+        cand(sw::PSMCT32, false, 1, 5),
+        cand(sw::PSMCT24, true, 1, 5)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == 1 && pk.psmflex);
+    cs[1].active = false;
+    pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
+    CHECK(pk.slot == 0 && !pk.psmflex);
+  }
+  // 9 um epoch so (epochs_=1): flex fresco apresenta.
+  {
+    GpuDirectEpochCand cs[1] = {cand(sw::PSMCT24, true, 1, 9)};
+    auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 1);
+    CHECK(pk.slot == 0 && pk.psmflex);
+  }
+  std::printf("rt12b_pure: direct epoch fresco exato/flex "
+              "stale/z-alias/ct16/nofbw OK\n");
+}
+
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -1047,6 +1184,7 @@ int main() {
   test_rt10_pure();
   test_rt11_pure();
   test_rt12_pure();
+  test_rt12b_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

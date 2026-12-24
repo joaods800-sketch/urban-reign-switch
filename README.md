@@ -10,7 +10,7 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt12, aguardando revisao IA; rt11 testada log tpv6)
+## Estado em 24/12/2026 (snapshot rt12b, aguardando revisao IA; rt11 testada log tpv6)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
@@ -125,16 +125,36 @@ Fluidez só se mede no Switch real, mesmo clock e mesma cena.
   585.040, blend C>128 recusado 281.486 (sonda: Tegra clampa
   out1.a em [0,1]), gpu_busy estourou (fence_ts sem submit).
   Filme: served 48,2%, ~43% pictures dropadas, census escondia.
-- **rt12 (este snapshot, NÃO entregue; revisão IA antes)**: direct
+- **rt12b (este snapshot, NÃO entregue; revisão IA antes)**:
+  correção do bloqueio da revisão da rt12 — a busca do epoch
+  do direct em 2 passadas (psm exato primeiro, família
+  CT32/CT24 depois) apresentava epoch exato stale/velho no
+  mesmo fbp por cima do flex (CT24) mais novo (pixel velho
+  silencioso). Agora escolha única pura
+  `gpu_direct_epoch_pick` entre exato+flex (fbp+fbw, CT16 só
+  exato, nunca alias 140/Z, fbw divergente recusa) pelo mais
+  fresco (seq da última escrita; frescor rt11b como filtro
+  antes: não-ativo sem dirty novo = stale fora; ambos stale
+  = fallback scanout). Sink passa `last_draw_seq_` (não zera
+  no materialize, senão epoch ativo materializado perderia
+  pra dirty velho). Seed com frame_psm do epoch escolhido;
+  telemetria `rt12b_direct_fresh`. Prova host pura
+  `test_rt12b_pure` (exato stale/velho vs flex novo, flex
+  stale/velho vs exato novo, ambos stale=fallback, ativo
+  materializado, CT16 fora do flex, alias Z, nofbw, empate).
+  Host -O1 rc0 (sink_plan, classifier, test_gif golden
+  D1195719) + ASan/UBSan sink_plan rc0; sem Eden (memória).
+  NRO e493e29e (90759224 B, NRO0) fora do repo público,
+  substitui o 84abf594 da rt12 bloqueada. Gate: direct_frame
+  maioria, nokey~0, psmflex>0, rt12b_direct_fresh>0 sem pixel
+  velho, HUD 100%, zero artefato, present vs 33/100/250,
+  served% filme subindo, drop real, tela manda.
+- **rt12 (snapshot anterior, bloqueada na revisão)**: direct
   psmflex CT32<->CT24 (seed com psm do epoch, fbw divergente
   recusa, nunca alias 140/Z), texfmt T8/T4 tbw ímpar com prova,
   feedback snapshot disjunto exato, worth_gpu frio permissivo,
   fence são com cap, blend C>128 segue recusando contado.
   Filme: worker core3, scan byte-wise, census honesto
   shown_frames/drop, MOVIE-END 1x/geração, CSC byte-aligned,
-  FNV opt-in, PIX ndiff<=128. Host -O1 rc0 (sink_plan,
-  classifier, test_gif golden D1195719, ipu dup/resync) +
-  ASan/UBSan rc0; sem Eden (memória). NRO 84abf594 (90759224 B,
-  NRO0) fora do repo público. Gate: direct_frame maioria,
-  nokey~0, psmflex>0, HUD 100%, zero artefato, present vs
-  33/100/250, served% filme subindo, drop real, tela manda.
+  FNV opt-in, PIX ndiff<=128. NRO 84abf594 bloqueado pelo bug
+  do epoch exato stale (corrigido na rt12b acima).
