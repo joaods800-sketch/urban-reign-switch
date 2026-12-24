@@ -389,6 +389,55 @@ inline GpuDirectChoice gpu_direct_choose(
   return ch;
 }
 
+
+// rt12 direct psmflex (log tpv6: direct 117/1230, nokey=1113):
+// choice FRAME 0/CT32, epoch cena 0/CT24 -- chave fbp+fbw+psm
+// nunca casava. CT32/CT24 tem o MESMO enderecamento (ct32_word;
+// read_px CT24 so mascara o alfa, e o seed do direct forca alfa
+// FF) e o RT e RGBA8 nos dois: apresentar epoch CT24 como CT32
+// (e vice-versa) e o mesmo RGB. CT16/CT16S NAO sao familia
+// (swizzle diferente: blk16 vs blk16s). fbw divergente segue
+// recusando: stride diferente = layout diferente do scanout.
+inline bool gpu_direct_psm_compat(uint32_t choice_psm,
+                                  uint32_t epoch_psm) {
+  if (choice_psm == epoch_psm) return gpu_direct_psm_ok(choice_psm);
+  const bool c32 = choice_psm == sw::PSMCT32 ||
+                   choice_psm == sw::PSMCT24;
+  const bool e32 = epoch_psm == sw::PSMCT32 ||
+                   epoch_psm == sw::PSMCT24;
+  return c32 && e32;
+}
+// rt12 fence GPU%: delta submit->fence so conta com ts valido e
+// capado no timeout do fence (slot sem submit somava desde a
+// epoch do Clock: 1,4e16 us no log tpv6).
+inline uint64_t gpu_fence_busy_us(uint64_t delta_us, bool ts_valid,
+                                  int64_t timeout_ns) {
+  if (!ts_valid) return 0;
+  const uint64_t cap =
+      timeout_ns > 0 ? uint64_t(timeout_ns / 1000) : delta_us;
+  return delta_us < cap ? delta_us : cap;
+}
+// rt12 feedback snapshot exato: footprint x bbox em PAGINAS
+// cruza, mas o retangulo amostrado (crop, coords FB quando a
+// textura E o frame: tbp0=fbp*32, tbw=fbw, psm familia CT32/24
+// ou igual) pode ser disjunto do retangulo escrito. Disjunto =
+// snapshot decode (apos materializar dirty do footprint) le o
+// mesmo texel que a CPU leria, sem auto-feedback dentro do draw.
+// Cruzou de verdade: recusa contada (ordem in-place != snapshot).
+inline bool gpu_feedback_snapshot_disjoint(
+    uint32_t tex_tbp0, uint32_t tex_tbw, uint32_t tex_psm,
+    int crop_x, int crop_y, int crop_w, int crop_h,
+    uint32_t fbp, uint32_t fbw, uint32_t frame_psm,
+    int rx0, int ry0, int rx1, int ry1) {
+  if (tex_tbp0 != fbp * 32u || tex_tbw != fbw) return false;
+  if (!gpu_direct_psm_compat(tex_psm, frame_psm) &&
+      tex_psm != frame_psm)
+    return false;
+  if (crop_w <= 0 || crop_h <= 0) return false;
+  return crop_x + crop_w <= rx0 || rx1 <= crop_x ||
+         crop_y + crop_h <= ry0 || ry1 <= crop_y;
+}
+
 // Intervalo amostrado de um eixo UV apos wrap (mesma logica do
 // core: sampled_interval em gs_core.hpp). [lo,hi) texels.
 inline void gpu_sampled_interval(int lo, int hi, int mode, int mn,
@@ -809,7 +858,13 @@ inline bool gpu_plan_worth_gpu(const GpuDrawPlan& p, int64_t region_px) {
   // crop de textura o submit nao paga mais 4MB; batch denso
   // pequeno e sprite grande unico valem. Recusa so o batch
   // frio pequeno sem residencia (sink bypassa com dirty/hit).
-  return (region_px >= kGpuMinRegionPxManyTris && n >= 16) ||
+  // rt12 (log tpv6 refuse_small=471901 batches/585040 prims,
+  // tier2 submit=22): limiar frio menor -- aceitar cria o epoch
+  // e os batches seguintes batem residente/direct; recusar frio
+  // repetia a recusa a cada troca de chave sem nunca residir.
+  return (region_px >= kGpuMinRegionPxManyTris && n >= 8) ||
+         (region_px >= 4096 && n >= 16) ||
+         (region_px >= 16384 && n >= 4) ||
          (region_px >= 32768 && n >= 8) || n >= 128 ||
          region_px >= 65536;
 }
@@ -938,18 +993,13 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
     if (!sw::psm_known(p.texture.tex0.psm) ||
         p.texture.tex0.psm >= 0x30u)  // Z nao e textura
       return GpuSinkRefusal::TexPsm;
-    // rt11: T8/T4 pagina 128px: tbw impar/<2 trunca o stride
-    // (tbw>>1) e footprint/hash deixam de provar as paginas do
-    // decode. Recusa contada + replay (classifier barra antes).
-    // Excecao exata: textura numa pagina so (T8 128x64, T4
-    // 128x128) nao usa stride de linha de paginas.
-    if ((p.texture.tex0.psm == sw::PSMT8 ||
-         p.texture.tex0.psm == sw::PSMT4) &&
-        (p.texture.tex0.tbw < 2u || (p.texture.tex0.tbw & 1u)) &&
-        !((1 << int(p.texture.tex0.tw & 15u)) <= 128 &&
-          (1 << int(p.texture.tex0.th & 15u)) <=
-              (p.texture.tex0.psm == sw::PSMT8 ? 64 : 128)))
-      return GpuSinkRefusal::TexPsm;
+    // rt12: T8/T4 tbw impar/<2 LIBERADO com prova (log tpv6
+    // rej_texfmt=621893): o enderecamento GS (off_t8/off_t4) usa
+    // stride tbw>>1 e footprint/hash usam o MESMO stride
+    // (gpu_tex_page_geom, tbw=1 -> stride 1 = superconjunto das
+    // paginas lidas, falso miss nunca hit velho). Decode e
+    // texel_rgba, identico ao fetch CPU. Prova host rt12_pure:
+    // toda pagina lida por read_px esta no footprint, tbw 1/3/5.
   }
   return GpuSinkRefusal::None;
 }

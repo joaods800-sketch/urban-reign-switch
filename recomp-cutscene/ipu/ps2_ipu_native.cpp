@@ -28,6 +28,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 #ifdef __linux__
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -118,6 +121,20 @@ struct MmDetail {
     int d_blk = -1, d_idx = -1, d_emu = 0, d_rec = 0;
 } g_mm;
 bool g_stop = false;
+/* rt12: TEMP-DIAG fprintf so com PS2_IPU_TEMP_DIAG=1 (default
+ * off: gate4/5 logavam por record no worker, custo no filme). */
+bool temp_diag() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PS2_IPU_TEMP_DIAG");
+        on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
+    return on != 0;
+}
+/* rt12: contadores cumulativos (reset nao zera) + telemetria
+ * de placement do worker (core3/prioridade no Switch). */
+uint64_t g_cum_served = 0, g_cum_fallback = 0, g_cum_pics = 0;
+uint32_t g_worker_core_rc = 0xFFFFFFFFu, g_worker_prio_rc = 0xFFFFFFFFu;
 bool g_worker_started = false;
 std::thread g_worker;
 Mpeg2Decoder *g_dec = nullptr;
@@ -142,14 +159,14 @@ void on_mb_record(const Mpeg2Decoder::MbRecord &r, void * /*ctx*/) {
      * one extra record before seq 10382 vs the offline tap decode). */
     static char last_pic = 0;
     if (r.pic_type != last_pic) {
-        if (g_next_seq < 200000)
+        if (temp_diag() && g_next_seq < 200000)
             fprintf(stderr, "[ipu] NATIVE PIC seq=%llu type=%c\n",
                     (unsigned long long)g_next_seq, r.pic_type);
         last_pic = r.pic_type;
     }
     /* TEMP-DIAG gate5: log picture-10/11 records (seq 9262..11300) with MB
      * coordinates to locate the phantom records. */
-    if (g_next_seq >= 9262 && g_next_seq <= 11300)
+    if (temp_diag() && g_next_seq >= 9262 && g_next_seq <= 11300)
         fprintf(stderr, "[ipu] NATIVE REC seq=%llu pic=%c x=%d y=%d intra=%d cbp=%u\n",
                 (unsigned long long)g_next_seq, r.pic_type, r.mb_x, r.mb_y,
                 r.intra ? 1 : 0, r.cbp);
@@ -194,6 +211,17 @@ void worker_main() {
     {
         long tid = (long)syscall(SYS_gettid);
         if (tid > 0) setpriority(PRIO_PROCESS, (id_t)tid, -10);
+    }
+#endif
+#ifdef __SWITCH__
+    /* rt12: worker no core 3 (EE=1, GS/main=0, VU=2 no padrao do
+     * runtime) com prioridade alta (0x2A, mesma faixa do EE):
+     * dec_nat 22,35ms/pic disputava core com EE/GS e ~43% das
+     * pictures dropavam no CRI. Best-effort, rc no census. */
+    {
+        Handle h = threadGetCurHandle();
+        g_worker_core_rc = svcSetThreadCoreMask(h, 3, 1u << 3);
+        g_worker_prio_rc = svcSetThreadPriority(h, 0x2A);
     }
 #endif
     Mpeg2Decoder dec;
@@ -254,6 +282,8 @@ void worker_main() {
                         g_worker_push_max_us = push_us;
                 }
                 g_worker_bytes += buf.size();
+                if (dec.stats().pictures > g_dec_pictures)
+                    g_cum_pics += dec.stats().pictures - g_dec_pictures;
                 g_dec_pictures = dec.stats().pictures;
                 g_dec_blocks = dec.stats().coded_mbs_blocks;
                 g_dec_slice_err = dec.stats().slice_errors;
@@ -463,6 +493,18 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             (unsigned long long)g_pix_tol_ndiff,
             (unsigned long long)g_dec_slice_err);
         if (w2 > 0) w += w2;
+        if (w > 0 && (size_t)w < n) {
+            int w3 = std::snprintf(
+                buf + w, n - (size_t)w,
+                " rt12_cum_served=%llu rt12_cum_fallback=%llu "
+                "rt12_cum_pics=%llu rt12_worker_core3_rc=0x%x "
+                "rt12_worker_prio_rc=0x%x",
+                (unsigned long long)g_cum_served,
+                (unsigned long long)g_cum_fallback,
+                (unsigned long long)g_cum_pics,
+                g_worker_core_rc, g_worker_prio_rc);
+            if (w3 > 0) w += w3;
+        }
     }
     if (g_mm.kind && w > 0 && (size_t)w < n) {
         std::snprintf(buf + w, n - (size_t)w,
@@ -620,12 +662,14 @@ extern "C" void ps2_ipu_native_note_pix_tol(int max_abs_diff,
 extern "C" void ps2_ipu_native_note_served(void) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_served++;
+    g_cum_served++;
 }
 
 /* Called by ps2_ipu.c when a BDEC falls back to emulated (no record). */
 extern "C" void ps2_ipu_native_note_fallback(void) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_fallback++;
+    g_cum_fallback++;
 }
 
 /* rt11 fatia0: relogio nomeado das estatisticas de filme

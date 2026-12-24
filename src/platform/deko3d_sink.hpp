@@ -118,6 +118,10 @@ struct Deko3dSinkStats {
   // inclui fila ociosa entre submit e espera). % = busy/wall
   // da sessao, calculado por quem le o log (2 amostras).
   uint64_t rt11_gpu_busy_us_est = 0, rt11_gpu_fence_n = 0;
+  // rt12: direct psmflex/nofbw, fence ts invalido, feedback
+  // snapshot disjunto aceito.
+  uint64_t rt12_direct_psmflex = 0, rt12_direct_nofbw = 0;
+  uint64_t rt12_fence_ts_invalid = 0, rt12_feedback_snapshot = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

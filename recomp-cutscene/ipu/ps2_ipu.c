@@ -98,19 +98,25 @@ static void st_snapshot(ipu_seg_stat *s) {
     s->first_us = st_first_us; s->last_us = st_last_us;
 }
 static u64 st_avg(u64 us, u64 n) { return n ? us / n : 0; }
+static u64 st_gen; /* rt12: geracao do segmento MOVIE-END */
 static int st_format(char *buf, size_t n, const char *tag,
                      const ipu_seg_stat *cur, const ipu_seg_stat *base) {
-    u64 shown = cur->shown - base->shown;
+    /* rt12 census honesto: shown era comandos CSC (meia-frame
+     * cada, drop_est=0 falso). Frame 640x448 = 1120 MB; shown_
+     * frames = csc_mb/1120, drop = pics - shown_frames. */
+    u64 shown = (cur->csc_mb - base->csc_mb) / 1120u;
     u64 pics = cur->pics - base->pics;
     u64 mp1 = cur->mp1 - base->mp1, mp2 = cur->mp2 - base->mp2;
     return snprintf(buf, n,
-        "%s clock=steady shown=%llu pics=%llu drop_est=%llu "
+        "%s gen=%llu clock=steady shown_frames=%llu csc_cmd=%llu pics=%llu drop=%llu "
         "mpeg=%s mp1cmd=%llu mp2cmd=%llu resets=%llu dur_ms=%llu "
         "dec_ee n=%llu avg_us=%llu max_us=%llu "
         "csc n=%llu mb=%llu avg_us=%llu avg_mb_us=%llu max_us=%llu "
         "up_drain n=%llu avg_us=%llu max_us=%llu",
-        tag,
-        (unsigned long long)shown, (unsigned long long)pics,
+        tag, (unsigned long long)st_gen,
+        (unsigned long long)shown,
+        (unsigned long long)(cur->shown - base->shown),
+        (unsigned long long)pics,
         (unsigned long long)(pics > shown ? pics - shown : 0),
         mp1 && mp2 ? "mixed" : mp1 ? "1" : mp2 ? "2" : "?",
         (unsigned long long)mp1, (unsigned long long)mp2,
@@ -390,8 +396,19 @@ static void out_reset(void) { out_len = out_pos = 0; }
  * call is a multiple of 8 bytes, so the word grouping is independent of
  * call boundaries: the value is a pure function of the concatenated
  * bytes. (v14 M0/M1 fingerprint; v15 diag reuses it for stat_mb_hash.) */
+/* rt12: FNV opt-in (PS2_IPU_FNV=1): hash por byte em todo
+ * out_push custava EE no filme; milestones so valem com FNV on. */
+static int fnv_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PS2_IPU_FNV");
+        on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
+    return on;
+}
 static void fnv1a_update(u64 *h, const void *p, u32 n) {
     const u8 *b = (const u8 *)p;
+    if (!fnv_on()) return;
     u32 left = n;
     while (left >= 8u) {
         u64 w;
@@ -874,7 +891,7 @@ static int decode_macroblock(s16 *y, s16 *cb, s16 *cr, int intra, u32 cbp,
                     if (d < 0) d = -d;
                     if (d) { nd++; if (d > mx) mx = d; }
                 }
-                if (ps2_ipu_native_pix_tolerated(mx)) {
+                if (ps2_ipu_native_pix_tolerated_nd(mx, nd)) {
                     native_pend = NAT_PEND_PIX_TOL;
                     native_pend_pix_max = mx;
                     native_pend_pix_ndiff = nd;
@@ -1277,6 +1294,23 @@ static void cmd_csc(u32 opt) {
         return;
     }
     out_reset();
+    /* rt12 CSC byte-aligned fast path: in_bit%8==0 le bytes
+     * direto (bit_get(8) x384/MB pagava bit_peek de 5 bytes cada;
+     * CSC era 12,4ms/frame EE). Mesmos bytes, mesma ordem. */
+    if (mbc && in_buf && (in_bit & 7u) == 0) {
+        const u8 *src = in_buf + (in_bit >> 3);
+        for (m = 0; m < mbc; m++, src += 384) {
+            s16 y[256], cb[64], cr[64];
+            int i;
+            for (i = 0; i < 256; i++) y[i] = (s16)src[i];
+            for (i = 0; i < 64; i++) cb[i] = (s16)src[256 + i];
+            for (i = 0; i < 64; i++) cr[i] = (s16)src[320 + i];
+            emit_rgb(y, cb, cr, ofm, dte, 0, 0);
+        }
+        in_bit += (u64)mbc * 384u * 8u;
+        in_compact();
+        return;
+    }
     for (m = 0; m < mbc; m++) {
         s16 y[256], cb[64], cr[64];
         int i;
@@ -1639,14 +1673,10 @@ void ps2_ipu_init(void) {
     for (i = 0; i < 64; i++) { iq_intra_raster[i] = 16; iq_noni_raster[i] = 16; }
     memset(vq_clut, 0, sizeof vq_clut);
     memset(stat_cmd, 0, sizeof stat_cmd);
-    /* rt11 fatia0: estatisticas de filme recomecam com o IPU. */
-    memset(&st_dec_ee, 0, sizeof st_dec_ee);
-    memset(&st_csc, 0, sizeof st_csc);
-    memset(&st_drain, 0, sizeof st_drain);
-    st_csc_mb = st_shown = st_mp1_cmds = st_mp2_cmds = st_resets = 0;
-    st_first_us = st_last_us = 0;
-    memset(&st_base, 0, sizeof st_base);
-    st_summary[0] = 0;
+    /* rt12: contadores de filme CUMULATIVOS (reset IPU nao zera;
+     * segmento = delta vs st_base, MOVIE-END avanca a baseline).
+     * st_resets conta as fronteiras (write32 CTRL reset). */
+    (void)0;
     stat_mb = stat_err = 0;
     stat_starve = stat_resume = 0;
     stat_retry = 0;
@@ -1979,6 +2009,9 @@ void ps2_ipu_census(char *buf, size_t n) {
         if ((cur.dec.n > st_base.dec.n || cur.shown > st_base.shown) &&
             cur.last_us > st_base.last_us &&
             ps2_ipu_stats_now_us() - cur.last_us > 5000000u) {
+            /* rt12: MOVIE-END 1x por geracao (baseline avanca,
+             * nao reemite; gen distingue resumo velho de novo). */
+            st_gen++;
             st_format(st_summary, sizeof st_summary, "MOVIE-END",
                       &cur, &st_base);
             ps2_log("ipu: %s", st_summary);
@@ -1990,6 +2023,9 @@ void ps2_ipu_census(char *buf, size_t n) {
             st_dec_ee.max_us = st_csc.max_us = st_drain.max_us = 0;
             st_snapshot(&cur);
         }
+        /* Filme novo comecou: resumo da geracao anterior sai. */
+        if (cur.dec.n > st_base.dec.n || cur.shown > st_base.shown)
+            st_summary[0] = 0;
         st_format(seg, sizeof seg, "PS2X_IPU_STATS seg", &cur, &st_base);
         w += (size_t)snprintf(buf + w, n - w, " | %s", seg);
         if (st_summary[0] && w < n)

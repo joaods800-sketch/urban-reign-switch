@@ -126,6 +126,7 @@ struct Deko3dSink::Impl {
   DkFence fences[3]{};
   bool fence_used[3] = {};
   Clock::time_point fence_ts[3]{};  // rt11b GPU% estimativa
+  bool fence_ts_valid[3] = {};  // rt12: so slot sinalizado conta
   bool own_queue_created = false;  // queue e nossa: destruir no fim
   bool own_device_created = false;
 
@@ -288,8 +289,14 @@ struct Deko3dSink::Impl {
     stats.wait_us += us;
     ++stats.wait_n;
     if (r == DkResult_Success) {
-      stats.rt11_gpu_busy_us_est += us_since(fence_ts[slot]);
+      // rt12: ts so de slot sinalizado, delta capado no timeout
+      // (log tpv6 estourou 1,4e16 com slot sem submit).
+      if (!fence_ts_valid[slot]) ++stats.rt12_fence_ts_invalid;
+      stats.rt11_gpu_busy_us_est += gpu_fence_busy_us(
+          us_since(fence_ts[slot]), fence_ts_valid[slot],
+          timeout_ns);
       ++stats.rt11_gpu_fence_n;
+      fence_ts_valid[slot] = false;
     }
     stats.wait_max_us = std::max(stats.wait_max_us, us);
     if (r == DkResult_Success && us > uint64_t(timeout_ns / 1000)) {
@@ -509,6 +516,8 @@ bool Deko3dSink::init() {
         dkQueueSubmitCommands(im.queue, list);
         dkQueueSignalFence(im.queue, &im.fences[slot], true);
         im.fence_used[slot] = true;
+        im.fence_ts[slot] = Clock::now();
+        im.fence_ts_valid[slot] = true;
         dkQueueFlush(im.queue);
       }
       return im.wait_fence(slot, 1000000000ll) &&
@@ -844,7 +853,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt10b_dchunks=%llu rt10b_prechunks=%llu rt10b_maxcmd=%llu "
       "rt11_seed_z=%llu rt11_refuse_mat=%llu/%llu rt11_matorder=%llu "
       "rt11_atlas_split=%llu rt11_recent_prot=%llu rt11_dual_c128=%llu/%llu/%d "
-      "rt11_direct_zepoch=%llu rt11_direct_nokey=%llu/%llu rt11_wrap=%llu rt11_gpu_busy_us_est=%llu/%llu",
+      "rt11_direct_zepoch=%llu rt11_direct_nokey=%llu/%llu rt11_wrap=%llu rt11_gpu_busy_us_est=%llu/%llu "
+      "rt12_direct_psmflex=%llu rt12_direct_nofbw=%llu rt12_fence_ts_invalid=%llu rt12_feedback_snapshot=%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -954,7 +964,11 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt11_direct_empty,
       (unsigned long long)s.rt11_wrap_ranges,
       (unsigned long long)s.rt11_gpu_busy_us_est,
-      (unsigned long long)s.rt11_gpu_fence_n);
+      (unsigned long long)s.rt11_gpu_fence_n,
+      (unsigned long long)s.rt12_direct_psmflex,
+      (unsigned long long)s.rt12_direct_nofbw,
+      (unsigned long long)s.rt12_fence_ts_invalid,
+      (unsigned long long)s.rt12_feedback_snapshot);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1138,8 +1152,21 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       return false;
     };
     if (rects_hit(subrects, plan.fbp, plan.fbw, plan.frame_psm) ||
-        rects_hit(subrects, plan.zbp, plan.fbw, plan.zpsm))
-      return GpuSinkRefusal::Feedback;
+        rects_hit(subrects, plan.zbp, plan.fbw, plan.zpsm)) {
+      // rt12: paginas cruzam mas retangulo amostrado disjunto do
+      // escrito (textura = frame): snapshot exato apos o
+      // materialize parcial do footprint abaixo. Z alias nunca.
+      const bool snap = !rects_hit(subrects, plan.zbp, plan.fbw,
+                                   plan.zpsm) &&
+          gpu_feedback_snapshot_disjoint(
+              plan.texture.tex0.tbp0, plan.texture.tex0.tbw,
+              plan.texture.tex0.psm, plan.texture.crop_x,
+              plan.texture.crop_y, plan.texture.upload_w(),
+              plan.texture.upload_h(), plan.fbp, plan.fbw,
+              plan.frame_psm, rx0, ry0, rx1, ry1);
+      if (!snap) return GpuSinkRefusal::Feedback;
+      ++stats.rt12_feedback_snapshot;
+    }
     uint32_t flo, fhi;
     gpu_tex_footprint_pages(plan.texture, flo, fhi);
     for (int slot = 0; slot < epochs_; ++slot) {
@@ -1778,6 +1805,8 @@ bool Deko3dSink::Impl::flush_aggregate() {
         dkQueueSubmitCommands(queue, plist);
         dkQueueSignalFence(queue, &fences[cslot], true);
         fence_used[cslot] = true;
+        fence_ts[cslot] = Clock::now();
+        fence_ts_valid[cslot] = true;
         dkQueueFlush(queue);
       }
       ++seq;
@@ -1893,6 +1922,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
     dkQueueSignalFence(queue, &fences[main_slot], true);
     fence_used[main_slot] = true;
     fence_ts[main_slot] = Clock::now();
+    fence_ts_valid[main_slot] = true;
     dkQueueFlush(queue);  // kickoff: licacao do log xull
   }
   ++seq;
@@ -2038,6 +2068,8 @@ bool Deko3dSink::Impl::materialize_slot(
       dkQueueSubmitCommands(queue, list);
       dkQueueSignalFence(queue, &fences[slot], true);
       fence_used[slot] = true;
+      fence_ts[slot] = Clock::now();
+      fence_ts_valid[slot] = true;
       dkQueueFlush(queue);
     }
     ++seq;
@@ -2439,17 +2471,30 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
     return fallback();
   if (!im.flush_aggregate()) return fallback();
   int slot_i = -1;
+  bool psmflex = false;
   // rt10: prefere o epoch ativo (draw recente); dois slots com
   // a mesma chave nao apresentam o stale por ordem de loop.
-  for (int n = 0; n < im.epochs_; ++n) {
-    const int i = n == 0 ? im.active_ : 1 - im.active_;
-    if (i >= im.epochs_) continue;
-    if (im.rt_[i].key_valid && im.rt_[i].fbp == fbp &&
-        im.rt_[i].fbw == fbw && im.rt_[i].frame_psm == psm) {
+  // rt12: 1a passagem psm exato; 2a familia CT32<->CT24 (log
+  // tpv6 choice CT32 x epoch CT24, nokey=1113). fbw divergente
+  // nunca casa (layout do scanout != epoch): conta nofbw.
+  for (int pass = 0; pass < 2 && slot_i < 0; ++pass)
+    for (int n = 0; n < im.epochs_; ++n) {
+      const int i = n == 0 ? im.active_ : 1 - im.active_;
+      if (i >= im.epochs_ || !im.rt_[i].key_valid) continue;
+      if (im.rt_[i].fbp != fbp) continue;
+      if (im.rt_[i].fbw != fbw) {
+        if (pass == 0) ++im.stats.rt12_direct_nofbw;
+        continue;
+      }
+      const bool exact = im.rt_[i].frame_psm == psm;
+      if (pass == 0 && !exact) continue;
+      if (pass == 1 &&
+          !gpu_direct_psm_compat(psm, im.rt_[i].frame_psm))
+        continue;
       slot_i = i;
+      psmflex = !exact;
       break;
     }
-  }
   if (slot_i < 0) {
     ++im.stats.direct_skip_epoch;
     ++im.stats.direct_skip_incomplete;
@@ -2458,7 +2503,8 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
   }
   // rt11: epoch 16-bit com fbp==zbp e depth/copia alias, nunca
   // apresenta (log 77lx direct fbp=140 era lixo/stale).
-  if ((psm == sw::PSMCT16 || psm == sw::PSMCT16S) &&
+  if ((im.rt_[slot_i].frame_psm == sw::PSMCT16 ||
+       im.rt_[slot_i].frame_psm == sw::PSMCT16S) &&
       im.rt_[slot_i].fbp == im.rt_[slot_i].zbp) {
     ++im.stats.rt11_direct_zepoch;
     ++im.stats.direct_skip_z;
@@ -2501,11 +2547,13 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
         offs.push_back(off);
         for (int y = r.y0; y < r.y1; ++y)
           for (int x = r.x0; x < r.x1; ++x) {
+            // rt12: seed le VRAM com frame_psm do EPOCH (nao do
+            // choice): CT24 mascara alfa, CT16/S expandem.
             const uint32_t raw = sw::read_px(
-                vram_words, psm, rt.fbp * 32u, fbw2, uint32_t(x),
-                uint32_t(y));
-            seed[off++] = ((psm == sw::PSMCT16 ||
-                            psm == sw::PSMCT16S)
+                vram_words, rt.frame_psm, rt.fbp * 32u, fbw2,
+                uint32_t(x), uint32_t(y));
+            seed[off++] = ((rt.frame_psm == sw::PSMCT16 ||
+                            rt.frame_psm == sw::PSMCT16S)
                                ? expand16(raw, Texa{})
                                : raw) |
                           0xFF000000u;  // alfa FF (rt10)
@@ -2564,6 +2612,8 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
           dkQueueSubmitCommands(im.queue, list);
           dkQueueSignalFence(im.queue, &im.fences[slot], true);
           im.fence_used[slot] = true;
+          im.fence_ts[slot] = Clock::now();
+          im.fence_ts_valid[slot] = true;
           dkQueueFlush(im.queue);
         }
         ++im.seq;
@@ -2587,7 +2637,8 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
   dkImageViewDefaults(&view, &im.rt_color_[slot_i]);
   *static_cast<DkImageView*>(view_out) = view;
   ++im.stats.direct_presents;
-  if (psm == sw::PSMCT24) ++im.stats.direct_ct24;
+  if (psmflex) ++im.stats.rt12_direct_psmflex;
+  if (rt.frame_psm == sw::PSMCT24) ++im.stats.direct_ct24;
   return true;
 }
 

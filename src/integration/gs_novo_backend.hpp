@@ -669,7 +669,7 @@ class GsNovoBackend final : public GSRasterBackend {
         { // P0 encaminhamento: family/eligible/diverted/submit/
           // replay por tier, sempre (survey OFF nao zera mais).
           char fwl[1024]; std::snprintf(fwl,sizeof(fwl),
-            "GS-FWD rt10 present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu\n",
+            "GS-FWD rt12 present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu rt12_texfmt_unknown=%llu rt12_texfmt_odd_tbw=%llu\n",
             (unsigned long long)stats_.present_count,
             (unsigned long long)gs2.gpu_family_prims[0],
             (unsigned long long)gs2.gpu_family_prims[1],
@@ -705,7 +705,9 @@ class GsNovoBackend final : public GSRasterBackend {
             (unsigned long long)gs2.gpu_reject_prims[13],
             (unsigned long long)gs2.gpu_reject_prims[14],
             (unsigned long long)gs2.gpu_reject_prims[10],
-            (unsigned long long)gs2.gpu_reject_prims[11]);
+            (unsigned long long)gs2.gpu_reject_prims[11],
+            (unsigned long long)gs2.gpu_texfmt_unknown,
+            (unsigned long long)gs2.gpu_texfmt_odd_tbw);
 #ifdef UR_NOVO_HAS_LOG
           urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, fwl);
 #else

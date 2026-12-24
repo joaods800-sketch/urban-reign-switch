@@ -194,6 +194,15 @@ void ps2_ipu_native_note_compare_ok(void);
 #ifndef PS2_IPU_NATIVE_PIX_TOL_MAX
 #define PS2_IPU_NATIVE_PIX_TOL_MAX 1
 #endif
+/* rt12: credito limitado por ndiff -- diff<=1 em poucas amostras
+ * e arredondamento IDCT; diff<=1 em quase todas (384/MB) e shift
+ * sistematico (DC/matriz), nao tolera: mismatch/budget normal. */
+#define PS2_IPU_NATIVE_PIX_TOL_NDIFF_MAX 128
+static inline int ps2_ipu_native_pix_tolerated_nd(int max_abs_diff,
+                                                  int n_diff) {
+    return max_abs_diff <= PS2_IPU_NATIVE_PIX_TOL_MAX &&
+           n_diff >= 0 && n_diff <= PS2_IPU_NATIVE_PIX_TOL_NDIFF_MAX;
+}
 static inline int ps2_ipu_native_pix_tolerated(int max_abs_diff) {
     return max_abs_diff <= PS2_IPU_NATIVE_PIX_TOL_MAX;
 }

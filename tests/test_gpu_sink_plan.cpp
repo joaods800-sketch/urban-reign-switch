@@ -800,14 +800,14 @@ static void test_rt11_pure() {
     CHECK(has1 && has2);
     uint32_t lo, hi; gpu_tex_footprint_pages(t, lo, hi);
     CHECK(lo == 1u && hi >= 3u);
-    // TBW impar T8 validate recusa (fora da pagina unica).
+    // rt12: TBW impar T8 validate aceita (prova rt12_pure).
     GpuDrawPlan p;
     gpu_sprite_quad(p, 0, 0, 64, 64, 0, 0, 64, 64, 0xFFFFFFFFu, 0);
     p.zpsm = 0x31; p.texture = t; p.texture.tex0.tbw = 3;
     p.texture.tex0.th = 7;  // 128 alto: usa stride
-    CHECK(gpu_plan_validate(p) == GpuSinkRefusal::TexPsm);
+    CHECK(gpu_plan_validate(p) == GpuSinkRefusal::None);
     p.texture.tex0.tbw = 1;
-    CHECK(gpu_plan_validate(p) == GpuSinkRefusal::TexPsm);
+    CHECK(gpu_plan_validate(p) == GpuSinkRefusal::None);
   }
   // 7 split wrap + ordem materialize.
   {
@@ -923,6 +923,100 @@ static void test_rt11_pure() {
 }
 
 
+static void test_rt12_pure() {
+  // Direct psmflex: CT32<->CT24 familia, CT16/S nao, exato sim.
+  CHECK(gpu_direct_psm_compat(sw::PSMCT32, sw::PSMCT24));
+  CHECK(gpu_direct_psm_compat(sw::PSMCT24, sw::PSMCT32));
+  CHECK(gpu_direct_psm_compat(sw::PSMCT16S, sw::PSMCT16S));
+  CHECK(!gpu_direct_psm_compat(sw::PSMCT16, sw::PSMCT16S));
+  CHECK(!gpu_direct_psm_compat(sw::PSMCT32, sw::PSMCT16S));
+  CHECK(!gpu_direct_psm_compat(sw::PSMT8, sw::PSMT8));
+  // Seed equivalencia: read_px CT24 == CT32 sem alfa (mesmo
+  // enderecamento), alfa FF do seed iguala os dois.
+  {
+    std::vector<uint32_t> mem(kVramWords);
+    for (uint32_t i = 0; i < kVramWords; ++i)
+      mem[i] = i * 2654435761u;
+    for (uint32_t y = 0; y < 448; y += 37)
+      for (uint32_t x = 0; x < 640; x += 53) {
+        const uint32_t a = sw::read_px(mem.data(), sw::PSMCT32,
+                                       0, 10, x, y);
+        const uint32_t b = sw::read_px(mem.data(), sw::PSMCT24,
+                                       0, 10, x, y);
+        CHECK((a & 0xFFFFFFu) == b);
+        CHECK((a | 0xFF000000u) == (b | 0xFF000000u));
+      }
+  }
+  // Fence busy: invalido=0, cap no timeout, normal passa.
+  CHECK(gpu_fence_busy_us(14000000000000000ull, false,
+                          100000000ll) == 0);
+  CHECK(gpu_fence_busy_us(999999999ull, true, 100000000ll) ==
+        100000ull);
+  CHECK(gpu_fence_busy_us(5000, true, 100000000ll) == 5000ull);
+  // Feedback snapshot disjunto: textura=frame, crop fora do
+  // escrito aceita; cruzando/base/stride/psm errados recusa.
+  CHECK(gpu_feedback_snapshot_disjoint(0, 10, sw::PSMCT24,
+        0, 0, 320, 448, 0, 10, sw::PSMCT32, 320, 0, 640, 448));
+  CHECK(!gpu_feedback_snapshot_disjoint(0, 10, sw::PSMCT24,
+        0, 0, 320, 448, 0, 10, sw::PSMCT32, 319, 0, 640, 448));
+  CHECK(!gpu_feedback_snapshot_disjoint(32, 10, sw::PSMCT24,
+        0, 0, 320, 448, 0, 10, sw::PSMCT32, 320, 0, 640, 448));
+  CHECK(!gpu_feedback_snapshot_disjoint(0, 9, sw::PSMCT24,
+        0, 0, 320, 448, 0, 10, sw::PSMCT32, 320, 0, 640, 448));
+  CHECK(!gpu_feedback_snapshot_disjoint(0, 10, sw::PSMT8,
+        0, 0, 320, 448, 0, 10, sw::PSMCT32, 320, 0, 640, 448));
+  // Worth frio rt12: batch medio entra, 1 prim pequeno nao.
+  {
+    GpuDrawPlan p; p.tier = 3; p.texture.present = true;
+    p.tris.resize(8);
+    CHECK(gpu_plan_worth_gpu(p, 8192));
+    p.tris.resize(4);
+    CHECK(gpu_plan_worth_gpu(p, 16384));
+    CHECK(!gpu_plan_worth_gpu(p, 4096));
+    p.tris.resize(1);
+    CHECK(!gpu_plan_worth_gpu(p, 8192));
+  }
+  // Texfmt tbw impar: footprint cobre TODA pagina que read_px
+  // le (T8/T4, tbw 1/3/5, textura 256x256, tbp0 desalinhado) e
+  // decode == texel_rgba pixel a pixel.
+  for (uint32_t psm : {sw::PSMT8, sw::PSMT4}) {
+    for (uint32_t tbw : {1u, 3u, 5u}) {
+      GpuTextureUpload t; t.present = true;
+      t.tex0.tbp0 = 310 * 32 + 7; t.tex0.tbw = uint16_t(tbw);
+      t.tex0.psm = uint8_t(psm); t.tex0.tw = 8; t.tex0.th = 8;
+      std::vector<uint32_t> pg;
+      gpu_tex_footprint_page_list(t, pg);
+      for (uint32_t y = 0; y < 256; ++y)
+        for (uint32_t x = 0; x < 256; ++x) {
+          const uint32_t byte = psm == sw::PSMT8
+              ? sw::t8_byte(t.tex0.tbp0, tbw, x, y)
+              : sw::t4_nibble(t.tex0.tbp0, tbw, x, y) / 2;
+          const uint32_t page = (byte / 8192u) & 511u;
+          bool in = false;
+          for (uint32_t q : pg) in |= q == page;
+          CHECK(in);
+        }
+      Vram vram;
+      for (uint32_t i = 0; i < kVramWords; ++i)
+        vram.data()[i] = i * 2246822519u + 3266489917u;
+      Clut clut;
+      for (int i = 0; i < 512; ++i)
+        clut.e[i] = 0x80000000u | uint32_t(i * 0x010101);
+      const auto dec = gpu_decode_texture(vram, t, clut);
+      CHECK(dec.size() == 256u * 256u);
+      for (int y = 0; y < 256; y += 17)
+        for (int x = 0; x < 256; x += 13)
+          CHECK(dec[size_t(y) * 256 + x] ==
+                texel_rgba(vram.data(), psm, t.tex0.tbp0, tbw,
+                           uint32_t(x), uint32_t(y), clut,
+                           t.tex0.csa, t.tex0.cpsm, t.texa));
+    }
+  }
+  std::printf("rt12_pure: psmflex seed fence feedback worth "
+              "texfmt-tbw-impar OK\n");
+}
+
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -952,6 +1046,7 @@ int main() {
   test_rt9_pure();
   test_rt10_pure();
   test_rt11_pure();
+  test_rt12_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

@@ -1,8 +1,11 @@
-# Cutscene / IPU (snapshot rt11 para revisão)
+# Cutscene / IPU (snapshot rt12 para revisão)
 
 Snapshot dos arquivos de filme que vivem na árvore recomp e entram no
-NRO rt11, commitados aqui para revisão externa (GPT bloqueou a rt11
+NRO rt12, commitados aqui para revisão externa (GPT bloqueou a rt11
 porque a cutscene estava sem commit revisável).
+rt12: worker core3+prioridade, TEMP-DIAG opt-in, scan byte-wise,
+census honesto shown_frames/drop, MOVIE-END 1x/geração, CSC
+byte-aligned, FNV opt-in, PIX tol com ndiff<=128.
 
 - `ipu/ps2_ipu.c` + `ps2_ipu_dct.inc`: emulação IPU, origem Ace Combat 5
   static recompilation, Apache-2.0 (texto em `docs/licenses/`).

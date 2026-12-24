@@ -1391,3 +1391,59 @@ provou boot; prova é o Switch do Victor.
   (90767416 B, NRO0, strings GS-DIRECT rt11 + MOVIE-END),
   identico ao commitado em 520b57d. NAO entregue; revisao IA
   do pai decide libera/bloqueia.
+
+## rt12 (24/12/2026) — direct psmflex, cobertura GPU, filme honesto
+
+Log tpv6: present 33/100/250 ms, direct só 117/1230, TODOS os
+fails rt11_direct_nokey=1113 (empty/zepoch=0). Causa: choice
+FRAME 0/CT32 (psm0) vs epoch da cena 0/CT24 (psm1) — a chave
+fbp+fbw+psm exata nunca casava. Correção rt12: busca do epoch
+em 2 passadas (psm exato primeiro, depois família CT32<->CT24,
+mesmo endereçamento ct32_word e mesmo RT RGBA8; CT16/CT16S
+NÃO são família, swizzle difere), seed lendo VRAM com o
+frame_psm do EPOCH, telemetria rt12_direct_psmflex /
+rt12_direct_nofbw (fbw divergente segue recusando: stride
+diferente = layout diferente). Nunca alias fbp=140/depth,
+frescor rt11b mantido. Epoch residente CT32<->CT24 NÃO
+compartilhado: semântica de alfa (seed 0x80, merge preserva
+byte) difere — flex só no direct, onde alfa é forçado FF.
+
+Cobertura: (a) texfmt T8/T4 com tbw ímpar/<2 liberado com
+prova host (footprint = superconjunto das páginas lidas,
+decode = texel_rgba; split rt12_texfmt_unknown/odd_tbw);
+(b) feedback snapshot exato: textura == próprio frame
+(tbp0=fbp*32, tbw=fbw, psm família) e crop disjunto do
+retângulo escrito e sem hit no Z => aceita
+(rt12_feedback_snapshot), cruzamento real segue recusando;
+(c) worth_gpu frio mais permissivo (região>=8192+8tris,
+>=4096+16, >=16384+4) pra epoch nascer e direct engatar;
+(d) blend real C>128 segue recusando contado — sonda provou
+clamp de out1.a em [0,1], alternativa exata (cópia do destino
++ shader) não implementada por risco. Fence: rt11_gpu_busy
+estourava (1,4e16) somando fence_ts de slot sem submit;
+agora ts válido por slot + cap pelo timeout +
+rt12_fence_ts_invalid.
+
+Filme: worker IPU tenta core3+prioridade 0x2A no Switch
+(rc no census), TEMP-DIAG só com PS2_IPU_TEMP_DIAG=1, scan de
+start code byte-wise com skip provado equivalente, census
+honesto shown_frames=csc_mb/1120 e drop real, MOVIE-END 1x
+por geração, CSC byte-aligned fast path, FNV opt-in
+(PS2_IPU_FNV=1), PIX tol exige ndiff<=128 além de diff<=1.
+
+Provas host -O1 rc0: test_gpu_sink_plan (rt12_pure),
+test_gpu_classifier, test_gif (golden D1195719),
+test_ipu_native_dup, test_ipu_native_resync; ASan/UBSan
+sink_plan + resync rc0. Sem Eden (memória). Build Switch:
+threaded/present -O3, sink/ipu/native/decoder -O2, ar 74
+objetos, relink libdeko3d (não-debug), elf2nro --nacp.
+NRO entrega-jogo/urban-gpu-rt12.nro sha256
+84abf594423fb21aef817183e15cdab67342660e4537ccf2fad40ed334b3d192
+(90759224 B, NRO0, strings GS-DIRECT/GS-FWD rt12/MOVIE-END).
+NAO entregue; revisão IA do pai decide.
+
+Gate do próximo log (mesmo clock/cena, tela manda):
+direct_frame maioria, nokey~0, psmflex>0, HUD 100%, zero
+artefato, submit maioria real, replay/readback caindo,
+gpu_busy são, present vs 33/100/250, filme served% subindo
+com shown_frames/drop honestos e worker core3 rc ok.

@@ -32,6 +32,16 @@ constexpr double kFrameRates[16] = {0, 24000.0 / 1001, 24, 25, 30000.0 / 1001, 3
 
 inline u8 clamp255(int v) { return u8(v < 0 ? 0 : v > 255 ? 255 : v); }
 
+/* rt12: TEMP-DIAG fprintf so com PS2_IPU_TEMP_DIAG=1. */
+inline bool ipu_temp_diag() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("PS2_IPU_TEMP_DIAG");
+        on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
+    return on != 0;
+}
+
 // A reference or B picture at the coded size (multiple of 16).
 struct Picture {
     int w = 0, h = 0; // luma coded size
@@ -240,17 +250,32 @@ struct Mpeg2Decoder::Impl {
 
     // Read k bits starting at bit position b (MSB-first, zero-padded past
     // the end of the stream). k <= 32.
+    /* rt12: janela de bits via load de 8 bytes (era bit a bit:
+     * 24 iteracoes por posicao do scan). Mesmo valor, zero-pad
+     * alem do fim. k <= 32. */
     u32 es_bits(size_t b, int k) const {
+        const size_t byte0 = b >> 3;
+        const unsigned sh = unsigned(b & 7);
         u64 v = 0;
-        int j;
-        for (j = 0; j < k; j++) {
-            size_t p = b + (size_t)j;
-            u32 bit = 0;
-            if ((p >> 3) < es.size())
-                bit = (es[p >> 3] >> (7 - (p & 7))) & 1u;
-            v = (v << 1) | bit;
+        for (int j = 0; j < 8; ++j) {
+            const size_t idx = byte0 + size_t(j);
+            v = (v << 8) | (idx < es.size() ? es[idx] : u8(0));
         }
-        return (u32)v;
+        v <<= sh;
+        return u32(v >> (64 - k));
+    }
+    /* rt12 scan byte-wise exato: proximo candidato a start code
+     * a partir da janela w=bits[i..i+32). Padrao exige 23 bits
+     * zero + bit 1 na posicao +23. Primeiro bit setado p de w:
+     * p<23 -> todo inicio em (i,i+p] inclui esse 1 nos 23 zeros,
+     * pula p+1; p>23 -> inicio i+p-23 e o primeiro possivel.
+     * Mesma sequencia de aceitacao do scan bit a bit. */
+    static size_t scan_skip(u32 w) {
+        if ((w >> 8) == 1u) return 0;  // candidato aqui
+        if (w == 0) return 9;          // 32 zeros: 1o possivel e +9
+        // (bit +32 desconhecido; inicios <+9 tem bit+23 zero)
+        const int p = __builtin_clz(w);  // primeiro bit setado
+        return p < 23 ? size_t(p + 1) : size_t(p - 23);
     }
 
     void process(bool eof) {
@@ -260,7 +285,8 @@ struct Mpeg2Decoder::Impl {
         // accepted only at the current picture's alignment (see pic_align
         // above); picture/system codes are accepted at any alignment.
         while (i + 32 <= nbits) {
-            if (es_bits(i, 24) != 1) { ++i; continue; }
+            const size_t skip = scan_skip(es_bits(i, 32));
+            if (skip) { i += skip; continue; }
             u8 code = (u8)es_bits(i + 24, 8);
             bool slice = code >= kSliceFirst && code <= kSliceLast;
             int need = have_pic_align ? pic_align : 0;
@@ -293,7 +319,7 @@ struct Mpeg2Decoder::Impl {
         if (keep_from < kCompactThreshold) return;
         /* TEMP-DIAG gate6: log compactions (suspect: first compact at ~256KB
          * lands right before picture 10, where slice 1 restarts). */
-        fprintf(stderr, "[ipu] NATIVE COMPACT keep=%zu es=%zu unit=%zu scan=%zu\n",
+        if (ipu_temp_diag()) fprintf(stderr, "[ipu] NATIVE COMPACT keep=%zu es=%zu unit=%zu scan=%zu\n",
                 keep_from, es.size(), unit, scan);
         es.erase(es.begin(), es.begin() + std::ptrdiff_t(keep_from));
         es_base += keep_from;
@@ -518,7 +544,7 @@ struct Mpeg2Decoder::Impl {
         if (!in_picture) return;
         in_picture = false;
         /* TEMP-DIAG gate7: log slice-state clears (find the slice-1 restart). */
-        fprintf(stderr, "[ipu] NATIVE FINISH_PIC slice_active=%d code_=%d bitpos=%zu\n",
+        if (ipu_temp_diag()) fprintf(stderr, "[ipu] NATIVE FINISH_PIC slice_active=%d code_=%d bitpos=%zu\n",
                 slice_active_ ? 1 : 0, slice_code_, slice_bitpos_);
         slice_active_ = false; // v15 M2 lookahead: slice state is per-picture
         if (!started || !decode_this) return;
@@ -608,7 +634,7 @@ struct Mpeg2Decoder::Impl {
             return true;
         }
         /* TEMP-DIAG gate6: log every slice open (find the slice-1 restart). */
-        fprintf(stderr, "[ipu] NATIVE BEGIN_SLICE code=%d active=%d code_=%d bitpos=%zu\n",
+        if (ipu_temp_diag()) fprintf(stderr, "[ipu] NATIVE BEGIN_SLICE code=%d active=%d code_=%d bitpos=%zu\n",
                 code, slice_active_ ? 1 : 0, slice_code_, slice_bitpos_);
         BitReader br(p, len);
         int mb_y = code - 1;
@@ -765,12 +791,12 @@ struct Mpeg2Decoder::Impl {
         try {
             decode_slice_mbs(p, len, avail_bits, /*final=*/true);
         } catch (...) {
-            fprintf(stderr, "[ipu] NATIVE SLICE_THROW code=%d bitpos=%zu\n", code, slice_bitpos_);
+            if (ipu_temp_diag()) fprintf(stderr, "[ipu] NATIVE SLICE_THROW code=%d bitpos=%zu\n", code, slice_bitpos_);
             slice_active_ = false;
             throw;
         }
         /* TEMP-DIAG gate7: log final-decode completion (slice_active_ cleared). */
-        fprintf(stderr, "[ipu] NATIVE SLICE_DONE code=%d bitpos=%zu\n", code, slice_bitpos_);
+        if (ipu_temp_diag()) fprintf(stderr, "[ipu] NATIVE SLICE_DONE code=%d bitpos=%zu\n", code, slice_bitpos_);
         slice_active_ = false;
     }
 

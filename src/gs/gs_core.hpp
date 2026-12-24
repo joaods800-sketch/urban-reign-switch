@@ -202,6 +202,9 @@ struct GsStats {
   uint64_t gpu_submit_tier[kGpuTierCount]={};       // batches aceitos
   uint64_t gpu_submit_tier_prims[kGpuTierCount]={};
   uint64_t gpu_flush[kGpuFlushReasons]={};
+  // rt12 split rej_texfmt: desconhecido (recusa) x tbw impar
+  // T8/T4 agora elegivel (prova footprint/decode).
+  uint64_t gpu_texfmt_unknown=0, gpu_texfmt_odd_tbw=0;
 };
 
 
@@ -1466,6 +1469,11 @@ class GsCore {
     if (d.eligible) ++st_.gpu_eligible_tier[d.tier];
     for (uint32_t r = d.reject; r; r &= r - 1)
       ++st_.gpu_reject_prims[__builtin_ctz(r)];
+    if (d.reject & kRejTexFormat) ++st_.gpu_texfmt_unknown;
+    if (d.eligible && (s.tex_psm == kGpuPsmT8 ||
+                       s.tex_psm == kGpuPsmT4) &&
+        (s.tex_tbw < 2u || (s.tex_tbw & 1u)))
+      ++st_.gpu_texfmt_odd_tbw;
     return d;
   }
   // Captura o estado completo no batch novo (draw + replay CPU).

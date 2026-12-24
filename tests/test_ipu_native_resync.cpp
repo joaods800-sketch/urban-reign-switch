@@ -123,6 +123,67 @@ int main() {
         assert(mismatch == PS2_IPU_NATIVE_MISMATCH_BUDGET);
     }
 
+    
+    // rt12 PIX tol ndiff: +-1 poucas amostras tolera, shift
+    // sistematico (384) nao; diff>1 nunca.
+    assert(ps2_ipu_native_pix_tolerated_nd(1, 0) == 1);
+    assert(ps2_ipu_native_pix_tolerated_nd(1, 128) == 1);
+    assert(ps2_ipu_native_pix_tolerated_nd(1, 129) == 0);
+    assert(ps2_ipu_native_pix_tolerated_nd(1, 384) == 0);
+    assert(ps2_ipu_native_pix_tolerated_nd(2, 1) == 0);
+    // rt12 scan start-code: skip por primeiro bit setado (replica
+    // de Mpeg2Decoder::Impl::scan_skip) == scan bit a bit bruto
+    // em streams aleatorios com codigos plantados desalinhados.
+    {
+        auto scan_skip = [](uint32_t w) -> size_t {
+            if ((w >> 8) == 1u) return 0;
+            if (w == 0) return 9;
+            const int p = __builtin_clz(w);
+            return p < 23 ? size_t(p + 1) : size_t(p - 23);
+        };
+        uint32_t rng = 0x12345678u;
+        auto rnd = [&] { rng = rng * 1664525u + 1013904223u;
+                         return rng >> 16; };
+        for (int trial = 0; trial < 200; ++trial) {
+            const int nbits = 4096;
+            uint8_t bits[512];
+            for (auto& b : bits) b = uint8_t(rnd());
+            // Planta 00 00 01 xx em offsets arbitrarios.
+            for (int k = 0; k < 8; ++k) {
+                const int at = int(rnd() % 3800);
+                for (int j = 0; j < 32; ++j) {
+                    const int bit = (j == 23) ? 1
+                        : (j >= 24 ? int((0xB3u >> (31 - j)) & 1u) : 0);
+                    uint8_t& byte = bits[(at + j) >> 3];
+                    const int sh = 7 - ((at + j) & 7);
+                    byte = uint8_t((byte & ~(1u << sh)) |
+                                   (unsigned(bit) << sh));
+                }
+            }
+            auto window = [&](int i) {
+                uint32_t w = 0;
+                for (int j = 0; j < 32; ++j) {
+                    const int p = i + j;
+                    const int bit = p < nbits
+                        ? (bits[p >> 3] >> (7 - (p & 7))) & 1 : 0;
+                    w = (w << 1) | uint32_t(bit);
+                }
+                return w;
+            };
+            int brute[64], fast[64], nb = 0, nf = 0;
+            for (int i = 0; i + 32 <= nbits;)
+                if ((window(i) >> 8) == 1u) { brute[nb++] = i; i += 32; }
+                else ++i;
+            for (int i = 0; i + 32 <= nbits;) {
+                const size_t sk = scan_skip(window(i));
+                if (sk) { i += int(sk); continue; }
+                fast[nf++] = i; i += 32;
+            }
+            assert(nb == nf);
+            for (int i = 0; i < nb; ++i) assert(brute[i] == fast[i]);
+        }
+    }
+
     std::printf("test_ipu_native_resync OK\n");
     return 0;
 }
