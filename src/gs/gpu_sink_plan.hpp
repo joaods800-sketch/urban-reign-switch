@@ -1707,16 +1707,25 @@ struct GpuTexAtlasT {
                           const std::vector<uint64_t>& protect,
                           uint64_t victim_budget = ~0ull) {
     if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
-    if (Slot* sl = alloc_evict(key, w, h, protect)) return sl;
-    ++multi_calls;
     // rt18 transacional: falhar nao pode deixar vitimas mortas
     // (q7yw: 4,03 vitimas/retry queimadas, textura viva caia e
     // re-subia no present seguinte -- piscando). Snapshot
-    // barato (~60 slots); rollback restaura slots/contadores.
+    // ANTES da primeira eviction (bloqueio GPT rt18): o
+    // alloc_evict inicial ja pode evictar/coalescer e mexer
+    // em fail_*/splits/clock; snapshot depois dele deixava
+    // esse pedaco fora do rollback. Barato (~60 slots).
+    // multi_calls fica fora: a chamada aconteceu de verdade.
     const std::vector<Slot> snap_slots = slots;
     const uint64_t snap_ev = evictions, snap_mv = multi_victims;
     const uint64_t snap_adj = adj_victims, snap_co = coalesces;
     const uint64_t snap_sp = splits, snap_clock = clock;
+    const uint64_t snap_fp = fail_protected;
+    const uint64_t snap_fn = fail_no_fit;
+    const uint64_t snap_mm = multi_max;
+    const int snap_sx = shelf_x, snap_sy = shelf_y;
+    const int snap_sh = shelf_h;
+    if (Slot* sl = alloc_evict(key, w, h, protect)) return sl;
+    ++multi_calls;
     uint64_t victims = 0;
     for (;;) {
       coalesce_free();
@@ -1767,12 +1776,16 @@ struct GpuTexAtlasT {
       victim->key = 0; victim->uploaded = false;
       ++victims; ++multi_victims; ++evictions;
     }
-    multi_max = std::max(multi_max, victims);
-    // Rollback: nenhuma vitima morre num alloc que falhou.
+    // Rollback completo: nenhuma vitima morre num alloc que
+    // falhou, e nenhum contador da tentativa sobrevive
+    // (multi_max incluso; so multi_calls registra a chamada).
     slots = snap_slots;
     evictions = snap_ev; multi_victims = snap_mv;
     adj_victims = snap_adj; coalesces = snap_co;
     splits = snap_sp; clock = snap_clock;
+    fail_protected = snap_fp; fail_no_fit = snap_fn;
+    multi_max = snap_mm;
+    shelf_x = snap_sx; shelf_y = snap_sy; shelf_h = snap_sh;
     bool any_live = false;
     for (const Slot& sl : slots) any_live = any_live || sl.key != 0;
     if (!any_live) { reset(); return alloc(key, w, h); }

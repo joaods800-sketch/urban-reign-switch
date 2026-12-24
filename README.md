@@ -10,7 +10,19 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt18 NAO entregue; rt17 testada log q7yw)
+## Estado em 24/12/2026 (snapshot rt18b NAO entregue; rt17 testada log q7yw)
+
+- **rt18b (snapshot 4bafbec local, NAO entregue)**:
+  bloqueio GPT rt18: rollback atlas incompleto (snapshot
+  depois da primeira eviction, fail_*/multi_max vazando) e
+  teste so com vitimas protegidas. Correcao: snapshot antes
+  da primeira eviction cobrindo todo estado mutavel do atlas
+  (multi_calls fora de proposito), rollback completo, teste
+  vitima nao protegida que falha no header antigo. Revisao
+  independente LIBERA. Host/ASan rc0 golden D1195719. NRO
+  fora do repo sha256
+  c063955da6df51619170040214aaa375d3f10168191eb7c66a838cb2d8a6839a
+  (90595384 B). Gate igual rt18.
 
 - **rt18 (snapshot 9cd9af1 local, NAO entregue)**:
   log q7yw rt17 33/250/251 direct229 clock1581/460/1600;

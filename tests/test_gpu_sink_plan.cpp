@@ -2311,6 +2311,46 @@ static void test_rt18_pure() {
                 a.y < b.y + b.h && b.y < a.y + a.h));
       }
   }
+  {
+    // Bloqueio GPT rt18: rollback com vitima NAO protegida.
+    // Pedido 2048x512: nenhum slot livre/nao-protegido cabe
+    // sozinho (alloc_evict inicial falha contando
+    // fail_protected pelo 44 protegido), o loop multi evicta
+    // 11 e 22 (nao protegidos), nao cabe por causa do 33/44
+    // protegidos e falha. Rollback tem que ressuscitar 11/22
+    // e zerar todo contador da tentativa.
+    GpuTexAtlas at;
+    at.slots.clear();
+    at.slots.push_back(GpuTexAtlas::Slot{11, 0, 0, 512, 512, 1, true});
+    at.slots.push_back(GpuTexAtlas::Slot{22, 512, 0, 512, 512, 2, true});
+    at.slots.push_back(GpuTexAtlas::Slot{33, 1024, 0, 1024, 512, 3, true});
+    at.slots.push_back(GpuTexAtlas::Slot{44, 0, 512, 2048, 1536, 4, true});
+    at.clock = 4;
+    const uint64_t ev0 = at.evictions, mv0 = at.multi_victims;
+    const uint64_t fp0 = at.fail_protected, fn0 = at.fail_no_fit;
+    const uint64_t co0 = at.coalesces, sp0 = at.splits;
+    const uint64_t mm0 = at.multi_max, adj0 = at.adj_victims;
+    CHECK(at.alloc_evict_multi(55, 2048, 512, {33, 44}) ==
+          nullptr);
+    // Contadores antes dos find() (find mexe em clock/last_use).
+    CHECK(at.evictions == ev0 && at.multi_victims == mv0);
+    CHECK(at.fail_protected == fp0 && at.fail_no_fit == fn0);
+    CHECK(at.coalesces == co0 && at.splits == sp0);
+    CHECK(at.multi_max == mm0 && at.adj_victims == adj0);
+    CHECK(at.clock == 4);
+    CHECK(at.find(11) && at.find(22) && at.find(33) &&
+          at.find(44));
+    CHECK(at.find(55) == nullptr);
+    int64_t total = 0;
+    for (const auto& s2 : at.slots) total += int64_t(s2.w) * s2.h;
+    CHECK(total == int64_t(2048) * 2048);
+    for (size_t i = 0; i < at.slots.size(); ++i)
+      for (size_t j = i + 1; j < at.slots.size(); ++j) {
+        const auto& a = at.slots[i]; const auto& b = at.slots[j];
+        CHECK(!(a.x < b.x + b.w && b.x < a.x + a.w &&
+                a.y < b.y + b.h && b.y < a.y + a.h));
+      }
+  }
   std::printf("rt18_pure: minus/coalesce oraculo + atlas adj OK\n");
 }
 

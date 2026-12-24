@@ -1916,3 +1916,29 @@ caindo vs 56/41/19, ms/p caindo, direct>=78%, HUD100%,
 barra segmentada, zero artefato. Se flicker persistir com
 evict~0: hipotese direct x scanout valid stale, A/B direct
 off.
+
+rt18b (24/12/2026, bloqueio GPT rt18): rollback do atlas
+transacional era incompleto -- snapshot depois do alloc_evict
+inicial deixava fail_*/coalesces/multi_max/shelf fora, e o
+teste de rollback so tinha vitimas protegidas (zero eviction
+real). Correcao: snapshot ANTES da primeira eviction cobrindo
+slots/clock/evictions/splits/coalesces/fail_protected/
+fail_no_fit/multi_victims/multi_max/adj_victims/shelf_x/y/h
+(multi_calls fora de proposito: a chamada aconteceu);
+rollback restaura tudo, sucesso intacto. Teste novo vitima
+NAO protegida: pedido 2048x512 protege 33/44, loop evicta
+11/22, falha, rollback ressuscita as duas e zera contadores;
+revisor provou que o teste FALHA no header antigo
+(fail_protected/multi_max vazando). Revisao independente
+LIBERA. Host sink_plan/classifier/gif rc0 golden D1195719,
+ASan+UBSan sink_plan rc0. Build: sync ur_novo (1 arquivo),
+threaded-O3 sink-O2, ar 74, relink libdeko3d nao-debug,
+elf2nro --nacp HOMEBREW/NRO0, strings rt18=. NRO
+entrega-jogo/urban-gpu-rt18.nro sha256
+c063955da6df51619170040214aaa375d3f10168191eb7c66a838cb2d8a6839a
+(90595384 B), NAO entregue. Eden nao rodado. Telemetria:
+fail_*/evictions/multi_* nao contam tentativa multi falha
+(so multi_calls); queda vs rt18 esperada, nao regressao.
+Gate proximo log igual rt18 (flicker zero, evict/p<2,
+retry/p<0,2, tex_up/p<3, barrier/add/strips caindo,
+direct>=78%, HUD100%, zero artefato, tela manda).
