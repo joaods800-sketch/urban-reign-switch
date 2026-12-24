@@ -34,7 +34,8 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   dirty/valid >256 materializam+limpam valid, atlas evict não encolhe
   slot e protege texturas em voo, cópia diferida com barreira fina
   touch2 antes de executar, diag a cada 30 presents, telemetria
-  `rt10_max*`. Gate: entrar combate sem crash, HUD 100%, barra
+  `rt10_max*`, barreira antes das copies, páginas wrap &511, alloc
+  atlas transacional, direct epoch ativo + alfa FF. Gate: entrar combate sem crash, HUD 100%, barra
   segmentada, zero artefato, submit maioria, present vs 25/100/150.
 
 ### Linha do tempo GPU (logs reais no Switch)

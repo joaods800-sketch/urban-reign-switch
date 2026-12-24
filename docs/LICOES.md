@@ -1314,3 +1314,9 @@ provou boot; prova é o Switch do Victor.
 - NRO rt10 gerado (24/12/2026): entrega-jogo/urban-gpu-rt10.nro
   sha256 f935f181 (90775608 B). NAO entregue ao Victor;
   revisao IA do pai antes.
+- Adendo rt10 (2a auditoria): barreira Full ANTES das copies
+  de seed/atlas/direct (copy 2D x draw anterior), paginas
+  exatas normalizadas &511 (wrap VRAM 512), alloc atlas
+  transacional, direct prefere epoch ativo e seed alfa FF.
+  NRO rt10 final sha256 56872bf3 (90775608 B), substitui o
+  f935f181 acima. NAO entregue; revisao IA antes.

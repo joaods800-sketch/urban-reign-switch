@@ -700,6 +700,25 @@ static void test_rt10_pure() {
   rt.clear_valid();
   CHECK(rt.max_rect_list() == 0u && !rt.has_dirty() &&
         rt.key_valid);
+  // Paginas exatas com wrap &511: base 500 + stride cruza 512.
+  {
+    std::vector<uint32_t> pg;
+    gpu_rect_pages(GpuRect{0, 0, 64, 64}, 500, 10, sw::PSMCT24, pg);
+    CHECK(pg.size() == 2u && pg[0] == 500u && pg[1] == 510u);
+    gpu_rect_pages(GpuRect{0, 64, 64, 96}, 500, 10, sw::PSMCT24, pg);
+    CHECK(pg.back() == 8u);  // 520 & 511
+    const std::vector<uint32_t> foot = {8u};
+    CHECK(gpu_rect_hits_pages(GpuRect{0, 64, 64, 96}, 500, 10,
+                              sw::PSMCT24, foot));
+  }
+  // Alloc atlas transacional: falha nao destroi a shelf.
+  {
+    GpuTexAtlas at2;
+    CHECK(at2.alloc(1, 2048, 1000) != nullptr);
+    const int sx = at2.shelf_x, sy = at2.shelf_y;
+    CHECK(at2.alloc(2, 64, 64) == nullptr);
+    CHECK(at2.shelf_x == sx && at2.shelf_y == sy);
+  }
   std::printf("rt10_pure: chunk contagem, coalesce, atlas sem "
               "encolher, teto listas OK\n");
 }

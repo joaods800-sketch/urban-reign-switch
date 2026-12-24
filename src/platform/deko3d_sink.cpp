@@ -1544,6 +1544,15 @@ bool Deko3dSink::Impl::flush_aggregate() {
       dkCmdBufCopyBufferToImage(cb, &buf, view, &rect, 0);
     }
   };
+  // rt10: barreira ANTES das copies (auditoria: copy 2D de
+  // seed/atlas podia sobrescrever recurso ainda amostrado por
+  // draw anterior; a barreira pos-copy nao ordenava isso).
+  dkCmdBufBarrier(cb, DkBarrier_Full,
+                  DkInvalidateFlags_L2Cache |
+                      DkInvalidateFlags_Shader |
+                      DkInvalidateFlags_Image |
+                      DkInvalidateFlags_Descriptors |
+                      DkInvalidateFlags_Zcull);
   copy_in(strips_color, color_strip_off, kOffColor, &color_view);
   copy_in(strips_depth, depth_strip_off, kOffDepth, &depth_view);
   for (const TexUp& up : tex_ups) {
@@ -2106,10 +2115,17 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
     return fallback();
   if (!im.flush_aggregate()) return fallback();
   int slot_i = -1;
-  for (int i = 0; i < im.epochs_; ++i)
+  // rt10: prefere o epoch ativo (draw recente); dois slots com
+  // a mesma chave nao apresentam o stale por ordem de loop.
+  for (int n = 0; n < im.epochs_; ++n) {
+    const int i = n == 0 ? im.active_ : 1 - im.active_;
+    if (i >= im.epochs_) continue;
     if (im.rt_[i].key_valid && im.rt_[i].fbp == fbp &&
-        im.rt_[i].fbw == fbw && im.rt_[i].frame_psm == psm)
+        im.rt_[i].fbw == fbw && im.rt_[i].frame_psm == psm) {
       slot_i = i;
+      break;
+    }
+  }
   if (slot_i < 0 || (im.dirty_batches_[slot_i] == 0 &&
                      im.rt_[slot_i].color_valid_rects.empty())) {
     ++im.stats.direct_skip_epoch;
@@ -2153,12 +2169,13 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
             const uint32_t raw = sw::read_px(
                 vram_words, psm, rt.fbp * 32u, fbw2, uint32_t(x),
                 uint32_t(y));
-            seed[off++] = (psm == sw::PSMCT16 ||
-                           psm == sw::PSMCT16S)
-                              ? expand16(raw, Texa{})
-                          : psm == sw::PSMCT24
-                              ? (raw | 0x80000000u)  // alfa GS 128
-                              : raw;
+            // rt10: alfa FF no seed direct (scanout CPU forca
+            // FF; 0x80/0 sai translucido se o present compoe).
+            seed[off++] = ((psm == sw::PSMCT16 ||
+                            psm == sw::PSMCT16S)
+                               ? expand16(raw, Texa{})
+                               : raw) |
+                          0xFF000000u;
           }
       }
       uint8_t* staging =
@@ -2173,6 +2190,12 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
                         kCmdSlotBytes);
       DkImageView color_view;
       dkImageViewDefaults(&color_view, &im.rt_color_[slot_i]);
+      dkCmdBufBarrier(cb, DkBarrier_Full,
+                      DkInvalidateFlags_L2Cache |
+                          DkInvalidateFlags_Shader |
+                          DkInvalidateFlags_Image |
+                          DkInvalidateFlags_Descriptors |
+                          DkInvalidateFlags_Zcull);
       for (size_t i = 0; i < strips.size(); ++i) {
         const GpuRect r = strips[i];
         const DkImageRect rect{uint32_t(r.x0), uint32_t(r.y0), 0,

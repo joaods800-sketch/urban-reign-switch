@@ -209,7 +209,9 @@ inline void gpu_rect_pages(GpuRect r, uint32_t base, uint32_t fbw,
   const int r0 = y0 / ph, r1 = (std::max(y0 + 1, r.y1) - 1) / ph;
   for (int row = r0; row <= r1; ++row)
     for (int col = c0; col <= c1; ++col)
-      out.push_back(base + uint32_t(row) * w + uint32_t(col));
+      // rt10: VRAM tem 512 paginas; pagina fisica = &511.
+      out.push_back((base + uint32_t(row) * w + uint32_t(col)) &
+                    511u);
 }
 // `pages` ordenado sem duplicatas (footprint): r cruza alguma?
 inline bool gpu_rect_hits_pages(GpuRect r, uint32_t base,
@@ -223,9 +225,9 @@ inline bool gpu_rect_hits_pages(GpuRect r, uint32_t base,
   const int r0 = y0 / ph, r1 = (std::max(y0 + 1, r.y1) - 1) / ph;
   for (int row = r0; row <= r1; ++row)
     for (int col = c0; col <= c1; ++col)
-      if (std::binary_search(pages.begin(), pages.end(),
-                             base + uint32_t(row) * w +
-                                 uint32_t(col)))
+      if (std::binary_search(
+              pages.begin(), pages.end(),
+              (base + uint32_t(row) * w + uint32_t(col)) & 511u))
         return true;
   return false;
 }
@@ -244,7 +246,7 @@ inline void gpu_tex_footprint_page_list(
   const uint32_t base = uint32_t(t.tex0.tbp0) / 32u;
   for (uint32_t row = cy0 / page_h; row <= (cy1 - 1) / page_h; ++row)
     for (uint32_t col = cx0 / page_w; col <= (cx1 - 1) / page_w; ++col)
-      out.push_back(base + row * stride + col);
+      out.push_back((base + row * stride + col) & 511u);
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
 }
@@ -1155,14 +1157,17 @@ struct GpuTexAtlas {
   // Aloca slot w x h; nullptr = sem espaco na shelf.
   Slot* alloc(uint64_t key, int w, int h) {
     if (w > kW || h > kH) return nullptr;
-    if (shelf_x + w > kW) {  // nova shelf
-      shelf_y += shelf_h; shelf_x = 0; shelf_h = 0;
-    }
-    if (shelf_y + h > kH) return nullptr;
-    Slot sl; sl.key = key; sl.x = shelf_x; sl.y = shelf_y;
+    // rt10: transacional -- falha nao destroi a shelf atual
+    // (antes avancava shelf_y e alloc pequeno posterior que
+    // cabia passava a falhar, forcando evict/reset).
+    int x = shelf_x, y = shelf_y, sh = shelf_h;
+    if (x + w > kW) { y += sh; x = 0; sh = 0; }
+    if (y + h > kH) return nullptr;
+    Slot sl; sl.key = key; sl.x = x; sl.y = y;
     sl.w = w; sl.h = h; sl.last_use = ++clock;
-    shelf_x += w;
-    shelf_h = std::max(shelf_h, h);
+    shelf_x = x + w;
+    shelf_y = y;
+    shelf_h = std::max(sh, h);
     slots.push_back(sl);
     return &slots.back();
   }
