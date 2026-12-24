@@ -137,6 +137,14 @@ struct Deko3dSinkStats {
   uint64_t rt12c_direct_other_mat = 0;
   uint64_t rt13_nokey_noepoch = 0, rt13_nokey_wrongkey = 0,
            rt13_nokey_wrongpsm = 0;
+  // rt14 (log ssnl): atlas so protege pend (recent fora),
+  // coalesce/falha do alloc_evict, barreira parcial com touch,
+  // fence ja esperado pulado.
+  uint64_t rt14_atlas_coalesce = 0;
+  uint64_t rt14_atlas_fail_prot = 0, rt14_atlas_fail_nofit = 0;
+  uint64_t rt14_barrier_partial = 0, rt14_barrier_pages = 0;
+  uint64_t rt14_cross_full = 0;
+  uint64_t rt14_fence_skip = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -203,6 +211,7 @@ class Deko3dSink final : public gs::GpuDrawSink {
                                void* view_out) override;
   bool resident_dirty() const override;
   bool resident_overlaps(uint32_t lo, uint32_t hi) const override;
+  int dual_c128_ok() const override;
   bool direct_present_prepare(uint32_t fbp, uint32_t fbw, int w, int h,
                               void* view_out) override;
   // Plano estendido legado sincrono (texturizado/blend/fog/

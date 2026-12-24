@@ -205,6 +205,11 @@ struct GsStats {
   // rt12 split rej_texfmt: desconhecido (recusa) x tbw impar
   // T8/T4 agora elegivel (prova footprint/decode).
   uint64_t gpu_texfmt_unknown=0, gpu_texfmt_odd_tbw=0;
+  // rt14 (log ssnl): dual C>128 conhecido-recusado nao desvia
+  // (prim CPU direto); CLUT so materializa com overlap exato
+  // cbp x bbox/dirty (skip = TEX0 indexado sem flush).
+  uint64_t gpu_dual_cpu_prims=0;
+  uint64_t gpu_clut_mat_flush=0, gpu_clut_mat_skip=0;
 };
 
 
@@ -693,17 +698,50 @@ class GsCore {
       const uint32_t cld_n = uint32_t((v >> 61) & 7);
       const bool indexed_n = psm_n == sw::PSMT8 || psm_n == sw::PSMT8H ||
           psm_n == sw::PSMT4 || psm_n == sw::PSMT4HL || psm_n == sw::PSMT4HH;
-      const uint32_t fb1 = gpu_batch_.fbp + gpu_batch_.fbw * 16u;
-      const uint32_t z1 = gpu_batch_.zbp + gpu_batch_.fbw * 16u;
       // CLUT desalinhado cruza pagina (B3): 256 entradas CT32 a
       // partir de cbp blocos podem passar da pagina do cbp.
       const uint32_t cbp_hi = cbp_n + 2u;
-      if (indexed_n && cld_n >= 1 && cld_n <= 5 &&
-          ((cbp_n < fb1 && gpu_batch_.fbp < cbp_hi) ||
-           (cbp_n < z1 && gpu_batch_.zbp < cbp_hi) ||
-           (gpu_sink_ && gpu_sink_->resident_dirty() &&
-            gpu_sink_->resident_overlaps(cbp_n, cbp_hi))))
-        flush_gpu_batch(GpuFlushReason::Materialize);
+      if (indexed_n && cld_n >= 1 && cld_n <= 5) {
+        // rt14: overlap EXATO. A faixa inteira do FB/Z (160
+        // paginas) disparava materialize_all ~12x/present no
+        // ssnl mesmo com cbp longe do que o batch escreveu.
+        // Batch pendente: paginas exatas do bbox FB+Z. Ja
+        // submetido: resident_overlaps (dirty exato). Sem
+        // overlap, a VRAM no cbp ja e a autoridade e o load
+        // le a paleta certa sem flush.
+        bool batch_hit = false;
+        if (!gpu_batch_.empty()) {
+          std::vector<std::pair<uint32_t, uint32_t>> ranges;
+          const int32_t bw = gpu_batch_.bx1 - gpu_batch_.bx0;
+          const int32_t bh = gpu_batch_.by1 - gpu_batch_.by0;
+          rect_page_ranges(gpu_batch_.st.fbp * 32u,
+                           std::max<uint32_t>(1, gpu_batch_.st.fbw),
+                           gpu_batch_.st.frame_psm, gpu_batch_.bx0,
+                           gpu_batch_.by0, bw, bh, ranges);
+          rect_page_ranges(gpu_batch_.st.zbp * 32u,
+                           std::max<uint32_t>(1, gpu_batch_.st.fbw),
+                           gpu_batch_.st.zpsm, gpu_batch_.bx0,
+                           gpu_batch_.by0, bw, bh, ranges);
+          batch_hit =
+              gpu_page_ranges_overlap(ranges, cbp_n, cbp_hi);
+        }
+        const bool resident_hit =
+            gpu_sink_ && gpu_sink_->resident_dirty() &&
+            gpu_sink_->resident_overlaps(cbp_n, cbp_hi);
+        if (batch_hit || resident_hit) {
+          ++st_.gpu_clut_mat_flush;
+          // Touch de leitura: sink materializa SO os dirty
+          // rects que cruzam o cbp (parcial), nao os 2 epochs
+          // inteiros. Batch recusado cai no refuse_fine com o
+          // mesmo touch fundido (rt12c).
+          if (gpu_sink_)
+            gpu_sink_->set_barrier_touch2(
+                {}, {{cbp_n, cbp_hi}});
+          flush_gpu_batch(GpuFlushReason::Materialize);
+        } else {
+          ++st_.gpu_clut_mat_skip;
+        }
+      }
     }
     if (pending_valid_ && (a == R_TEX0_1 || a == R_TEX0_2 ||
                            a == R_TEX2_1 || a == R_TEX2_2)) {
@@ -1589,6 +1627,15 @@ class GsCore {
     if (!gpu_sink_) {
       ++st_.gpu_no_sink_tris;
       ++st_.gpu_tier_no_sink[dec.tier];
+      return false;
+    }
+    // rt14: dual C>128 com sonda provando clamp nunca aceita
+    // no sink (ssnl: 189 batches/present montavam plano +
+    // refuse_fine p/ recusar). Nao desvia: chamador cai no
+    // flush_gpu_batch_cpu_prim com touch exato e desenha CPU
+    // (pixel identico). Sem sonda/ok, comportamento antigo.
+    if (dec.blend_class == 1 && gpu_sink_->dual_c128_ok() == 0) {
+      ++st_.gpu_dual_cpu_prims;
       return false;
     }
     if (!gpu_batch_.empty() &&

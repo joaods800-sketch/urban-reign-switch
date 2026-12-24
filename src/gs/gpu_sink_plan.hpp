@@ -1575,6 +1575,10 @@ struct GpuTexAtlas {
   uint64_t clock = 0;
   uint64_t evictions = 0;  // rt9: slot LRU reusado (sem reset)
   uint64_t splits = 0;     // rt11: resto do slot vira free slot
+  // rt14 telemetria: coalesce de free slots e motivo da falha
+  // do alloc_evict (protegido x nenhum slot cabe) -- o log
+  // ssnl nao separava protecao de fragmentacao.
+  uint64_t coalesces = 0, fail_protected = 0, fail_no_fit = 0;
   Slot* find(uint64_t key) {
     if (key == 0) return nullptr;  // key 0 = free slot (rt11)
     for (Slot& sl : slots)
@@ -1599,6 +1603,41 @@ struct GpuTexAtlas {
       slots.push_back(f); ++splits;
     }
     slots[idx].w = w; slots[idx].h = h;  // push_back realoca
+  }
+  // rt14: funde free slots exatamente adjacentes (mesma aresta
+  // e mesma altura/largura) ate nao sobrar par fundivel. So
+  // area livre muda de forma: nenhum slot vivo se move, bind
+  // nenhum muda. Sem isso splits=7324 no ssnl fragmentavam o
+  // atlas e area livre virava invisivel ate o reset.
+  void coalesce_free() {
+    bool merged = true;
+    while (merged) {
+      merged = false;
+      for (size_t i = 0; i < slots.size() && !merged; ++i) {
+        if (slots[i].key != 0) continue;
+        for (size_t j = i + 1; j < slots.size(); ++j) {
+          if (slots[j].key != 0) continue;
+          Slot& a = slots[i];
+          Slot& b = slots[j];
+          const bool side = a.y == b.y && a.h == b.h &&
+              (a.x + a.w == b.x || b.x + b.w == a.x);
+          const bool stack = a.x == b.x && a.w == b.w &&
+              (a.y + a.h == b.y || b.y + b.h == a.y);
+          if (!side && !stack) continue;
+          if (side) {
+            a.x = std::min(a.x, b.x);
+            a.w += b.w;
+          } else {
+            a.y = std::min(a.y, b.y);
+            a.h += b.h;
+          }
+          slots.erase(slots.begin() + int(j));
+          ++coalesces;
+          merged = true;
+          break;
+        }
+      }
+    }
   }
   // Aloca slot w x h; nullptr = sem espaco na shelf.
   Slot* alloc(uint64_t key, int w, int h) {
@@ -1650,15 +1689,34 @@ struct GpuTexAtlas {
   Slot* alloc_evict(uint64_t key, int w, int h,
                     const std::vector<uint64_t>& protect) {
     if (Slot* sl = alloc(key, w, h)) return sl;
+    // rt14: fragmentos livres adjacentes podem caber juntos.
+    coalesce_free();
+    if (Slot* sl = alloc(key, w, h)) return sl;
+    // rt14 best-fit com teto: entre slots que cabem sem
+    // desperdicio grande (area <= 2x o pedido), o mais antigo;
+    // senao o LRU puro. LRU puro evictava slot enorme p/ crop
+    // pequeno e o resto virava fragmento (splits ssnl).
+    const int64_t need = int64_t(w) * h;
     Slot* best = nullptr;
+    Slot* lru = nullptr;
+    bool any_fit = false;
     for (Slot& sl : slots) {
       if (sl.key == 0 || sl.w < w || sl.h < h) continue;
+      any_fit = true;
       bool prot = sl.key == key;
       for (uint64_t k : protect) prot = prot || sl.key == k;
       if (prot) continue;
-      if (!best || sl.last_use < best->last_use) best = &sl;
+      if (!lru || sl.last_use < lru->last_use) lru = &sl;
+      if (int64_t(sl.w) * sl.h <= 2 * need &&
+          (!best || sl.last_use < best->last_use))
+        best = &sl;
     }
-    if (!best) return nullptr;
+    if (!best) best = lru;
+    if (!best) {
+      if (any_fit) ++fail_protected;
+      else ++fail_no_fit;
+      return nullptr;
+    }
     // rt11: split do resto (rt10 mantinha a pegada inteira e o
     // slot grande ficava preso a crop pequeno; shelf fragmentava
     // ate reset). Resto vira free slot reusavel; upload cobre o
@@ -1698,6 +1756,42 @@ constexpr GpuFenceRingStep gpu_fence_ring_step(uint64_t seq) {
                           seq >= kGpuFenceRingSlots,
                           seq >= kGpuFenceRingSlots
                               ? seq - kGpuFenceRingSlots : 0};
+}
+// rt14: slot sinalizado (used) com ts invalido = ja esperado
+// com sucesso desde o ultimo signal (todo site de signal seta
+// ts_valid, sucesso limpa, timeout mata o sink). Esperar de
+// novo e dkFenceWait redundante (ssnl: ~22/present).
+constexpr bool gpu_fence_already_waited(bool used, bool ts_valid) {
+  return used && !ts_valid;
+}
+// rt14 (revisao): parcial cross-epoch A-B-A. Se o epoch NOVO
+// materializa parcial e as paginas dirty dos dois epochs
+// cruzam, o epoch VELHO tem que materializar FULL antes:
+// senao rect velho restante (stale) mergeia depois, por cima
+// do merge novo, fora da ordem do programa. Conjuntos
+// ordenados/unicos (epoch_dirty_pages).
+inline bool gpu_partial_cross_guard(
+    const std::vector<uint32_t>& old_pages,
+    const std::vector<uint32_t>& new_pages, bool new_overlaps) {
+  if (!new_overlaps) return false;
+  size_t i = 0, j = 0;
+  while (i < old_pages.size() && j < new_pages.size()) {
+    if (old_pages[i] == new_pages[j]) return true;
+    if (old_pages[i] < new_pages[j]) ++i; else ++j;
+  }
+  return false;
+}
+// rt14: ranges de paginas -> paginas fisicas ordenadas/unicas
+// (barreira parcial: materializa so dirty que cruza o touch).
+inline std::vector<uint32_t> gpu_page_ranges_to_pages(
+    const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+  std::vector<uint32_t> out;
+  for (const auto& rg : gpu_split_page_ranges(ranges))
+    for (uint32_t pg = rg.first; pg < rg.second; ++pg)
+      out.push_back(pg & 511u);
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
 }
 
 }  // namespace ur::gs

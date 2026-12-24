@@ -263,6 +263,26 @@ inline bool gpu_barrier_invalidates(GpuFlushReason r) {
   return r == GpuFlushReason::CpuPrim || r == GpuFlushReason::Xfer ||
          r == GpuFlushReason::FlagOff;
 }
+// rt14: overlap de ranges de paginas VRAM com wrap fisico &511.
+// Range com comprimento >=512 cobre a VRAM inteira. Usado pelo
+// gate exato de CLUT: cbp+2 paginas x bbox FB/Z do batch
+// pendente (ranges exatos por linha), sem a faixa inteira do FB
+// que materializava ~12x/present no log ssnl.
+inline bool gpu_page_ranges_overlap(
+    const std::vector<std::pair<uint32_t, uint32_t>>& ranges,
+    uint32_t lo, uint32_t hi) {
+  if (hi <= lo) return false;
+  if (hi - lo >= 512u) return !ranges.empty();
+  for (const auto& rg : ranges) {
+    if (rg.second <= rg.first) continue;
+    if (rg.second - rg.first >= 512u) return true;
+    for (uint32_t pg = lo; pg < hi; ++pg) {
+      const uint32_t dist = ((pg & 511u) - (rg.first & 511u)) & 511u;
+      if (dist < rg.second - rg.first) return true;
+    }
+  }
+  return false;
+}
 
 // Retangulo [x0,x1)x[y0,y1) em coords do FB (pixel GS = pixel RT).
 struct GpuRect {
@@ -598,23 +618,35 @@ struct GpuResidentState {
       if (valid.empty()) return;
       const int32_t ph = (psm == 0x02u || psm == 0x0Au ||
                           psm == 0x32u || psm == 0x3Au) ? 64 : 32;
-      const GpuRect u = gpu_rects_union(valid);
-      const int32_t c0 = std::max(0, u.x0) >> 6;
-      const int32_t c1 = (std::max(1, u.x1) - 1) >> 6;
-      const int32_t r0 = std::max(0, u.y0) / ph;
-      const int32_t r1 = (std::max(1, u.y1) - 1) / ph;
-      for (int32_t row = r0; row <= r1; ++row)
-        for (int32_t col = c0; col <= c1; ++col) {
-          const uint32_t pg =
-              (base + uint32_t(row) * w + uint32_t(col)) & 511u;
-          if (!written[pg]) continue;
-          const GpuRect cut{col * 64, row * ph, (col + 1) * 64,
-                            (row + 1) * ph};
-          const int64_t before = gpu_rects_area(valid);
-          gpu_rects_subtract(valid, cut);
-          px += before - gpu_rects_area(valid);
-          if (valid.empty()) break;
-        }
+      // rt14: uma passada por rect valido. O caminho antigo
+      // recalculava area(valid) e subtraia a lista inteira por
+      // pagina escrita (~773 recusas/present no ssnl pagavam
+      // isso); aqui so os cortes que cruzam o rect entram, e a
+      // area e medida uma vez antes/depois. Conjunto final e o
+      // mesmo: valid menos uniao das celulas de pagina escritas.
+      const int64_t before = gpu_rects_area(valid);
+      std::vector<GpuRect> out;
+      out.reserve(valid.size() + 4);
+      for (const GpuRect& r : valid) {
+        if (r.empty()) continue;
+        const int32_t c0 = std::max(0, r.x0) >> 6;
+        const int32_t c1 = (std::max(1, r.x1) - 1) >> 6;
+        const int32_t r0 = std::max(0, r.y0) / ph;
+        const int32_t r1 = (std::max(1, r.y1) - 1) / ph;
+        std::vector<GpuRect> pieces{r};
+        for (int32_t row = r0; row <= r1 && !pieces.empty(); ++row)
+          for (int32_t col = c0; col <= c1 && !pieces.empty(); ++col) {
+            const uint32_t pg =
+                (base + uint32_t(row) * w + uint32_t(col)) & 511u;
+            if (!written[pg]) continue;
+            gpu_rects_subtract(
+                pieces, GpuRect{col * 64, row * ph,
+                                (col + 1) * 64, (row + 1) * ph});
+          }
+        out.insert(out.end(), pieces.begin(), pieces.end());
+      }
+      valid.swap(out);
+      px += before - gpu_rects_area(valid);
       if (valid.empty()) approx = false;
     };
     sub(color_valid_rects, color_valid_approx, fbp, frame_psm);
@@ -690,6 +722,12 @@ struct GpuDrawSink {
     if (psm != 0u) return false;
     return direct_present_prepare(fbp, fbw, w, h, view_out);
   }
+  // rt14 (append-only): sonda dual-source C>128 do sink.
+  // -1 sem sonda (core desvia e o sink decide/recusa contado),
+  // 0 sonda provou clamp (core NAO desvia dual: prim vai CPU
+  // direto, sem montar plano/refuse_fine p/ recusa conhecida),
+  // 1 sonda ok (desvia). Pixel identico nos tres: CPU exata.
+  virtual int dual_c128_ok() const { return -1; }
 };
 
 }  // namespace ur::gs

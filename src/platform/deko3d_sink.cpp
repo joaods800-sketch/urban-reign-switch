@@ -166,20 +166,16 @@ struct Deko3dSink::Impl {
   // usadas pelo pend; slot residente no atlas nao re-sobe.
   GpuTexAtlas atlas;
   std::vector<uint64_t> pend_texes;
-  // rt11: chaves dos ultimos 3 FLUSHES (anel de fence), nao 96
-  // chaves soltas (log 77lx: recent 96 > slots ~32, evict morto,
-  // resets=804). Protege pend + esses 3 conjuntos.
-  std::vector<std::vector<uint64_t>> recent_flushes;
-  std::vector<uint64_t> recent_texes() const {
-    std::vector<uint64_t> out;
-    for (const auto& f : recent_flushes)
-      for (uint64_t k : f) {
-        bool seen = false;
-        for (uint64_t x : out) seen = seen || x == k;
-        if (!seen) out.push_back(k);
-      }
-    return out;
-  }
+  // rt14: protecao de evict = SO pend_texes. A protecao dos 3
+  // flushes recentes (rt11) protegia o working set inteiro
+  // (43 chaves > 38 uploads/present no ssnl): alloc_evict
+  // falhava e o reset destruia inclusive os protegidos
+  // (resets=689). Nao e necessaria p/ correcao: copies e draws
+  // vao na MESMA fila em ordem (o proprio reset ja sobrescrevia
+  // o atlas no submit seguinte sem esperar fence), e o present
+  // nunca amostra tex_image. So o pend precisa: coordenadas do
+  // slot ja gravadas nos Params e draw ainda nao submetido.
+  // Se um dia outra fila amostrar tex_image, rever isto.
   // rt11 cronologia: seq da ultima escrita dirty por epoch
   // (zera no materialize: ordem de merge). last_draw_seq_ e a
   // mesma seq SEM zerar no materialize: frescor do direct
@@ -202,6 +198,7 @@ struct Deko3dSink::Impl {
     uint64_t last_use = 0;
   };
   std::vector<TexEntry> tex_cache;
+  size_t tex_cache_px = 0;  // soma pixels (teto de bytes rt14)
   uint64_t tex_clock = 0;
   uint64_t tex_cache_hits = 0;
   // Memo da chave de textura (rt9): rt8 invalidava por geracao
@@ -243,6 +240,7 @@ struct Deko3dSink::Impl {
   }
   void tex_cache_clear() {
     tex_cache.clear();
+    tex_cache_px = 0;
     atlas.reset();
     tex_key_memo.clear();
     ++vram_write_gen;
@@ -271,6 +269,12 @@ struct Deko3dSink::Impl {
   bool epoch_dirty_overlaps(
       int slot,
       const std::vector<std::pair<uint32_t, uint32_t>>& ranges) const;
+  std::vector<uint32_t> epoch_dirty_pages(int slot) const;
+  // Parcial ordenado com guard cross-epoch (ver
+  // gpu_partial_cross_guard): velho full antes do parcial do
+  // novo quando dirty cruza. mats_out = epochs materializados.
+  bool materialize_partial_ordered(
+      const std::vector<uint32_t>& pages, int* mats_out);
   void account_lost();             // fence morreu: dirty vira lost_*
   void kill(const char* why);      // dead + lost + invalida + on_dead
   GpuSinkRefusal add_plan(const GpuDrawPlan& plan, const Clut* clut);
@@ -286,6 +290,13 @@ struct Deko3dSink::Impl {
 
   bool wait_fence(uint32_t slot, int64_t timeout_ns = -1) {
     if (!fence_used[slot]) return true;
+    // rt14: ja esperado desde o ultimo signal (ver
+    // gpu_fence_already_waited): dkFenceWait redundante fora.
+    if (gpu_fence_already_waited(fence_used[slot],
+                                 fence_ts_valid[slot])) {
+      ++stats.rt14_fence_skip;
+      return true;
+    }
     if (timeout_ns < 0) timeout_ns = config.fence_timeout_ns;
     const auto t0 = Clock::now();
     const DkResult r = dkFenceWait(&fences[slot], timeout_ns);
@@ -331,7 +342,6 @@ void Deko3dSink::Impl::account_lost() {
   dirty_tris_[0] = dirty_tris_[1] = 0;
   dirty_seq_[0] = dirty_seq_[1] = 0;
   last_draw_seq_[0] = last_draw_seq_[1] = 0;
-  recent_flushes.clear();
   pend_verts.clear();
   pend_segs.clear();
   pend_tris = 0;
@@ -880,7 +890,10 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt12c_refuse_touch=%llu/%llu rt12c_premul=%llu/0x%llx "
       "rt12c_dual_refused_prims=%llu/%llu rt12c_probe_px=0x%x/0x%x "
       "rt12c_direct_other_mat=%llu refuse_premul=%llu/%llu "
-      "rt13_nokey=%llu/%llu/%llu",
+      "rt13_nokey=%llu/%llu/%llu "
+      "rt14_atlas_coal=%llu rt14_atlas_fail=%llu/%llu "
+      "rt14_barrier_partial=%llu/%llu rt14_fence_skip=%llu "
+      "rt14_cross_full=%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1008,7 +1021,14 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.refusal_prims[int(GpuSinkRefusal::PremulClamp)],
       (unsigned long long)s.rt13_nokey_noepoch,
       (unsigned long long)s.rt13_nokey_wrongkey,
-      (unsigned long long)s.rt13_nokey_wrongpsm);
+      (unsigned long long)s.rt13_nokey_wrongpsm,
+      (unsigned long long)s.rt14_atlas_coalesce,
+      (unsigned long long)s.rt14_atlas_fail_prot,
+      (unsigned long long)s.rt14_atlas_fail_nofit,
+      (unsigned long long)s.rt14_barrier_partial,
+      (unsigned long long)s.rt14_barrier_pages,
+      (unsigned long long)s.rt14_fence_skip,
+      (unsigned long long)s.rt14_cross_full);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1222,26 +1242,15 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     }
     uint32_t flo, fhi;
     gpu_tex_footprint_pages(plan.texture, flo, fhi);
+    // rt14: parcial ordenado + guard cross-epoch (antes: ordem
+    // de slot, parcial sem guard -- mesma classe A-B-A).
+    int fb_mats = 0;
+    if (!materialize_partial_ordered(foot, &fb_mats))
+      return GpuSinkRefusal::Dead;
+    stats.feedback_materialized += uint64_t(fb_mats);
     for (int slot = 0; slot < epochs_; ++slot) {
       if (!rt_[slot].key_valid) continue;
-      bool dirty_hit =
-          rects_hit(rt_[slot].dirty_rects, rt_[slot].fbp,
-                    rt_[slot].fbw, rt_[slot].frame_psm) ||
-          rects_hit(rt_[slot].dirty_z_rects, rt_[slot].zbp,
-                    rt_[slot].fbw, rt_[slot].zpsm);
-      if (!dirty_hit && slot == active_)
-        for (const Seg& sg : pend_segs)
-          if (rects_hit(sg.subrects, rt_[slot].fbp,
-                        rt_[slot].fbw, rt_[slot].frame_psm) ||
-              rects_hit(sg.subrects, rt_[slot].zbp,
-                        rt_[slot].fbw, rt_[slot].zpsm)) {
-            dirty_hit = true; break;
-          }
-      if (dirty_hit) {
-        if (!materialize_slot(slot, true, &foot))
-          return GpuSinkRefusal::Dead;
-        ++stats.feedback_materialized;
-      } else if (!rt_[slot].dirty.empty()) {
+      if (fb_mats == 0 && !rt_[slot].dirty.empty()) {
         // Telemetria: o intervalo rt8 teria materializado?
         const GpuRect d = rt_[slot].dirty;
         const int ph = gpu_page_h(rt_[slot].frame_psm);
@@ -1395,22 +1404,19 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       ne.pixels = gpu_decode_texture(vram, plan.texture,
                                      clut ? *clut : kEmptyClut);
       ne.last_use = ++tex_clock;
+      tex_cache_px += ne.pixels.size();
       tex_cache.push_back(std::move(ne));
-      // Teto entradas E bytes: atlas 512x1024 decodificado = 2MB,
-      // 8 entradas sem teto de bytes = ate 32MB de cache.
-      auto cache_px = [&] {
-        size_t n = 0;
-        for (const TexEntry& e : tex_cache) n += e.pixels.size();
-        return n;
-      };
-      // LRU respeita fence/epoch: nunca evicta a textura do
-      // agregado pendente nem a ja subida p/ tex_image (bind
-      // futuro sem re-upload depende dela; evictar forcaria
-      // re-decode ou, pior, bind de textura recusada/velha).
-      // Pin e no maximo 2 entradas: teto pode estourar so por
-      // elas, nunca sem limite.
+      // rt14: teto de entradas 24 -> 128. Working set do ssnl
+      // era ~38 uploads/present com tex_dec/tex_up=0,95: o teto
+      // de contagem forcava re-decode de quase tudo. Teto de
+      // bytes (4M px = 16MB) nao muda, RAM maxima igual.
+      // LRU nunca evicta textura do agregado pendente (flush
+      // precisa dos pixels p/ upload); residente ja subida no
+      // atlas pode sair do cache (bind usa o slot; se o slot
+      // evictar depois, re-decodifica sob demanda).
       while (tex_cache.size() > 1 &&
-             (tex_cache.size() > 24 || cache_px() > 4u * 1024 * 1024)) {
+             (tex_cache.size() > 128 ||
+              tex_cache_px > 4u * 1024 * 1024)) {
         size_t lru = tex_cache.size();
         for (size_t i = 0; i < tex_cache.size(); ++i) {
           const uint64_t k = tex_cache[i].key;
@@ -1421,6 +1427,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
             lru = i;
         }
         if (lru == tex_cache.size()) break;  // so pins restam
+        tex_cache_px -= tex_cache[lru].pixels.size();
         tex_cache.erase(tex_cache.begin() + int(lru));
       }
     }
@@ -1428,19 +1435,18 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     // do pend + reset do atlas (contado) e aloca de novo.
     GpuTexAtlas::Slot* slot = atlas.find(tkey);
     if (!slot) {
-      // rt9: shelf -> evict LRU (protege pend) -> reset so se
-      // nenhum slot cabe (textura maior que qualquer residente).
-      std::vector<uint64_t> protect = pend_texes;
-      const std::vector<uint64_t> recent = recent_texes();
-      protect.insert(protect.end(), recent.begin(), recent.end());
-      stats.rt11_recent_prot =
-          std::max<uint64_t>(stats.rt11_recent_prot, protect.size());
+      // rt14: shelf -> coalesce -> evict best-fit/LRU
+      // protegendo SO o pend -> reset so se nada cabe. A
+      // protecao recent da rt11 matava o evict (ver Impl).
+      stats.rt11_recent_prot = std::max<uint64_t>(
+          stats.rt11_recent_prot, pend_texes.size());
       slot = atlas.alloc_evict(tkey, plan.texture.upload_w(),
-                               plan.texture.upload_h(), protect);
-      if (!slot && !recent.empty())
-        ++stats.evict_protected_recent;
+                               plan.texture.upload_h(), pend_texes);
       stats.atlas_evictions = atlas.evictions;
       stats.rt11_atlas_split = atlas.splits;
+      stats.rt14_atlas_coalesce = atlas.coalesces;
+      stats.rt14_atlas_fail_prot = atlas.fail_protected;
+      stats.rt14_atlas_fail_nofit = atlas.fail_no_fit;
       if (!slot) {
         if (!pend_segs.empty() && !flush_aggregate())
           return GpuSinkRefusal::Dead;
@@ -1994,11 +2000,6 @@ bool Deko3dSink::Impl::flush_aggregate() {
       strips_color.size() + strips_depth.size());
   stats.max_tex_copies_submit = std::max<uint64_t>(
       stats.max_tex_copies_submit, tex_ups.size());
-  recent_flushes.push_back(pend_texes);
-  if (recent_flushes.size() > 3)
-    recent_flushes.erase(recent_flushes.begin(),
-                         recent_flushes.begin() +
-                             int(recent_flushes.size() - 3));
   stats.agg_segments += pend_segs.size();
   stats.submit_tris += pend_tris;
   stats.submit_us += us_since(t_submit);
@@ -2295,6 +2296,65 @@ bool Deko3dSink::Impl::epoch_dirty_overlaps(
   return false;
 }
 
+std::vector<uint32_t> Deko3dSink::Impl::epoch_dirty_pages(
+    int slot) const {
+  std::vector<uint32_t> pages;
+  const GpuResidentState& rt = rt_[slot];
+  if (!rt.key_valid) return pages;
+  for (const GpuRect& r : rt.dirty_rects)
+    gpu_rect_pages(r, rt.fbp, rt.fbw, rt.frame_psm, pages);
+  for (const GpuRect& r : rt.dirty_z_rects)
+    gpu_rect_pages(r, rt.zbp, rt.fbw, rt.zpsm, pages);
+  if (slot == active_)
+    for (const Seg& sg : pend_segs) {
+      for (const GpuRect& r : sg.subrects) {
+        gpu_rect_pages(r, rt.fbp, rt.fbw, rt.frame_psm, pages);
+        gpu_rect_pages(r, rt.zbp, rt.fbw, rt.zpsm, pages);
+      }
+    }
+  std::sort(pages.begin(), pages.end());
+  pages.erase(std::unique(pages.begin(), pages.end()),
+              pages.end());
+  return pages;
+}
+
+bool Deko3dSink::Impl::materialize_partial_ordered(
+    const std::vector<uint32_t>& pages, int* mats_out) {
+  if (mats_out) *mats_out = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+  ranges.reserve(pages.size());
+  for (uint32_t pg : pages) ranges.push_back({pg, pg + 1u});
+  int first, second;
+  gpu_materialize_order(dirty_seq_[0],
+                        epochs_ > 1 ? dirty_seq_[1] : 0, epochs_,
+                        first, second);
+  const int order[2] = {first, second};
+  bool overlaps[2] = {false, false};
+  for (int n = 0; n < epochs_; ++n)
+    overlaps[n] = epoch_dirty_overlaps(order[n], ranges);
+  // Guard A-B-A: novo parcial + dirty cruzado -> velho FULL
+  // antes (senao rect velho restante sobrescreve o merge
+  // novo no materialize posterior). Vale p/ barreira fina,
+  // refuse_fine e feedback parcial.
+  const bool cross =
+      epochs_ > 1 &&
+      gpu_partial_cross_guard(epoch_dirty_pages(order[0]),
+                              epoch_dirty_pages(order[1]),
+                              overlaps[1]);
+  for (int n = 0; n < epochs_; ++n) {
+    const int i = order[n];
+    if (n == 0 && cross) {
+      if (!materialize_slot(i, true)) return false;
+      ++stats.rt14_cross_full;
+      if (mats_out) ++*mats_out;
+    } else if (overlaps[n]) {
+      if (!materialize_slot(i, true, &pages)) return false;
+      if (mats_out) ++*mats_out;
+    }
+  }
+  return !stats.dead;
+}
+
 bool Deko3dSink::submit(const gs::GpuTriBatch& batch) {
   return submit_reason(batch, gs::GpuFlushReason::FlagOff);
 }
@@ -2379,29 +2439,15 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
       ++im.stats.rt12c_refuse_touch;
       im.stats.rt12c_refuse_touch_pages += tp.mat_pages.size();
     }
-    int first, second;
-    gpu_materialize_order(im.dirty_seq_[0],
-                          im.epochs_ > 1 ? im.dirty_seq_[1] : 0,
-                          im.epochs_, first, second);
-    const int order[2] = {first, second};
-    for (int n = 0; n < im.epochs_; ++n) {
-      const int i = order[n];
-      if (im.epoch_dirty_overlaps(
-              i, [&] {
-                std::vector<std::pair<uint32_t, uint32_t>> rg;
-                for (uint32_t pg : tp.mat_pages)
-                  rg.push_back({pg, pg + 1u});
-                return rg;
-              }())) {
-        // rt11b: falha de materialize NAO replaya sobre VRAM
-        // velha em silencio: sink morto, lost contado, Dead.
-        if (!im.materialize_slot(i, true, &tp.mat_pages))
-          return im.refuse(gs::GpuSinkRefusal::Dead,
-                           batch.prims());
-        ++im.stats.rt11_refuse_mat;
-        ++im.stats.barrier_keeps;
-      }
-    }
+    // rt14: parcial ordenado + guard cross-epoch A-B-A.
+    // rt11b: falha de materialize NAO replaya sobre VRAM
+    // velha em silencio: sink morto, lost contado, Dead.
+    int refuse_mats = 0;
+    if (!im.materialize_partial_ordered(tp.mat_pages,
+                                        &refuse_mats))
+      return im.refuse(gs::GpuSinkRefusal::Dead, batch.prims());
+    im.stats.rt11_refuse_mat += uint64_t(refuse_mats);
+    im.stats.barrier_keeps += uint64_t(refuse_mats);
     // bbox_wr u touch_write: subtract + memo (note_write_ranges
     // dentro de subtract_valid_all).
     im.subtract_valid_all(tp.subtract_ranges);
@@ -2465,6 +2511,10 @@ bool Deko3dSink::resident_overlaps(uint32_t lo, uint32_t hi) const {
   return false;
 }
 
+int Deko3dSink::dual_c128_ok() const {
+  return impl_->stats.rt11_blend_c128_ok;
+}
+
 bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
   Impl& im = *impl_;
   if (!im.stats.ready) return true;
@@ -2472,33 +2522,36 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
     return !im.stats.dead;  // StateChange/BatchFull: agrega segue
   if (im.touch_hint_set &&
       (reason == gs::GpuFlushReason::CpuPrim ||
-       reason == gs::GpuFlushReason::Xfer)) {
+       reason == gs::GpuFlushReason::Xfer ||
+       reason == gs::GpuFlushReason::Materialize)) {
     const auto wr = im.touch_write;
     const auto rd = im.touch_read;
     im.touch_hint_set = false;
     im.touch_write.clear();
     im.touch_read.clear();
-    // Barreira fina (rt8): epoch cujo dirty cruza leitura ou
-    // escrita materializa KEEP (merge antes do CPU tocar);
-    // disjunto nao materializa. Escrita subtrai do valid dos
-    // dois epochs: proximo seed repoe so a area escrita (HUD
-    // CPU nao mata mais o epoch nem forca re-seed fullscreen).
+    // Barreira fina (rt8) + parcial (rt14): epoch cujo dirty
+    // cruza leitura/escrita materializa KEEP so os dirty
+    // rects que cruzam as paginas do touch (mesmo argumento
+    // do refuse_fine: rect disjunto nao conflita com o CPU e
+    // o merge posterior dele escreve paginas disjuntas da
+    // escrita CPU); disjunto nao materializa. Vale tambem p/
+    // Materialize com touch (CLUT rt14: le so o cbp).
+    // Materialize sem touch (present/Flush/ReadVram) segue
+    // full abaixo. Escrita subtrai do valid dos dois epochs.
     bool any_mat = false;
     std::vector<std::pair<uint32_t, uint32_t>> all = wr;
     all.insert(all.end(), rd.begin(), rd.end());
-    int bf, bs;
-    gpu_materialize_order(im.dirty_seq_[0],
-                          im.epochs_ > 1 ? im.dirty_seq_[1] : 0,
-                          im.epochs_, bf, bs);
-    const int border[2] = {bf, bs};
-    for (int n = 0; n < im.epochs_; ++n) {
-      const int i = border[n];
-      if (im.epoch_dirty_overlaps(i, all)) {
-        if (!im.materialize_slot(i, true)) return false;
-        any_mat = true;
-        ++im.stats.barrier_keeps;
-      }
-    }
+    const std::vector<uint32_t> pages =
+        gpu_page_ranges_to_pages(all);
+    // Guard cross-epoch A-B-A dentro do helper (revisao rt14).
+    int barrier_mats = 0;
+    if (!im.materialize_partial_ordered(pages, &barrier_mats))
+      return false;
+    any_mat = barrier_mats > 0;
+    im.stats.barrier_keeps += uint64_t(barrier_mats);
+    im.stats.rt14_barrier_partial += uint64_t(barrier_mats);
+    im.stats.rt14_barrier_pages +=
+        pages.size() * uint64_t(barrier_mats);
     im.subtract_valid_all(wr);
     if (!any_mat) ++im.stats.barrier_skips;
     return !im.stats.dead;

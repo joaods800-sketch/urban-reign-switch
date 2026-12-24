@@ -1620,3 +1620,66 @@ deterministica 400 casos vs oraculo. ASan+UBSan -O1
 (rt13_rect_page_ranges OK) e test_gpu_classifier rc0.
 Sem mudanca de codigo de producao, NRO rt13 952ab2b3 segue o
 mesmo, NAO entregue; revisao IA do pai decide libera/bloqueia.
+
+## rt14 (24/12/2026) — log ssnl: GPU 5% CPU 95%, direct ok
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+Log rt13 ssnl present 33/250/251, CPU 1581 GPU 460 MEM 1600,
+foto Horizon CPU 95% GPU 5%. Direct 535/1380 acumulado e
+dilicao pre-GPU (nokey 845/0/0); gameplay direct ~78%.
+Gargalo e vai-e-volta CPU<->GPU ~10,4MB/present: tex upload
+5,89MB/p (38,2 up/p, 35,7 dec/p, dec/up=0,95), readback
+3,26MB/p, seed 1,29MB/p; mat 20,8/p (flush_mat ~11,8 +
+refuse_mat ~7,4), submit_us 27,9ms/p, wait 7,1ms/p.
+Diagnostico em 3 auditorias read-only:
+1. Atlas resetava como caminho normal (resets=689, 37,6
+uploads e 5,94MB por reset): protecao recent 3 flushes
+protegia 43 chaves > working set 38/p, alloc_evict so
+reusava 1 slot que coubesse, fragmentos nunca coalesciam,
+cache decode teto 24 entradas. Correcao: protege SO pend
+(copies/draws mesma fila em ordem, present nunca amostra
+tex_image), coalesce_free de free adjacentes, evict
+best-fit teto 2x, cache decode 128 entradas mantendo
+4M px, telemetria rt14_atlas_coal/fail=prot/nofit.
+2. CLUT disparava materialize_all ~12/p comparando cbp com
+faixa inteira FB/Z (160 paginas), mesmo batch vazio.
+Correcao: overlap exato cbp+2 x bbox batch (rect_page_ranges
+FB+Z) ou resident_overlaps; touch de leitura; barreira
+parcial materializa so dirty que cruza o touch (CpuPrim/
+Xfer/Materialize com touch; Materialize sem touch segue
+full). Telemetria rt14_clut_mat=flush/skip,
+rt14_barrier_partial/pages.
+3. Dual C>128 conhecido-recusado (sonda clamp) pagava
+plano+refuse_fine 189 batches/p; refuse_small 583/p segue
+correto (aceitar explodiria textura). Correcao: sonda=0
+nao desvia dual (CPU direto, rt14_dual_cpu), wait_fence
+pula redundante (22/60 waits/p, rt14_fence_skip),
+subtract_write_pages uma passada exata. Nao habilitar
+dual, nao baixar worth_gpu, nao subir agg/anel.
+Revisao independente BLOQUEOU a primeira versao: parcial
+cross-epoch A-B-A (epoch velho mantem rect stale que
+mergeia depois por cima do merge novo). Correcao:
+materialize_partial_ordered com guard
+gpu_partial_cross_guard nos 3 sites parciais (barreira,
+refuse_fine, feedback): novo parcial + dirty cruzado ->
+velho FULL antes, contador rt14_cross_full.
+Host -O1 rc0 sink_plan (rt14_pure: atlas pend/coalesce/
+best-fit/oraculo 2000 ops sem sobreposicao, paginas wrap,
+fence, subtract vs oraculo pixel, cross guard),
+classifier (rt14_dual_clut: sonda 0 CPU pixel igual,
+CLUT skip/flush exato), gif golden D1195719;
+ASan+UBSan sink_plan/classifier rc0. Sem Eden (memoria).
+Build Switch: sync ur_novo diff vazio, threaded -O3 +
+sink -O2 (devkitpro restaurado do backup 2x, VM restart
+apagou /opt e matou 1 build), ar 74, relink libdeko3d
+nao-debug, elf2nro --nacp, NRO0, strings rt14 no ELF.
+NRO entrega-jogo/urban-gpu-rt14.nro sha256
+21bff0923dc45d09dd086d8d2b2ce48c514481d2e43829418b53c89d0807d74b
+(90767416 B).
+Gate proximo log (mesmo clock/cena, tela manda): combate
+sem crash, HUD 100%, barra segmentada, zero artefato,
+direct gameplay alto, resets/present <<1,
+skips/(skips+up) >>10%, tex_dec/tex_up e MB tex/p caindo,
+mat/readback/flush caindo, refuse_blendreal e
+dual_refused ~0 sem replay total subir, rt14_cross_full
+medido, present p95/p99 vs 33/250/251.

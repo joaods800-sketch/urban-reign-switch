@@ -10,9 +10,33 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt13, aguardando revisao IA; rt12 testada log tbb2)
+## Estado em 24/12/2026 (snapshot rt14, aguardando revisao IA; rt13 testada log ssnl)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
+- **rt13 testada (log ssnl): present 33/250/251, CPU 95% GPU 5%
+  (1581/460/1600), direct 535/1380 acumulado = diluicao pre-GPU
+  (nokey 845/0/0), gameplay direct ~78%.** Gargalo e vai-e-volta
+  CPU<->GPU ~10,4MB/present: tex 5,89MB/p (38,2 up/p, dec/up
+  0,95, atlas resets=689), readback 3,26MB/p, mat 20,8/p,
+  submit_us 27,9ms/p, wait 7,1ms/p.
+- **rt14 (este snapshot, NAO entregue)**: atlas protege so pend
+  (recent protegia 43 chaves > working set), coalesce de free
+  adjacentes, evict best-fit, cache decode 24->128 entradas
+  (4M px igual); CLUT overlap exato cbp x bbox/dirty (antes
+  faixa FB/Z inteira, materialize_all ~12/p) + barreira parcial
+  com touch; dual C>128 sonda=0 nao desvia (CPU direto);
+  wait_fence pula redundante; subtract uma passada. Revisao
+  independente bloqueou a 1a versao (parcial cross-epoch A-B-A:
+  rect velho stale sobrescreve merge novo) — corrigido com
+  materialize_partial_ordered + gpu_partial_cross_guard nos 3
+  sites parciais (barreira/refuse/feedback), rt14_cross_full.
+  Host -O1 rc0 sink_plan/classifier/gif golden D1195719 +
+  ASan+UBSan sink_plan/classifier rc0; sem Eden (memoria).
+  NRO 21bff092 (90767416 B, NRO0) fora do repo publico.
+  Gate: resets/present <<1, tex_dec/tex_up e MB tex/p caindo,
+  mat/readback caindo, refuse_blendreal/dual_refused ~0 sem
+  replay subir, HUD 100%, zero artefato, present vs 33/250/251,
+  tela manda.
 - **rt12 testada (log tbb2): present 33/250/250, pior que rt11
   33/100/250 mesmo com clock maior (1785/768 vs 1581/460).**
   Causa: touch do rt12c como intervalo linear de paginas com

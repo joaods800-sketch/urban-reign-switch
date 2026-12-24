@@ -973,11 +973,86 @@ static void test_segment_stream() {
               (unsigned long long)submits);
 }
 
+static void test_rt14_dual_clut() {
+  // Dual C>128: sonda=0 nao desvia (CPU direto, contado);
+  // sem sonda/ok desvia como antes. Pixel identico nos tres.
+  auto dual_stream = [] {
+    GifWriter w;
+    setup_opaque(w);  // ALPHA=0x44 (dual C>128)
+    Vertex vs[3] = {Vertex{fx(100), fx(100), Rgba8{200, 30, 30, 128}, 900000},
+                    Vertex{fx(300), fx(120), Rgba8{30, 200, 30, 128}, 900000},
+                    Vertex{fx(120), fx(300), Rgba8{30, 30, 200, 128}, 900000}};
+    tri(w, 3u | 8u | (1u << 6), vs);
+    return w;
+  };
+  const GifWriter w = dual_stream();
+  Vram va; seed_vram(va);
+  { GsCore g(va); g.set_strict_golden_compat(false);
+    g.feed(w.q.data(), w.qwords()); }
+  for (int probe : {-1, 0, 1}) {
+    Vram vb; seed_vram(vb);
+    GsCore g(vb); g.set_strict_golden_compat(false);
+    GpuModelSink model(vb);
+    model.set_dual_c128_ok(probe);
+    g.set_gpu_draw_sink(&model);
+    g.set_gpu_texblend_tri_enabled(true);
+    g.feed(w.q.data(), w.qwords());
+    g.flush_gpu_batch(GpuFlushReason::Materialize);
+    if (probe == 0) {
+      CHECK(g.stats().gpu_dual_cpu_prims == 1);
+      CHECK(g.stats().gpu_diverted_tris == 0);
+      CHECK(model.submits == 0);
+    } else {
+      CHECK(g.stats().gpu_dual_cpu_prims == 0);
+      CHECK(g.stats().gpu_diverted_tris == 1);
+    }
+    CHECK(same_vram(va, vb));
+  }
+  // CLUT exato: cbp dentro da faixa do FB mas disjunto do
+  // bbox do batch pendente nao flush; cbp sobre o bbox flush.
+  {
+    GifWriter cw;
+    gif_setup_frame(cw, 0, 10, 640, 448, OFX, OFY);
+    ad_regs(cw, {{R_ZBUF_1, 140ull | (1ull << 24)},
+                 {R_TEST_1, (1ull << 16) | (2ull << 17)},
+                 {R_ALPHA_1, 0xaull},
+                 {R_TEX0_1, tex0_reg(310 * 32, 2, 0x14, 7, 7,
+                                     true, 0, 340 * 32, 1)}});
+    Vertex vs[3] = {sv_(10, 10, 500000, Rgba8{255, 255, 255, 255}),
+                    sv_(90, 10, 500000, Rgba8{255, 255, 255, 255}),
+                    sv_(10, 90, 500000, Rgba8{255, 255, 255, 255})};
+    const int uv[3][2] = {{0, 0}, {100 * 16, 0}, {0, 100 * 16}};
+    const uint8_t fog[3] = {255, 255, 255};
+    tex_tri(cw, 3u | 16u | 64u, vs, uv, fog);
+    // cbp pagina 100: faixa FB antiga disparava; bbox usa
+    // paginas 0/1/10/11 (FB) e 210+ (Z): disjunto -> skip.
+    ad_regs(cw, {{R_TEX0_1, tex0_reg(310 * 32, 2, 0x14, 7, 7,
+                                     true, 0, 100 * 32, 1)}});
+    // cbp pagina 0: sobre o bbox -> flush materialize.
+    ad_regs(cw, {{R_TEX0_1, tex0_reg(310 * 32, 2, 0x14, 7, 7,
+                                     true, 0, 0, 1)}});
+    Vram vc; seed_vram(vc);
+    GsCore g(vc); g.set_strict_golden_compat(false);
+    GpuModelSink model(vc);
+    g.set_gpu_draw_sink(&model);
+    g.set_gpu_texblend_tri_enabled(true);
+    g.feed(cw.q.data(), cw.qwords());
+    CHECK(g.stats().gpu_diverted_tris == 1);
+    // skip: TEX0 inicial (sem batch/dirty) + cbp100 disjunto.
+    CHECK(g.stats().gpu_clut_mat_skip == 2);
+    CHECK(g.stats().gpu_clut_mat_flush == 1);
+    CHECK(model.submits == 1);  // flush do cbp sobre bbox
+  }
+  std::printf("rt14_dual_clut: dual sonda 0 CPU, CLUT exato "
+              "skip/flush OK\n");
+}
+
 int main() {
   test_classifier();
   test_segment_stream();
   test_survey();
   test_pixel_equivalence();
   test_tier_equivalence();
+  test_rt14_dual_clut();
   return TEST_RESULT();
 }

@@ -1441,6 +1441,162 @@ static void test_rt13_pure() {
   std::printf("rt13_pure: nokey class OK\n");
 }
 
+static void test_rt14_pure() {
+  // Atlas: protege SO pend -- chave "recente" (ja submetida)
+  // evicta sem reset; pend nunca evicta; falha conta motivo.
+  {
+    GpuTexAtlas at;
+    CHECK(at.alloc(1, 1024, 1024) != nullptr);  // pend
+    CHECK(at.alloc(2, 1024, 1024) != nullptr);  // recente
+    auto* sl = at.alloc_evict(3, 512, 512,
+                              std::vector<uint64_t>{1});
+    CHECK(sl != nullptr && at.find(1) != nullptr &&
+          at.find(2) == nullptr && at.find(3) != nullptr);
+    // Tudo que cabe protegido -> fail_protected, sem reset.
+    GpuTexAtlas at2;
+    CHECK(at2.alloc(1, 2048, 1024) != nullptr);
+    CHECK(at2.alloc_evict(2, 512, 512,
+                          std::vector<uint64_t>{1}) == nullptr);
+    CHECK(at2.fail_protected == 1 && at2.fail_no_fit == 0);
+    CHECK(at2.find(1) != nullptr);
+    // Nada cabe (slot menor que o pedido) -> fail_no_fit.
+    GpuTexAtlas at3;
+    at3.slots.push_back(GpuTexAtlas::Slot{1, 0, 0, 256, 256, 1,
+                                          true});
+    at3.shelf_x = 2048; at3.shelf_y = 512; at3.shelf_h = 512;
+    CHECK(at3.alloc_evict(2, 512, 512,
+                          std::vector<uint64_t>{}) == nullptr);
+    CHECK(at3.fail_no_fit == 1 && at3.fail_protected == 0);
+  }
+  // Coalesce: dois free 512x512 adjacentes viram 1024x512.
+  {
+    GpuTexAtlas at;
+    at.slots.push_back(GpuTexAtlas::Slot{0, 0, 0, 512, 512, 0,
+                                         false});
+    at.slots.push_back(GpuTexAtlas::Slot{0, 512, 0, 512, 512, 0,
+                                         false});
+    at.shelf_x = 2048; at.shelf_y = 512; at.shelf_h = 512;
+    auto* sl = at.alloc_evict(7, 1024, 512,
+                              std::vector<uint64_t>{});
+    CHECK(sl != nullptr && sl->x == 0 && sl->y == 0);
+    CHECK(at.coalesces >= 1 && at.evictions == 0);
+  }
+  // Best-fit: nao evicta o slot enorme antigo se ha slot do
+  // tamanho do pedido (mesmo mais recente).
+  {
+    GpuTexAtlas at;
+    at.slots.push_back(GpuTexAtlas::Slot{1, 0, 0, 1024, 1024, 1,
+                                         true});
+    at.slots.push_back(GpuTexAtlas::Slot{2, 1024, 0, 512, 512,
+                                         100, true});
+    at.shelf_x = 2048; at.shelf_y = 512; at.shelf_h = 512;
+    auto* sl = at.alloc_evict(3, 512, 512,
+                              std::vector<uint64_t>{});
+    CHECK(sl != nullptr && at.find(1) != nullptr &&
+          at.find(2) == nullptr && at.find(3) != nullptr);
+  }
+  // Oraculo atlas: alloc/evict/coalesce aleatorios sem
+  // sobreposicao, dentro do atlas, chaves vivas unicas e
+  // protegido nunca some.
+  {
+    GpuTexAtlas at;
+    uint32_t rng = 0x14ABCDEFu;
+    auto rnd = [&rng](uint32_t n) {
+      rng = rng * 1664525u + 1013904223u;
+      return (rng >> 8) % n;
+    };
+    uint64_t next_key = 1;
+    for (int i = 0; i < 2000; ++i) {
+      const int w = 32 * int(1 + rnd(16));
+      const int h = 32 * int(1 + rnd(16));
+      std::vector<uint64_t> protect;
+      for (const auto& s : at.slots)
+        if (s.key != 0 && rnd(4) == 0) protect.push_back(s.key);
+      const uint64_t key = next_key++;
+      at.alloc_evict(key, w, h, protect);
+      for (uint64_t k : protect) CHECK(at.find(k) != nullptr);
+      for (size_t a = 0; a < at.slots.size(); ++a) {
+        const auto& sa = at.slots[a];
+        CHECK(sa.x >= 0 && sa.y >= 0 && sa.w > 0 && sa.h > 0 &&
+              sa.x + sa.w <= GpuTexAtlas::kW &&
+              sa.y + sa.h <= GpuTexAtlas::kH);
+        for (size_t b = a + 1; b < at.slots.size(); ++b) {
+          const auto& sb = at.slots[b];
+          const bool overlap =
+              sa.x < sb.x + sb.w && sb.x < sa.x + sa.w &&
+              sa.y < sb.y + sb.h && sb.y < sa.y + sa.h;
+          CHECK(!overlap);
+          if (sa.key != 0) CHECK(sa.key != sb.key);
+        }
+      }
+    }
+  }
+  // Paginas: overlap wrap + ranges->paginas.
+  CHECK(gpu_page_ranges_overlap({{500u, 520u}}, 510u, 512u));
+  CHECK(gpu_page_ranges_overlap({{500u, 520u}}, 0u, 8u));
+  CHECK(!gpu_page_ranges_overlap({{500u, 520u}}, 100u, 102u));
+  CHECK(!gpu_page_ranges_overlap({}, 0u, 2u));
+  CHECK(gpu_page_ranges_overlap({{0u, 512u}}, 300u, 302u));
+  {
+    const auto pg = gpu_page_ranges_to_pages(
+        {{510u, 514u}, {5u, 7u}, {511u, 512u}});
+    CHECK((pg == std::vector<uint32_t>{0u, 1u, 5u, 6u, 510u,
+                                       511u}));
+  }
+  // Guard cross-epoch A-B-A (revisao rt14): novo parcial +
+  // dirty cruzado -> velho full; disjunto/sem overlap -> nao.
+  CHECK(gpu_partial_cross_guard({1u, 5u, 9u}, {5u, 7u}, true));
+  CHECK(!gpu_partial_cross_guard({1u, 9u}, {5u, 7u}, true));
+  CHECK(!gpu_partial_cross_guard({5u}, {5u}, false));
+  CHECK(!gpu_partial_cross_guard({}, {5u}, true));
+  CHECK(!gpu_partial_cross_guard({5u}, {}, true));
+  // Fence ja esperado.
+  CHECK(gpu_fence_already_waited(true, false));
+  CHECK(!gpu_fence_already_waited(true, true));
+  CHECK(!gpu_fence_already_waited(false, false));
+  // subtract_write_pages vs oraculo pixel a pixel.
+  {
+    GpuResidentState rt;
+    rt.begin_epoch(0, 10, 210, 0x30, sw::PSMCT32);
+    const GpuRect rects[] = {{0, 0, 640, 448},
+                             {10, 10, 200, 100},
+                             {63, 31, 129, 65},
+                             {500, 400, 640, 448}};
+    for (const GpuRect& r : rects) rt.note_draw(r, true, true);
+    rt.after_materialize(true);
+    auto coverage = [](const std::vector<GpuRect>& rs) {
+      std::vector<char> cov(640 * 448, 0);
+      for (const GpuRect& r : rs)
+        for (int y = std::max(0, r.y0); y < std::min(448, r.y1);
+             ++y)
+          for (int x = std::max(0, r.x0);
+               x < std::min(640, r.x1); ++x)
+            cov[size_t(y) * 640 + x] = 1;
+      return cov;
+    };
+    std::vector<char> want = coverage(rt.color_valid_rects);
+    const std::vector<std::pair<uint32_t, uint32_t>> ranges = {
+        {0u, 3u}, {25u, 27u}, {139u, 141u}, {500u, 520u}};
+    bool written[512] = {};
+    for (const auto& rg : ranges)
+      for (uint32_t p = rg.first; p < rg.second; ++p)
+        written[p & 511u] = true;
+    for (int row = 0; row < 14; ++row)
+      for (int col = 0; col < 10; ++col) {
+        if (!written[(row * 10 + col) & 511u]) continue;
+        for (int y = row * 32; y < std::min(448, (row + 1) * 32);
+             ++y)
+          for (int x = col * 64; x < (col + 1) * 64; ++x)
+            want[size_t(y) * 640 + x] = 0;
+      }
+    const int64_t px = rt.subtract_write_pages(ranges);
+    CHECK(px > 0);
+    CHECK(coverage(rt.color_valid_rects) == want);
+  }
+  std::printf("rt14_pure: atlas pend/coalesce/best-fit/oraculo, "
+              "paginas, fence, subtract OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -1474,6 +1630,7 @@ int main() {
   test_rt12b_pure();
   test_rt12c_pure();
   test_rt13_pure();
+  test_rt14_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

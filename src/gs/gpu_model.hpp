@@ -55,6 +55,9 @@ class GpuModelSink final : public GpuDrawSink {
   explicit GpuModelSink(Vram& vram) : vram_(vram) {}
   // Injecao de falha p/ provar fallback explicito (replay CPU).
   void set_fail_next(bool f) { fail_next_ = f; }
+  // rt14: sonda dual C>128 simulada (-1/0/1, ver GpuDrawSink).
+  void set_dual_c128_ok(int v) { dual_c128_ok_ = v; }
+  int dual_c128_ok() const override { return dual_c128_ok_; }
   uint64_t submits = 0, submit_tris = 0, merged_px = 0, refused = 0;
   uint64_t submit_prims_by_tier[4] = {};
 
@@ -418,6 +421,7 @@ class GpuModelSink final : public GpuDrawSink {
 
   Vram& vram_;
   bool fail_next_ = false;
+  int dual_c128_ok_ = -1;
 };
 
 }  // namespace ur::gs
