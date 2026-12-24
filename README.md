@@ -10,42 +10,41 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 23/12/2026 (noite)
+## Estado em 24/12/2026 (snapshot rt8, aguardando teste)
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - HUD de vida aprovado pelo dono ("100%"); barra de especial segmentada
   corrigida (causa: prims AA1 descartadas; `skip_aa1=0` no log).
-- Fluidez ainda fora da meta: combate em `present_int` p50/p95 ≈ 50/75 ms
-  no caminho CPU (meta: ≤33 ms/frame = 30 fps padrão PS2; 1080p depois).
-- **Problema atual: a GPU quase não trabalha.** Com overclock de GPU em
-  921 MHz, no jogo ela fica em ~400 MHz e ~2% de uso, CPU em 98%.
-  A GPU está faminta: a CPU segura o trabalho e a alimenta em micro-rajadas.
+- Fluidez ainda fora da meta: entrega só a ≤33 ms/frame provado em combate
+  (p95, não só mediana; 1080p depois). A tela do dono manda sobre a mediana.
+- **rt7 e rt8 ainda NÃO foram testadas no Switch nem liberadas em revisão
+  externa de verdade** — consultores só confirmaram recebimento e pediram o
+  pacote completo. Este snapshot existe justamente para essa revisão.
 
 ### Linha do tempo GPU (logs reais no Switch)
 
 | Build | Resultado |
 |---|---|
-| bringup isolado | fence OK → clear OK → copy pendurou e envenenou o present (tela preta). Gate refeito em degraus 2B buffer→buffer, 2C buffer→imagem, 2D imagem→buffer, 2E repetição |
-| gate3 | GPU desenha de verdade: 986 submits, `dead=0`, mas seed+readback de 2,2 GB na sessão (≈2,2 MB/submit fullscreen ida+volta); present 50/75/150 ms, ms **maior** que CPU |
-| rt (RT residente/epoch) | present 50/100/150; seed/readback não caiu (2,58 GB); `refuse_tier=1.179.493` |
-| rt2 (clamp REGION_REPEAT) | `refuse_clamp=0`, mas `refuse_tex=416.464`, `tex_kb=0`; present 50/75/100 |
-| rt3 (teto textura 1024) | atlas T4 512×1024 era recusado pelo teto 512×512; corrigido, mas apareceu **artefato preto** e o fps caiu: present 50/150/251, `tex_kb=0`, 551 submits |
+| bringup isolado | fence OK → clear OK → copy pendurou e envenenou o present. Gate refeito em degraus 2B/2C/2D/2E |
+| gate3 | GPU desenha: 986 submits, `dead=0`, seed+readback 2,2 GB na sessão; present 50/75/150 ms |
+| rt / rt2 / rt3 | RT residente, clamp REGION_REPEAT e teto de textura 1024; rt3: artefato preto, fps caiu, present 50/150/251, `tex_kb=0` |
+| rt4 | sprite const volta pra CPU, guarda de alias FB/Z (artefato), contadores GS-FWD, stage4 textura; present 50/75/150, T3 submit 444 prims 28.987 |
+| rt5 | cobertura/blend dual/cache hash, readback zerado, present direto GPU; present 33/150/251 mas **fps caiu e bug visual na tela** — mediana enganou |
+| rt6 | batch feedback acumulando, flush de cópia antes do tri; present 33/75/251, submit 1.046 prims 66.064, replay 40.445 — dono: fps baixo, bug visual, GPU ainda não trabalha direito |
+| rt7 | sprite maioria GPU, crop de textura+cache, ordem replay/CLUT — **sem teste/log ainda** |
+| rt8 | 2 epochs RT residentes, atlas multi-textura, barreira/recusa fina por retângulo, feedback materializa-e-aceita, direct present CT16S — **sem teste/log ainda** |
 
-### Diagnóstico consolidado (revisão GPT + Gemini, 23/12)
+### O que a revisão precisa responder
 
-- `tex_kb=0` é o sinal principal: textura não está chegando ao upload/draw
-  da GPU, então o trabalho pesado nunca sai da CPU.
-- Artefato preto = problema de correção (bind de textura recusada/evictada,
-  epoch/bbox não invalidado, draw antes do fim do upload, barrier/flush).
-- Ordem segura: **texture first** — instrumentar o ciclo completo da textura
-  (request→validação→cache→upload→fence→bind→draw) com motivos de recusa;
-  upload mínimo real com fence e quad conhecido comparado à CPU; só então
-  triângulos opacos texturizados, sprites, blending, Z. RT residente por
-  epoch e readback fora do caminho quente; nunca bind de textura recusada
-  (fallback CPU contado, nunca silencioso); LRU respeitando fences.
-- Não apagar o rasterizador CPU ainda: ele é o fallback e a autoridade de
-  imagem. Otimização de CPU aposentada pela GPU só sai em fatias, depois
-  de equivalência visual provada.
+1. O caminho classifier → sink encaminha a maioria das prims de combate
+   (sprite + tri texturizado/blend) sem recusa silenciosa? Contadores
+   GS-FWD provam family/eligible/divert/submit/replay por tier.
+2. Ordem e coerência: recusa materializa antes do replay, CLUT não lê VRAM
+   velha, epoch/barreira fina não sobrescreve replay CPU, HUD nunca some.
+3. Readback/present direto: nenhuma leitura CPU consome pixel só na GPU.
+4. Gate do próximo log (mesmo clock, mesma cena): submit_prims maioria,
+   refuse_feedback só auto-feedback, tex_kb/submit e readback caindo,
+   HUD 100%, zero artefato, p95 melhor na tela.
 
 ## Arquitetura / regras
 
