@@ -306,7 +306,7 @@ class GsNovoBackend final : public GSRasterBackend {
               (unsigned long long)core_.stats().gpu_fallback_tris);
 #ifdef UR_NOVO_HAS_LOG
             urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
-            if (gpu_sink_owned_) { char gsl[4096];
+            if (gpu_sink_owned_) { char gsl[6144];  // rt16: cauda rt16_* nao trunca;
               if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0)
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl); }
 #else
@@ -806,7 +806,7 @@ class GsNovoBackend final : public GSRasterBackend {
         std::fprintf(stderr, "%s", s2l);
 #endif
       }
-      if (gpu_sink_owned_) { char gsl[4096];
+      if (gpu_sink_owned_) { char gsl[6144];  // rt16: cauda rt16_* nao trunca;
         if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0) {
 #ifdef UR_NOVO_HAS_LOG
           urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl);

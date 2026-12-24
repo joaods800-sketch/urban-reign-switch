@@ -1733,3 +1733,66 @@ direct gameplay subindo vs 60%, inval/epoch_seed caindo,
 present vs 33/150/250 sem regressao p50, HUD 100%, barra
 segmentada, zero artefato. rt14_atlas_fail agora conta
 tentativa resgatada pelo multi, nao reset.
+
+## rt16 (24/12/2026) — log 57kd: rt15 cumpriu, trocou reset por thrash
+
+Gameplay presents 840->1200 (~151ms/present, clock
+1581/460/1600), direct gameplay 78% (731 inclui 450 idle;
+p50 25 e idle, gameplay p50 33, p95 250, fila GS 7-8/8).
+rt15: resets 306->0, inval 192->1, epoch 351->3, direct
+60->78%. Mas WS ciclico ~1,85Mpx/p = atlas 2048x1024 inteiro
+re-subido/present: tex_up 41,8/p, tex 7,24MB/p, evict~upload,
+multi 32,6 vitimas/p (max 67), retry 2,46/p, split 31,4/p.
+LRU em loop ciclico maior que o atlas e a pior politica.
+Sink ~49ms/p: submit 32,7 + mat 16,2 (merge 12,1, seed 6,2,
+texcopy 2,1); mat 12,1/p barreira fina; subpx 639k/p=2,23x
+frame (subtract por celula de pagina 64x32); seed 1,33MB/p,
+readback 2,20MB/p. BUG classify: classify_calls so contava
+em survey.note() (survey ON) => OFF pagava 2 steady_clock/
+prim e classify_us x64. Sprite feedback ~338 prims/p no
+combate recusava batch inteiro sem ser plano-consciente.
+
+Pilha rt16 (NAO entregue): atlas 2048x2048 (+8MiB imagem;
+staging tex mantido no teto rt15 8MiB/slot com chunk de
+upload no add_plan + guard kill, crop max 4MiB cabe sozinho;
+falha alloc atlas = init false contado, CPU intacto);
+telemetria ocupacao atlas (slots/px vivos, livres, maior
+free); fix classify sampling (contador sempre, note() nao
+conta); subtract valid por retangulo exato bbox n scissor
+por plano (GpuWriteRect FB/Z, familia CT32/CT24 casa, Z24
+nao casa CT24; sem casamento = celula antiga; particao por
+fonte no refuse_fine p/ escrita alheia na mesma pagina nao
+ficar stale; ABI append-only set_barrier_touch3); merge/
+seed CT32/CT24/Z24 por pares/bloco 8x8 (col32 par =
+palavras consecutivas; CT24/Z24 preservam byte alto, CT16
+intacto; direct alfa FF por pares); feedback plano-
+consciente (hit FB so recusa se escreve cor, hit Z so se
+escreve Z; escrita derivada dos segmentos c/ fbmsk e
+dual-pass atest FbOnly/ZbOnly/RgbOnly, NEVER/ALWAYS;
+snapshot decode apos materializar footprint e antes do
+draw == CPU se fonte nao muda no batch; telemetria do
+ultimo recusado fbp/tbp0/psm/bbox/crop); submit fatiado
+strips/verts/encode; gsl 4096->6144 (cauda rt16 nao
+trunca).
+
+Provas: host -O1 test_gpu_sink_plan rc0 (oraculos novos:
+ciclico 56 chaves velho up/r=56 novo=0, subtract exato
+pixel vs celula/CT16/wrap/alias, pares bit a bit vs
+ct32_word, feedback planos/decisao), test_gpu_classifier
+rc0 (classify_calls=130 survey OFF e ON), test_gif rc0
+golden D1195719; ASan+UBSan sink_plan+classifier rc0.
+Revisao do diff relendo: bloqueadores achados/corrigidos =
+particao subtract por fonte, pend_texes tex-only clear,
+snapshot com z_hit sem escrita Z, gsl truncando cauda,
+gsl sem ';' (build Switch pegou). Build Switch: devkitpro
+restaurado do backup, sync ur_novo diff vazio, threaded
+-O3 + sink -O2, ar 74, relink libdeko3d nao-debug (1o
+link pegou libdeko3dd do dir Debug, refeito), elf2nro
+--nacp, NRO0/HOMEBREW, strings rt16 no ELF. Eden nao
+rodado (MemAvailable <1GB). NRO
+entrega-jogo/urban-gpu-rt16.nro sha256 52f249f3
+(90791992 B), NAO entregue.
+
+Gate proximo log (mesmo clock/cena): tex_up/p<10,
+evict/retry ~0, subpx/mat/submit caindo, direct gameplay
+>=78%, HUD 100%, zero artefato, tela manda.

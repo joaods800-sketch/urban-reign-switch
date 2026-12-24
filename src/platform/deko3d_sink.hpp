@@ -151,6 +151,19 @@ struct Deko3dSinkStats {
   uint64_t rt15_multi_victims = 0, rt15_multi_max = 0;
   uint64_t rt15_flush_retry = 0, rt15_tex_copy_us = 0;
   uint64_t rt15_barrier_reason[3] = {};
+  // rt16 (log 57kd): atlas 2048x2048 c/ staging tex chunkado,
+  // subtract exato por plano, feedback plano-consciente,
+  // submit fatiado (strips/verts/encode; seed/texcopy ja tem).
+  uint64_t rt16_tex_chunk_flush = 0;   // flush p/ caber staging
+  uint64_t rt16_sub_exact_px = 0, rt16_sub_page_px = 0;
+  uint64_t rt16_fb_plane_skip = 0;     // hit plano nao escrito
+  uint64_t rt16_submit_strips_us = 0, rt16_submit_verts_us = 0;
+  uint64_t rt16_submit_encode_us = 0;
+  // Ultimo batch recusado por feedback (diagnostico proxima):
+  uint64_t rt16_fb_refuse_fbp = 0, rt16_fb_refuse_tbp0 = 0;
+  uint64_t rt16_fb_refuse_psm = 0;  // frame_psm | tex_psm<<8
+  int64_t rt16_fb_refuse_bbox[4] = {};
+  int64_t rt16_fb_refuse_crop[4] = {};
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -212,6 +225,10 @@ class Deko3dSink final : public gs::GpuDrawSink {
       const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
       const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges)
       override;
+  void set_barrier_touch3(
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
+      const std::vector<gs::GpuWriteRect>& write_rects) override;
   bool direct_present_prepare2(uint32_t fbp, uint32_t fbw,
                                uint32_t psm, int w, int h,
                                void* view_out) override;

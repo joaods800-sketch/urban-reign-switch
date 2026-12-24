@@ -1047,6 +1047,42 @@ static void test_rt14_dual_clut() {
               "skip/flush OK\n");
 }
 
+// rt16 BUG classify sampling: com survey OFF, classify_calls
+// ficava 0 (so note() contava), toda prim pagava 2 steady_clock
+// e classify_us saia x64. Contador conta toda classificacao;
+// com survey ON nao dobra.
+static void test_rt16_classify_counter() {
+  auto stream = [] {
+    GifWriter w;
+    setup_opaque(w);
+    for (int i = 0; i < 130; ++i) {
+      Vertex vs[3] = {rv(10, 10, 1000), rv(60, 10, 1000),
+                      rv(10, 60, 1000)};
+      tri(w, 3u, vs);
+    }
+    return w;
+  };
+  {
+    Vram v; seed_vram(v);
+    GsCore g(v);
+    g.set_gpu_survey_enabled(false);
+    g.set_gpu_tier_enabled(1, true);
+    GifWriter w = stream();
+    g.feed(w.q.data(), w.qwords());
+    CHECK(g.stats().survey.classify_calls == 130);
+  }
+  {
+    Vram v; seed_vram(v);
+    GsCore g(v);
+    g.set_gpu_survey_enabled(true);
+    g.set_gpu_tier_enabled(1, true);
+    GifWriter w = stream();
+    g.feed(w.q.data(), w.qwords());
+    CHECK(g.stats().survey.classify_calls == 130);
+  }
+  std::printf("rt16_classify_counter OK\n");
+}
+
 int main() {
   test_classifier();
   test_segment_stream();
@@ -1054,5 +1090,6 @@ int main() {
   test_pixel_equivalence();
   test_tier_equivalence();
   test_rt14_dual_clut();
+  test_rt16_classify_counter();
   return TEST_RESULT();
 }

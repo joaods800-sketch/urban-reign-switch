@@ -472,7 +472,9 @@ struct GpuSurvey {
   void barrier() { close_run(); }
 
   void note(const GpuPrimState& s, const GpuDecision& d) {
-    ++classify_calls;
+    // rt16: classify_calls e contado pelo core em toda
+    // classificacao (survey on ou off); contar aqui tambem
+    // dobrava com survey ON e zerava a amostragem com OFF.
     const int f = int(d.family);
     ++fam_prims[f];
     fam_bbox_px[f] += s.bbox_px;

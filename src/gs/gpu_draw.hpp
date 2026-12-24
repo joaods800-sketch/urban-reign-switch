@@ -35,6 +35,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -482,6 +483,52 @@ inline size_t gpu_cmd_rect_chunk_end(size_t total, size_t begin,
   return i;
 }
 
+// rt16: escrita CPU/xfer/replay como retangulo EXATO por plano
+// (bbox n scissor do prim, dst do xfer). base em paginas, fbw em
+// unidades de 64px, psm do plano escrito. Subtract do valid usa
+// o retangulo (gpu_rects_subtract) SO no epoch cujo plano casa
+// (base+fbw+psm, familia CT32/CT24 = mesmo enderecamento); sem
+// casamento mantem a subtracao por celula de pagina 64x32/64,
+// que invalidava a pagina inteira por escrita de poucos px
+// (log 57kd subpx=639k/p=2,23x frame, seed/readback em ciclo).
+// Z24 nao casa CT24: zx=0x18 muda o mapa palavra<->pixel.
+struct GpuWriteRect {
+  uint32_t base = 0, fbw = 1, psm = 0;
+  GpuRect rect{};
+};
+inline bool gpu_write_rect_matches_plane(const GpuWriteRect& wr,
+                                         uint32_t base, uint32_t fbw,
+                                         uint32_t psm) {
+  if (wr.rect.empty() || wr.base != base ||
+      std::max<uint32_t>(1, wr.fbw) != std::max<uint32_t>(1, fbw))
+    return false;
+  if (wr.psm == psm) return true;
+  const bool a32 = wr.psm == 0x00u || wr.psm == 0x01u;  // CT32/CT24
+  const bool b32 = psm == 0x00u || psm == 0x01u;
+  return a32 && b32;
+}
+
+// Paginas fisicas (&511) de um GpuWriteRect na geometria do
+// psm dele (T8 128x64/T4 128x128 stride fbw/2, CT16/Z16 64x64,
+// resto 64x32; base alinhada a pagina, sem spill).
+inline void gpu_write_rect_pages(const GpuWriteRect& wr,
+                                 std::vector<uint32_t>& out) {
+  if (wr.rect.empty()) return;
+  uint32_t page_w = 64, page_h = 32, stride = std::max(1u, wr.fbw);
+  if (wr.psm == 0x13u) { page_w = 128; page_h = 64; stride = std::max(1u, wr.fbw >> 1); }
+  else if (wr.psm == 0x14u) { page_w = 128; page_h = 128; stride = std::max(1u, wr.fbw >> 1); }
+  else if (wr.psm == 0x02u || wr.psm == 0x0Au || wr.psm == 0x32u ||
+           wr.psm == 0x3Au) page_h = 64;
+  const GpuRect& r = wr.rect;
+  const uint32_t c0 = uint32_t(std::max(0, r.x0)) / page_w;
+  const uint32_t c1 = uint32_t(std::max(1, r.x1) - 1) / page_w;
+  const uint32_t r0 = uint32_t(std::max(0, r.y0)) / page_h;
+  const uint32_t r1 = uint32_t(std::max(1, r.y1) - 1) / page_h;
+  for (uint32_t row = r0; row <= r1; ++row)
+    for (uint32_t col = c0; col <= c1; ++col)
+      out.push_back((wr.base + row * stride + col) & 511u);
+}
+
 // Estado puro do RT residente (host-testavel; o sink deko3d e o
 // dono dos pixels, isto e so a contabilidade de epoch/regiao).
 // Chave COMPLETA do epoch: fbp/fbw/zbp/zpsm (FRAME e CT32 por
@@ -594,23 +641,35 @@ struct GpuResidentState {
   // resto 64x32; pagina p da base = col p%fbw, row p/fbw.
   int64_t subtract_write_pages(
       const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+    return subtract_write_exact(ranges, nullptr, 0, nullptr);
+  }
+  // rt16: page_ranges = paginas de escritas SEM rect exato
+  // (celula inteira subtrai nos dois planos); rects = escritas
+  // exatas por plano. Plano que casa um rect subtrai so o
+  // retangulo dele; as paginas desse rect ainda subtraem
+  // celula no OUTRO plano e em epoch que nao casa (alias FB/Z
+  // e epoch vizinho nunca ficam stale). Quem chama particiona:
+  // pagina de escrita sem rect nunca some da lista por cruzar
+  // pagina de rect de outra fonte (refuse_fine particiona por
+  // fonte; barreira deriva do touch de fonte unica do core).
+  // exact_px_out = px subtraidos pelo caminho exato.
+  int64_t subtract_write_exact(
+      const std::vector<std::pair<uint32_t, uint32_t>>& page_ranges,
+      const GpuWriteRect* rects, size_t n_rects,
+      int64_t* exact_px_out) {
+    if (exact_px_out) *exact_px_out = 0;
     if (!key_valid) return 0;
-    // rt11: ranges podem cruzar a pagina 511 (wrap VRAM) e a base
-    // do epoch tambem: pagina fisica = &511. Conjunto de paginas
-    // escritas (512) e subtracao por celula de pagina do epoch --
-    // o offset linear lo-base quebrava no wrap (valid stale ->
-    // seed pulado sobre pixel escrito pela CPU).
     bool written[512] = {};
-    bool any = false;
-    for (const auto& rg : ranges) {
+    for (const auto& rg : page_ranges) {
       if (rg.second <= rg.first) continue;
       const uint32_t n = std::min<uint32_t>(rg.second - rg.first, 512u);
-      for (uint32_t i = 0; i < n; ++i) {
+      for (uint32_t i = 0; i < n; ++i)
         written[(rg.first + i) & 511u] = true;
-        any = true;
-      }
     }
-    if (!any) return 0;
+    // Paginas de cada rect (geometria do psm do rect).
+    std::vector<std::vector<uint32_t>> rect_pages(n_rects);
+    for (size_t i = 0; i < n_rects; ++i)
+      gpu_write_rect_pages(rects[i], rect_pages[i]);
     int64_t px = 0;
     const uint32_t w = std::max<uint32_t>(1, fbw);
     auto sub = [&](std::vector<GpuRect>& valid, bool& approx,
@@ -618,12 +677,18 @@ struct GpuResidentState {
       if (valid.empty()) return;
       const int32_t ph = (psm == 0x02u || psm == 0x0Au ||
                           psm == 0x32u || psm == 0x3Au) ? 64 : 32;
-      // rt14: uma passada por rect valido. O caminho antigo
-      // recalculava area(valid) e subtraia a lista inteira por
-      // pagina escrita (~773 recusas/present no ssnl pagavam
-      // isso); aqui so os cortes que cruzam o rect entram, e a
-      // area e medida uma vez antes/depois. Conjunto final e o
-      // mesmo: valid menos uniao das celulas de pagina escritas.
+      // Celulas: escritas sem rect + rects que nao casam este
+      // plano (alias/outro epoch). Rect casado entra exato.
+      bool cell[512];
+      std::memcpy(cell, written, sizeof(cell));
+      bool has_exact = false;
+      for (size_t i = 0; i < n_rects; ++i) {
+        if (gpu_write_rect_matches_plane(rects[i], base, w, psm)) {
+          has_exact = true;
+        } else {
+          for (uint32_t pg : rect_pages[i]) cell[pg & 511u] = true;
+        }
+      }
       const int64_t before = gpu_rects_area(valid);
       std::vector<GpuRect> out;
       out.reserve(valid.size() + 4);
@@ -638,7 +703,7 @@ struct GpuResidentState {
           for (int32_t col = c0; col <= c1 && !pieces.empty(); ++col) {
             const uint32_t pg =
                 (base + uint32_t(row) * w + uint32_t(col)) & 511u;
-            if (!written[pg]) continue;
+            if (!cell[pg]) continue;
             gpu_rects_subtract(
                 pieces, GpuRect{col * 64, row * ph,
                                 (col + 1) * 64, (row + 1) * ph});
@@ -646,6 +711,14 @@ struct GpuResidentState {
         out.insert(out.end(), pieces.begin(), pieces.end());
       }
       valid.swap(out);
+      if (has_exact) {
+        const int64_t before_exact = gpu_rects_area(valid);
+        for (size_t i = 0; i < n_rects; ++i)
+          if (gpu_write_rect_matches_plane(rects[i], base, w, psm))
+            gpu_rects_subtract(valid, rects[i].rect);
+        if (exact_px_out)
+          *exact_px_out += before_exact - gpu_rects_area(valid);
+      }
       px += before - gpu_rects_area(valid);
       if (valid.empty()) approx = false;
     };
@@ -734,6 +807,15 @@ struct GpuDrawSink {
   // core calcula touch e a barreira parcial so subtrai o que
   // a CPU escreveu.
   virtual bool resident_valid() const { return false; }
+  // rt16 (append-only, ABI): touch com escritas exatas por
+  // plano (GpuWriteRect). Default: ignora os rects e cai no
+  // touch2 (subtract por pagina, semantica antiga intacta).
+  virtual void set_barrier_touch3(
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
+      const std::vector<GpuWriteRect>& /*write_rects*/) {
+    set_barrier_touch2(write_ranges, read_ranges);
+  }
 };
 
 }  // namespace ur::gs

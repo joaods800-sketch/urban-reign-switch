@@ -10,7 +10,29 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt15, aguardando revisao IA; rt14 testada log dn1d)
+## Estado em 24/12/2026 (snapshot rt16 NAO entregue; rt15 testada log 57kd)
+
+- **rt15 testada (log 57kd)**: gameplay ~151ms/present
+  (1581/460/1600), direct gameplay 78%, resets 306->0,
+  inval 192->1, epoch 351->3 — mas WS ciclico ~1,85Mpx/p
+  re-subia o atlas 2048x1024 inteiro/present (tex_up
+  41,8/p, tex 7,24MB/p, evict~upload, multi 32,6/p).
+  Sink ~49ms/p (submit 32,7 + mat 16,2), subpx 2,23x frame.
+- **rt16 (este snapshot 2e85054 local, NAO entregue)**:
+  atlas 2048x2048 (+8MiB imagem, staging tex no teto rt15
+  com chunk de upload; falha alloc = CPU intacto) +
+  telemetria ocupacao; fix classify sampling (contador
+  sempre); subtract valid por retangulo exato por plano
+  (particao por fonte, ABI append-only); merge/seed
+  CT32/CT24/Z24 por pares/bloco 8x8; feedback plano-
+  consciente (hit FB/Z so recusa se escreve o plano);
+  submit fatiado strips/verts/encode. Host -O1 rc0
+  sink_plan/classifier/gif golden D1195719, ASan+UBSan
+  rc0; sem Eden (memoria). NRO 52f249f3 (90791992 B) fora
+  do repo publico. Gate mesmo clock/cena: tex_up/p<10,
+  evict/retry ~0, subpx/mat/submit caindo, direct
+  gameplay >=78%, HUD 100%, zero artefato, tela manda.
+
 
 - Jogo abre, luta, missão 2 do modo história carrega no Switch real.
 - **rt14 testada (log dn1d): present 33/150/250 (p95 250->150),

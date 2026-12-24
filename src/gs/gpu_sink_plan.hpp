@@ -28,6 +28,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include "gs/alpha.hpp"
 #include "gs/clut.hpp"
@@ -49,10 +50,19 @@ inline constexpr int kGpuTexMaxH = 1024;
 // rt9: atlas residente maior que uma textura GS maxima: o
 // working set de combate (crops ~256x256, dezenas de chaves)
 // nao cabia em 1024x1024 e cada reset re-subia tudo (log tf5o:
-// tex_up=42366, atlas resets=294, tex_kb=9,9GB). 2048x1024
-// RGBA8 = 8MB; staging tex acompanha (sink).
+// tex_up=42366, atlas resets=294, tex_kb=9,9GB).
+// rt16 (log 57kd): 2048x1024 tambem nao cabia o WS ciclico de
+// combate (~1,85Mpx/present re-subidos, tex_up 41,8/p, evict~
+// upload, multi 32,6 vitimas/p): LRU em loop ciclico maior que
+// o atlas e a pior politica (toda chave evicta antes do reuso).
+// 2048x2048 RGBA8 = 16MiB de imagem (+8MiB vs rt15). Staging
+// NAO acompanha: regiao tex do staging fica no teto rt15 de
+// 8MiB/slot e o sink chunka o upload do pend (flush antes de
+// estourar; crop maximo 1024x1024=4MiB sempre cabe sozinho).
+// Total novo = +8MiB (imagem), nao +32/+48MiB de staging.
+// Falha de alloc da imagem = init false contado, CPU intacto.
 inline constexpr int kGpuAtlasW = 2048;
-inline constexpr int kGpuAtlasH = 1024;
+inline constexpr int kGpuAtlasH = 2048;
 inline constexpr size_t kGpuPlanMaxTris = kGpuBatchMaxTris;
 
 // Vertice do plano estendido. x/y em pixels GS (12.4/16 exato em
@@ -1566,8 +1576,9 @@ inline size_t gpu_rect_chunk_end(const std::vector<GpuRect>& rects,
 // (sink flush o pend antes e re-sobe sob demanda, contado).
 // Shader nao muda: offset do slot entra no uniform crop
 // (pad = crop - slot_origem, tc cai dentro do slot).
-struct GpuTexAtlas {
-  static constexpr int kW = kGpuAtlasW, kH = kGpuAtlasH;
+template <int AW = kGpuAtlasW, int AH = kGpuAtlasH>
+struct GpuTexAtlasT {
+  static constexpr int kW = AW, kH = AH;
   struct Slot { uint64_t key = 0; int x = 0, y = 0, w = 0, h = 0;
                 uint64_t last_use = 0; bool uploaded = false; };
   std::vector<Slot> slots;
@@ -1789,7 +1800,32 @@ struct GpuTexAtlas {
   }
   void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
   bool empty() const { return slots.empty(); }
+  // rt16 telemetria de ocupacao (O(slots), so no format_stats):
+  // slots/px vivos, px em free slots, maior free slot (cabe
+  // crop de ate esse tamanho sem evict) e px nao representados
+  // (vaos de shelf + cauda: total - vivos - free).
+  struct Occupancy {
+    uint64_t live_slots = 0, live_px = 0, free_px = 0;
+    uint64_t largest_free_px = 0, unrepresented_px = 0;
+  };
+  Occupancy occupancy() const {
+    Occupancy o;
+    for (const Slot& sl : slots) {
+      const uint64_t px = uint64_t(sl.w) * uint64_t(sl.h);
+      if (sl.key != 0) { ++o.live_slots; o.live_px += px; }
+      else {
+        o.free_px += px;
+        o.largest_free_px = std::max(o.largest_free_px, px);
+      }
+    }
+    const uint64_t total = uint64_t(kW) * uint64_t(kH);
+    o.unrepresented_px =
+        total > o.live_px + o.free_px
+            ? total - o.live_px - o.free_px : 0;
+    return o;
+  }
 };
+using GpuTexAtlas = GpuTexAtlasT<>;
 
 // rt15: quantizacao Z24 do merge sem lround por pixel
 // (merge_us=80% do mat_us no dn1d). f clampado [0,1]:
@@ -1801,6 +1837,292 @@ inline uint32_t gpu_z24_quantize(float f) {
   // double: em float, +0.5 some acima de 2^23 (spacing 1).
   const uint32_t z = uint32_t(double(c) * 16777216.0 + 0.5);
   return z > 0xFFFFFFu ? 0xFFFFFFu : z;
+}
+
+// --- rt16: seed/merge CT32/CT24/Z24 por pares e bloco 8x8 -----
+// col32(x,r) bit0 = x0: par horizontal (x par, x+1) = palavras
+// consecutivas (col, col+1), col par. Bloco 8x8: 4 pares por
+// linha nos offsets col32(0/2/4/6, r). Merge/seed pixel a pixel
+// pagava ct32_word + load/store escalar por px (log 57kd merge
+// 12,1ms/p, seed 6,2ms/p); aqui 1 load/store u64 por par e o
+// bloco inteiro sem recalcular swizzle por pixel. Oraculo host
+// bit a bit vs loop ct32_word (rects impares, wrap 511, CT24
+// preserva byte alto, Z24 quantize+preserva). bp em blocos de
+// 64 palavras (fbp*32), zx=0x18 p/ Z. Rect fora de [0,..) nao
+// chega (sink clipa); w/h <=0 = no-op.
+namespace gpu_ct32_detail {
+inline uint64_t load64(const uint32_t* m, uint32_t word) {
+  uint64_t v;
+  std::memcpy(&v, m + word, 8);
+  return v;
+}
+inline void store64(uint32_t* m, uint32_t word, uint64_t v) {
+  std::memcpy(m + word, &v, 8);
+}
+// MODE: 0 cru, 1 CT24 seed (mascara|0x80 no alfa), 2 alfa FF
+// (direct), 3 preserva byte alto do destino (merge CT24/Z24,
+// src ja mascarado pelo chamador no par).
+template <int MODE>
+inline uint64_t xform_pair(uint64_t src, uint64_t dst) {
+  if (MODE == 0) return src;
+  if (MODE == 1)
+    return (src & 0x00FFFFFF00FFFFFFull) | 0x8000000080000000ull;
+  if (MODE == 2) return src | 0xFF000000FF000000ull;
+  return (dst & 0xFF000000FF000000ull) |
+         (src & 0x00FFFFFF00FFFFFFull);
+}
+template <int MODE>
+inline uint32_t xform_one(uint32_t src, uint32_t dst) {
+  if (MODE == 0) return src;
+  if (MODE == 1) return (src & 0xFFFFFFu) | 0x80000000u;
+  if (MODE == 2) return src | 0xFF000000u;
+  return (dst & 0xFF000000u) | (src & 0xFFFFFFu);
+}
+// Copia rect linear <-> VRAM swizzle. TO_VRAM: src linear ->
+// vram; senao vram -> dst linear. Stride linear = largura rect.
+template <int MODE, bool TO_VRAM>
+inline void copy_rect(uint32_t* vram, uint32_t* lin, uint32_t bp,
+                      uint32_t bw, GpuRect r, uint32_t zx) {
+  const int w = r.x1 - r.x0;
+  if (w <= 0 || r.y1 <= r.y0) return;
+  for (int y = r.y0; y < r.y1; ++y) {
+    uint32_t* row = lin + size_t(y - r.y0) * size_t(w);
+    int x = r.x0;
+    auto one = [&](int xx) {
+      const uint32_t word =
+          sw::ct32_word(bp, bw, uint32_t(xx), uint32_t(y), zx);
+      if (TO_VRAM)
+        vram[word] = xform_one<MODE>(row[xx - r.x0], vram[word]);
+      else
+        row[xx - r.x0] = xform_one<MODE>(vram[word], 0);
+    };
+    auto pair_at = [&](int xx, uint32_t word) {
+      uint64_t lin64;
+      std::memcpy(&lin64, row + (xx - r.x0), 8);
+      if (TO_VRAM) {
+        store64(vram, word,
+                xform_pair<MODE>(lin64, load64(vram, word)));
+      } else {
+        const uint64_t v = xform_pair<MODE>(load64(vram, word), 0);
+        std::memcpy(row + (xx - r.x0), &v, 8);
+      }
+    };
+    if (x & 1) { one(x); ++x; }
+    while (x + 8 <= r.x1 && (x & 7) == 0) {
+      // Bloco 8x8 inteiro: base 64-alinhada, 4 pares da linha.
+      const uint32_t base =
+          sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y), zx) &
+          ~63u;
+      const uint32_t rr = uint32_t(y) & 7u;
+      pair_at(x, base + sw::col32(0, rr));
+      pair_at(x + 2, base + sw::col32(2, rr));
+      pair_at(x + 4, base + sw::col32(4, rr));
+      pair_at(x + 6, base + sw::col32(6, rr));
+      x += 8;
+    }
+    while (x + 2 <= r.x1) {
+      pair_at(x, sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y),
+                               zx));
+      x += 2;
+    }
+    if (x < r.x1) one(x);
+  }
+}
+}  // namespace gpu_ct32_detail
+// Seed cor CT32 (cru) / CT24 (alfa 0x80) / direct (alfa FF).
+inline void gpu_seed_ct32_rect(const uint32_t* vram, uint32_t bp,
+                               uint32_t bw, GpuRect r,
+                               uint32_t* dst) {
+  gpu_ct32_detail::copy_rect<0, false>(
+      const_cast<uint32_t*>(vram), dst, bp, bw, r, 0);
+}
+inline void gpu_seed_ct24_rect(const uint32_t* vram, uint32_t bp,
+                               uint32_t bw, GpuRect r,
+                               uint32_t* dst) {
+  gpu_ct32_detail::copy_rect<1, false>(
+      const_cast<uint32_t*>(vram), dst, bp, bw, r, 0);
+}
+inline void gpu_seed_ct32_alpha_ff_rect(const uint32_t* vram,
+                                        uint32_t bp, uint32_t bw,
+                                        GpuRect r, uint32_t* dst) {
+  gpu_ct32_detail::copy_rect<2, false>(
+      const_cast<uint32_t*>(vram), dst, bp, bw, r, 0);
+}
+// Merge cor CT32 cru / CT24 preservando byte alto da VRAM.
+inline void gpu_merge_ct32_rect(const uint32_t* src, uint32_t* vram,
+                                uint32_t bp, uint32_t bw, GpuRect r) {
+  gpu_ct32_detail::copy_rect<0, true>(
+      vram, const_cast<uint32_t*>(src), bp, bw, r, 0);
+}
+inline void gpu_merge_ct24_rect(const uint32_t* src, uint32_t* vram,
+                                uint32_t bp, uint32_t bw, GpuRect r) {
+  gpu_ct32_detail::copy_rect<3, true>(
+      vram, const_cast<uint32_t*>(src), bp, bw, r, 0);
+}
+// Seed depth Z24: float(z24)/2^24 por par (zx=0x18).
+inline void gpu_seed_z24_rect(const uint32_t* vram, uint32_t bp,
+                              uint32_t bw, GpuRect r, float* dst) {
+  const int w = r.x1 - r.x0;
+  if (w <= 0 || r.y1 <= r.y0) return;
+  for (int y = r.y0; y < r.y1; ++y) {
+    float* row = dst + size_t(y - r.y0) * size_t(w);
+    int x = r.x0;
+    auto put = [&](int xx, uint32_t word) {
+      row[xx - r.x0] =
+          float(vram[word] & 0xFFFFFFu) / 16777216.0f;
+    };
+    auto put_pair = [&](int xx, uint32_t word) {
+      const uint64_t v = gpu_ct32_detail::load64(vram, word);
+      row[xx - r.x0] =
+          float(uint32_t(v) & 0xFFFFFFu) / 16777216.0f;
+      row[xx - r.x0 + 1] =
+          float(uint32_t(v >> 32) & 0xFFFFFFu) / 16777216.0f;
+    };
+    if (x & 1) {
+      put(x, sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y),
+                           0x18u));
+      ++x;
+    }
+    while (x + 8 <= r.x1 && (x & 7) == 0) {
+      const uint32_t base =
+          sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y), 0x18u) &
+          ~63u;
+      const uint32_t rr = uint32_t(y) & 7u;
+      put_pair(x, base + sw::col32(0, rr));
+      put_pair(x + 2, base + sw::col32(2, rr));
+      put_pair(x + 4, base + sw::col32(4, rr));
+      put_pair(x + 6, base + sw::col32(6, rr));
+      x += 8;
+    }
+    while (x + 2 <= r.x1) {
+      put_pair(x, sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y),
+                                0x18u));
+      x += 2;
+    }
+    if (x < r.x1)
+      put(x, sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y),
+                           0x18u));
+  }
+}
+// Merge depth Z24: quantize por par, byte alto preservado.
+inline void gpu_merge_z24_rect(const float* src, uint32_t* vram,
+                               uint32_t bp, uint32_t bw, GpuRect r) {
+  const int w = r.x1 - r.x0;
+  if (w <= 0 || r.y1 <= r.y0) return;
+  for (int y = r.y0; y < r.y1; ++y) {
+    const float* row = src + size_t(y - r.y0) * size_t(w);
+    int x = r.x0;
+    auto put = [&](int xx, uint32_t word) {
+      uint32_t& dst = vram[word];
+      dst = (dst & 0xFF000000u) |
+            gpu_z24_quantize(row[xx - r.x0]);
+    };
+    auto put_pair = [&](int xx, uint32_t word) {
+      const uint64_t z =
+          uint64_t(gpu_z24_quantize(row[xx - r.x0])) |
+          (uint64_t(gpu_z24_quantize(row[xx - r.x0 + 1])) << 32);
+      const uint64_t dst = gpu_ct32_detail::load64(vram, word);
+      gpu_ct32_detail::store64(
+          vram, word,
+          (dst & 0xFF000000FF000000ull) |
+              (z & 0x00FFFFFF00FFFFFFull));
+    };
+    if (x & 1) {
+      put(x, sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y),
+                           0x18u));
+      ++x;
+    }
+    while (x + 8 <= r.x1 && (x & 7) == 0) {
+      const uint32_t base =
+          sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y), 0x18u) &
+          ~63u;
+      const uint32_t rr = uint32_t(y) & 7u;
+      put_pair(x, base + sw::col32(0, rr));
+      put_pair(x + 2, base + sw::col32(2, rr));
+      put_pair(x + 4, base + sw::col32(4, rr));
+      put_pair(x + 6, base + sw::col32(6, rr));
+      x += 8;
+    }
+    while (x + 2 <= r.x1) {
+      put_pair(x, sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y),
+                                0x18u));
+      x += 2;
+    }
+    if (x < r.x1)
+      put(x, sw::ct32_word(bp, bw, uint32_t(x), uint32_t(y),
+                           0x18u));
+  }
+}
+
+// --- rt16: feedback plano-consciente ----------------------------
+// Recusa antiga: footprint x bbox em paginas cruzando FB *ou* Z
+// recusava o batch inteiro (sprite feedback ~338 prims/p no
+// combate do 57kd). Prova: decode/upload e snapshot da VRAM
+// apos materializar o dirty que cruza o footprint (add_plan,
+// ordem do programa) e ANTES do draw; a CPU le o texel
+// intercalado com a escrita da prim. Se o batch nao escreve o
+// plano cujas paginas cruzam o footprint, a fonte nao muda
+// durante o batch e snapshot == leitura CPU, bit a bit. Hit
+// FB so recusa se escreve cor; hit Z so se escreve Z. Escrita
+// derivada dos segmentos espelhando a construcao de Seg do
+// sink (fbmsk byte-mask, dual-pass atest FbOnly/ZbOnly/RgbOnly,
+// func NEVER/ALWAYS anulam o passe). Snapshot disjunto rt12
+// segue valendo p/ hit FB com escrita de cor.
+struct GpuWritePlanes { bool color = false, depth = false; };
+inline GpuWritePlanes gpu_plan_write_planes(const GpuDrawPlan& p) {
+  GpuWritePlanes w;
+  const uint32_t mask0 = gpu_fbmsk_color_mask(p.fbmsk);
+  auto note_pass = [&](uint32_t mask, bool zwrite) {
+    if (mask != 0) w.color = true;
+    if (zwrite) w.depth = true;
+  };
+  if (p.tri_segs.empty()) {
+    // Plano legado: campos do plano (atest_keep/fail/func).
+    const uint32_t afail = p.atest_keep ? (p.atest_fail & 3u) : 0u;
+    const bool pass0 = !p.atest_keep || (p.atest_func & 7u) != 0u;
+    if (pass0) note_pass(mask0, p.zwrite);
+    if (afail != 0 && (p.atest_func & 7u) != 1u &&
+        !(afail == 2 && !p.zwrite)) {
+      uint32_t mask = mask0;
+      bool zw = p.zwrite;
+      if (afail == 1) zw = false;
+      else if (afail == 3) { zw = false; mask &= 0x7u; }
+      else if (afail == 2) mask = 0;
+      note_pass(mask, zw);
+    }
+    return w;
+  }
+  for (const GpuSegState& g : p.tri_segs) {
+    const uint32_t afail =
+        g.atest ? uint32_t((g.test_reg >> 12) & 3u) : 0u;
+    const bool pass0 = !g.atest || (g.atest_func & 7u) != 0u;
+    if (pass0) note_pass(mask0, g.zwrite);
+    if (afail != 0 && (g.atest_func & 7u) != 1u &&
+        !(afail == 2 && !g.zwrite)) {
+      uint32_t mask = mask0;
+      bool zw = g.zwrite;
+      if (afail == 1) zw = false;             // FbOnly
+      else if (afail == 3) { zw = false; mask &= 0x7u; }  // RgbOnly
+      else if (afail == 2) mask = 0;          // ZbOnly
+      note_pass(mask, zw);
+    }
+  }
+  return w;
+}
+struct GpuFeedbackDecision {
+  bool refuse = false;
+  bool plane_skip = false;  // hit em plano nao escrito: aceita
+};
+inline GpuFeedbackDecision gpu_feedback_plane_decision(
+    bool fb_hit, bool z_hit, GpuWritePlanes writes,
+    bool snapshot_disjoint) {
+  GpuFeedbackDecision d;
+  const bool fb_bad = fb_hit && writes.color && !snapshot_disjoint;
+  const bool z_bad = z_hit && writes.depth;
+  d.refuse = fb_bad || z_bad;
+  d.plane_skip = !d.refuse &&
+      ((fb_hit && !writes.color) || (z_hit && !writes.depth));
+  return d;
 }
 
 // --- Anel de fence de 3 frames ----------------------------------

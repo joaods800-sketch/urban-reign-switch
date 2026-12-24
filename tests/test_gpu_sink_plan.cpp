@@ -598,10 +598,10 @@ static void test_rt8_pure() {
   auto* b = at.alloc(22, 256, 256);
   CHECK(a && b && (ax != b->x || ay != b->y));
   CHECK(at.find(11) && at.find(11)->x == ax);
-  CHECK(at.alloc(33, 2048, 1024) == nullptr);  // nao cabe c/ ocupados
+  CHECK(at.alloc(33, 2048, 2048) == nullptr);  // nao cabe c/ ocupados
   at.reset();
   CHECK(at.find(11) == nullptr);
-  CHECK(at.alloc(33, 2048, 1024) != nullptr);  // atlas rt9 2048x1024
+  CHECK(at.alloc(33, 2048, 2048) != nullptr);  // atlas rt16 2048x2048
   std::printf("rt8_pure: fbmsk/atest/subtract/atlas OK\n");
 }
 
@@ -655,18 +655,18 @@ static void test_rt9_pure() {
   // Atlas LRU: cheio, evict reusa LRU nao protegido; chave
   // evictada some (nunca bind velho), protegido fica.
   GpuTexAtlas at;
-  CHECK(at.alloc(1, 1024, 1024) != nullptr);
-  CHECK(at.alloc(2, 1024, 1024) != nullptr);
+  for (uint64_t k = 1; k <= 4; ++k)
+    CHECK(at.alloc(k, 1024, 1024) != nullptr);
   CHECK(at.find(1) != nullptr);  // 1 vira MRU, 2 e LRU
-  auto* sl = at.alloc_evict(3, 512, 512, std::vector<uint64_t>{});
+  auto* sl = at.alloc_evict(5, 512, 512, std::vector<uint64_t>{});
   CHECK(sl != nullptr && !sl->uploaded && at.evictions == 1);
   CHECK(at.find(2) == nullptr && at.find(1) != nullptr &&
-        at.find(3) != nullptr);
+        at.find(5) != nullptr);
   // rt11: split deixou free slots: evict protegido ainda acha
   // area livre (antes: nullptr -> reset do atlas).
-  sl = at.alloc_evict(4, 512, 512, std::vector<uint64_t>{1, 3});
+  sl = at.alloc_evict(6, 512, 512, std::vector<uint64_t>{1, 5});
   CHECK(sl != nullptr && at.find(1) != nullptr &&
-        at.find(3) != nullptr);
+        at.find(5) != nullptr);
   std::printf("rt9_pure: direct z-alias/CT24, paginas exatas, "
               "atlas LRU OK\n");
 }
@@ -694,10 +694,10 @@ static void test_rt10_pure() {
   CHECK(co.size() == 1u && co[0].area() == 640 * 32);
   // Atlas evict rt11: split do resto (rt10 mantinha pegada).
   GpuTexAtlas at;
-  CHECK(at.alloc(1, 1024, 1024) != nullptr);
-  CHECK(at.alloc(2, 1024, 1024) != nullptr);
+  for (uint64_t k = 1; k <= 4; ++k)
+    CHECK(at.alloc(k, 1024, 1024) != nullptr);
   CHECK(at.find(1) != nullptr);
-  auto* sl = at.alloc_evict(3, 512, 512, std::vector<uint64_t>{});
+  auto* sl = at.alloc_evict(5, 512, 512, std::vector<uint64_t>{});
   CHECK(sl != nullptr && sl->w == 512 && sl->h == 512);
   CHECK(at.splits >= 1u);
   // Lista de rects: max/clear_valid (teto do sink).
@@ -727,7 +727,7 @@ static void test_rt10_pure() {
   // Alloc atlas transacional: falha nao destroi a shelf.
   {
     GpuTexAtlas at2;
-    CHECK(at2.alloc(1, 2048, 1000) != nullptr);
+    CHECK(at2.alloc(1, 2048, 2000) != nullptr);
     const int sx = at2.shelf_x, sy = at2.shelf_y;
     CHECK(at2.alloc(2, 64, 64) == nullptr);
     CHECK(at2.shelf_x == sx && at2.shelf_y == sy);
@@ -895,16 +895,16 @@ static void test_rt11_pure() {
   // 8 atlas split/reuse: free slot reusado sem shelf nova.
   {
     GpuTexAtlas at;
-    CHECK(at.alloc(1, 1024, 1024) != nullptr);
-    CHECK(at.alloc(2, 1024, 1024) != nullptr);
+    for (uint64_t k = 1; k <= 4; ++k)
+      CHECK(at.alloc(k, 1024, 1024) != nullptr);
     CHECK(at.find(1) != nullptr);
-    auto* sl = at.alloc_evict(3, 512, 512, std::vector<uint64_t>{});
+    auto* sl = at.alloc_evict(5, 512, 512, std::vector<uint64_t>{});
     CHECK(sl != nullptr && sl->w == 512);
     const int sx = at.shelf_x, sy = at.shelf_y;
-    auto* free_sl = at.alloc(4, 512, 512);
+    auto* free_sl = at.alloc(6, 512, 512);
     CHECK(free_sl != nullptr);
     CHECK(at.shelf_x == sx && at.shelf_y == sy);  // veio do split
-    CHECK(at.find(4) != nullptr);
+    CHECK(at.find(6) != nullptr);
     CHECK(at.find(0) == nullptr);
   }
   // subtract wrap: valid em pagina 500.. , escrita cruzando 511.
@@ -1446,15 +1446,15 @@ static void test_rt14_pure() {
   // evicta sem reset; pend nunca evicta; falha conta motivo.
   {
     GpuTexAtlas at;
-    CHECK(at.alloc(1, 1024, 1024) != nullptr);  // pend
-    CHECK(at.alloc(2, 1024, 1024) != nullptr);  // recente
-    auto* sl = at.alloc_evict(3, 512, 512,
+    for (uint64_t k = 1; k <= 4; ++k)  // 1=pend, resto recente
+      CHECK(at.alloc(k, 1024, 1024) != nullptr);
+    auto* sl = at.alloc_evict(5, 512, 512,
                               std::vector<uint64_t>{1});
     CHECK(sl != nullptr && at.find(1) != nullptr &&
-          at.find(2) == nullptr && at.find(3) != nullptr);
+          at.find(2) == nullptr && at.find(5) != nullptr);
     // Tudo que cabe protegido -> fail_protected, sem reset.
     GpuTexAtlas at2;
-    CHECK(at2.alloc(1, 2048, 1024) != nullptr);
+    CHECK(at2.alloc(1, 2048, 2048) != nullptr);
     CHECK(at2.alloc_evict(2, 512, 512,
                           std::vector<uint64_t>{1}) == nullptr);
     CHECK(at2.fail_protected == 1 && at2.fail_no_fit == 0);
@@ -1463,7 +1463,7 @@ static void test_rt14_pure() {
     GpuTexAtlas at3;
     at3.slots.push_back(GpuTexAtlas::Slot{1, 0, 0, 256, 256, 1,
                                           true});
-    at3.shelf_x = 2048; at3.shelf_y = 512; at3.shelf_h = 512;
+    at3.shelf_x = 2048; at3.shelf_y = 2048; at3.shelf_h = 0;
     CHECK(at3.alloc_evict(2, 512, 512,
                           std::vector<uint64_t>{}) == nullptr);
     CHECK(at3.fail_no_fit == 1 && at3.fail_protected == 0);
@@ -1475,7 +1475,7 @@ static void test_rt14_pure() {
                                          false});
     at.slots.push_back(GpuTexAtlas::Slot{0, 512, 0, 512, 512, 0,
                                          false});
-    at.shelf_x = 2048; at.shelf_y = 512; at.shelf_h = 512;
+    at.shelf_x = 2048; at.shelf_y = 2048; at.shelf_h = 0;
     auto* sl = at.alloc_evict(7, 1024, 512,
                               std::vector<uint64_t>{});
     CHECK(sl != nullptr && sl->x == 0 && sl->y == 0);
@@ -1489,7 +1489,7 @@ static void test_rt14_pure() {
                                          true});
     at.slots.push_back(GpuTexAtlas::Slot{2, 1024, 0, 512, 512,
                                          100, true});
-    at.shelf_x = 2048; at.shelf_y = 512; at.shelf_h = 512;
+    at.shelf_x = 2048; at.shelf_y = 2048; at.shelf_h = 0;
     auto* sl = at.alloc_evict(3, 512, 512,
                               std::vector<uint64_t>{});
     CHECK(sl != nullptr && at.find(1) != nullptr &&
@@ -1607,7 +1607,7 @@ static void test_rt15_pure() {
     at.slots.push_back(GpuTexAtlas::Slot{2, 512, 0, 512, 512, 2, true});
     at.slots.push_back(GpuTexAtlas::Slot{3, 1024, 0, 512, 512, 3, true});
     at.slots.push_back(GpuTexAtlas::Slot{4, 1536, 0, 512, 512, 4, true});
-    at.shelf_x = 2048; at.shelf_y = 512; at.shelf_h = 512;
+    at.shelf_x = 2048; at.shelf_y = 2048; at.shelf_h = 0;
     auto* sl = at.alloc_evict_multi(9, 1024, 512,
                                     std::vector<uint64_t>{4});
     CHECK(sl != nullptr && sl->w == 1024 && sl->h == 512);
@@ -1618,7 +1618,7 @@ static void test_rt15_pure() {
   // protecao limpa (pos-flush) -> sucesso sem reset.
   {
     GpuTexAtlas at;
-    CHECK(at.alloc(1, 2048, 1024) != nullptr);
+    CHECK(at.alloc(1, 2048, 2048) != nullptr);
     CHECK(at.alloc_evict_multi(2, 512, 512,
                                std::vector<uint64_t>{1}) == nullptr);
     CHECK(at.find(1) != nullptr && at.multi_victims == 0);
@@ -1684,6 +1684,291 @@ static void test_rt15_pure() {
   std::printf("rt15_pure: multi-evict/oraculo, z24 quantize OK\n");
 }
 
+static void test_rt16_pure() {
+  // Atlas ciclico 56 chaves: WS 56x320x192=3,44Mpx. No atlas
+  // rt15 2048x1024 o loop ciclico LRU re-sobe quase tudo toda
+  // rodada; no rt16 2048x2048 tudo residente apos a 1a rodada.
+  auto cyclic = [](auto& at) {
+    uint64_t uploads_round[3] = {};
+    for (int round = 0; round < 3; ++round) {
+      for (uint64_t k = 1; k <= 56; ++k) {
+        if (at.find(k)) continue;
+        ++uploads_round[round];
+        auto* sl = at.alloc_evict_multi(k, 320, 192, {});
+        CHECK(sl != nullptr);
+        sl->uploaded = true;
+      }
+    }
+    return uploads_round[2];
+  };
+  {
+    GpuTexAtlasT<2048, 1024> old_atlas;
+    const uint64_t old_up = cyclic(old_atlas);
+    CHECK(old_up >= 40);  // thrash ciclico (pior politica LRU)
+    GpuTexAtlas at;
+    CHECK(GpuTexAtlas::kW == 2048 && GpuTexAtlas::kH == 2048);
+    const uint64_t new_up = cyclic(at);
+    CHECK(new_up == 0);  // WS inteiro residente
+    const auto occ = at.occupancy();
+    CHECK(occ.live_slots == 56);
+    CHECK(occ.live_px == 56ull * 320 * 192);
+    CHECK(occ.live_px + occ.free_px + occ.unrepresented_px ==
+          2048ull * 2048ull);
+    std::printf("rt16 atlas ciclico56: velho up/r=%llu novo=%llu\n",
+                (unsigned long long)old_up,
+                (unsigned long long)new_up);
+  }
+  // Subtract exato por plano: rect pequeno dentro da pagina so
+  // invalida o rect (cor), depth segue celula da pagina FB
+  // (alias fisico) e vice-versa; sem casamento = celula antiga.
+  {
+    GpuResidentState rt;
+    rt.begin_epoch(0, 10, 210, sw::PSMZ24, sw::PSMCT32);
+    const GpuRect full{0, 0, 640, 448};
+    rt.note_draw_rects(&full, 1, true, true);
+    rt.after_materialize(true);
+    const GpuWriteRect wr{0, 10, sw::PSMCT32, GpuRect{10, 5, 30, 15}};
+    int64_t exact = -1;
+    const int64_t total =
+        rt.subtract_write_exact({}, &wr, 1, &exact);
+    CHECK(exact == 20 * 10);
+    CHECK(total >= exact);
+    // Cor: fora do rect segue valido, dentro nao.
+    CHECK(gpu_rects_cover(rt.color_valid_rects, GpuRect{0, 0, 10, 32}));
+    CHECK(gpu_rects_cover(rt.color_valid_rects, GpuRect{30, 0, 64, 32}));
+    CHECK(!gpu_rects_cover(rt.color_valid_rects, GpuRect{10, 5, 30, 15}));
+    // Depth: pagina FB (0) nao e pagina Z (210): intacto.
+    CHECK(gpu_rects_cover(rt.depth_valid_rects, full));
+    // Rect Z exato: depth perde so o rect, cor intacta alem.
+    const GpuWriteRect wz{210, 10, sw::PSMZ24, GpuRect{100, 40, 140, 70}};
+    exact = -1;
+    rt.subtract_write_exact({}, &wz, 1, &exact);
+    CHECK(exact == 40 * 30);
+    CHECK(!gpu_rects_cover(rt.depth_valid_rects,
+                           GpuRect{100, 40, 140, 70}));
+    CHECK(gpu_rects_cover(rt.depth_valid_rects, GpuRect{64, 32, 100, 64}));
+    // Sem casamento (outra base): celula de pagina nos 2 planos.
+    GpuResidentState rt2;
+    rt2.begin_epoch(0, 10, 210, sw::PSMZ24, sw::PSMCT32);
+    rt2.note_draw_rects(&full, 1, true, true);
+    rt2.after_materialize(true);
+    const GpuWriteRect alien{5, 10, sw::PSMCT32, GpuRect{10, 5, 30, 15}};
+    exact = -1;
+    // Pagina 5 = celula (320..384, 0..32) no epoch fbw10.
+    rt2.subtract_write_exact({}, &alien, 1, &exact);
+    CHECK(exact == 0);
+    CHECK(!gpu_rects_cover(rt2.color_valid_rects,
+                           GpuRect{320, 0, 384, 32}));
+    CHECK(gpu_rects_cover(rt2.color_valid_rects, GpuRect{0, 0, 64, 32}));
+    // Familia CT32/CT24 casa; Z24 nao casa CT24 (zx difere).
+    CHECK(gpu_write_rect_matches_plane(
+        GpuWriteRect{0, 10, sw::PSMCT24, full}, 0, 10, sw::PSMCT32));
+    CHECK(!gpu_write_rect_matches_plane(
+        GpuWriteRect{210, 10, sw::PSMCT24, full}, 210, 10,
+        sw::PSMZ24));
+    // CT16/Z16: pagina 64x64, rect exato dentro dela.
+    GpuResidentState rt16s;
+    rt16s.begin_epoch(140, 10, 210, sw::PSMZ16S, sw::PSMCT16S);
+    rt16s.note_draw_rects(&full, 1, true, true);
+    rt16s.after_materialize(true);
+    const GpuWriteRect w16{140, 10, sw::PSMCT16S,
+                           GpuRect{3, 3, 20, 20}};
+    exact = -1;
+    rt16s.subtract_write_exact({}, &w16, 1, &exact);
+    CHECK(exact == 17 * 17);
+    CHECK(gpu_rects_cover(rt16s.color_valid_rects,
+                          GpuRect{20, 0, 64, 64}));
+    // Wrap: epoch base 510 fbw10, rect na 2a linha de paginas
+    // (510+10=520 &511=8) exato, sem tocar a 1a.
+    GpuResidentState rtw;
+    rtw.begin_epoch(510, 10, 300, sw::PSMZ24, sw::PSMCT32);
+    rtw.note_draw_rects(&full, 1, true, true);
+    rtw.after_materialize(true);
+    const GpuWriteRect ww{510, 10, sw::PSMCT32,
+                          GpuRect{0, 32, 64, 64}};
+    exact = -1;
+    rtw.subtract_write_exact({}, &ww, 1, &exact);
+    CHECK(exact == 64 * 32);
+    CHECK(gpu_rects_cover(rtw.color_valid_rects, GpuRect{0, 0, 64, 32}));
+    CHECK(!gpu_rects_cover(rtw.color_valid_rects,
+                           GpuRect{0, 32, 64, 64}));
+    // Oraculo pixel: valid final = full menos rect exato menos
+    // celulas das paginas sem rect (varredura deterministica).
+    uint32_t rng = 0x16ABCDEFu;
+    auto rnd = [&rng](uint32_t n) {
+      rng = rng * 1664525u + 1013904223u;
+      return (rng >> 8) % n;
+    };
+    for (int trial = 0; trial < 200; ++trial) {
+      GpuResidentState r;
+      r.begin_epoch(0, 10, 210, sw::PSMZ24, sw::PSMCT32);
+      r.note_draw_rects(&full, 1, true, true);
+      r.after_materialize(true);
+      const int x0 = int(rnd(600)), y0 = int(rnd(420));
+      const GpuRect cut{x0, y0, x0 + 1 + int(rnd(40)),
+                        y0 + 1 + int(rnd(28))};
+      const GpuWriteRect w{0, 10, sw::PSMCT32, cut};
+      const uint32_t page = rnd(140);
+      r.subtract_write_exact({{page, page + 1}}, &w, 1, nullptr);
+      // Celula da pagina (fbw10, 64x32) + rect: fora disso valido.
+      const GpuRect cell{int(page % 10) * 64, int(page / 10) * 32,
+                         int(page % 10) * 64 + 64,
+                         int(page / 10) * 32 + 32};
+      for (int y = 0; y < 448; y += 7)
+        for (int x = 0; x < 640; x += 7) {
+          const bool in_cut = x >= cut.x0 && x < cut.x1 &&
+                              y >= cut.y0 && y < cut.y1;
+          const bool in_cell = x >= cell.x0 && x < cell.x1 &&
+                               y >= cell.y0 && y < cell.y1;
+          const bool valid = gpu_rects_cover(
+              r.color_valid_rects, GpuRect{x, y, x + 1, y + 1});
+          CHECK(valid == !(in_cut || in_cell));
+        }
+    }
+  }
+  // Merge/seed CT32/CT24/Z24 por pares vs oraculo pixel a pixel
+  // (rects impares, bloco, wrap de pagina, byte alto).
+  {
+    std::vector<uint32_t> vram(kVramWords), ref(kVramWords);
+    uint32_t rng = 0xC73216u;
+    for (uint32_t& v : vram) {
+      rng = rng * 1664525u + 1013904223u;
+      v = rng;
+    }
+    ref = vram;
+    const GpuRect rects[] = {{0, 0, 640, 448}, {3, 5, 131, 77},
+                             {63, 31, 65, 33}, {1, 1, 2, 2},
+                             {7, 0, 8, 448},  {100, 100, 108, 108},
+                             {0, 0, 1, 1},    {639, 447, 640, 448}};
+    for (const GpuRect& r : rects) {
+      const int w = r.x1 - r.x0, h = r.y1 - r.y0;
+      std::vector<uint32_t> lin(size_t(w) * h), got(size_t(w) * h);
+      for (uint32_t& v : lin) {
+        rng = rng * 1664525u + 1013904223u;
+        v = rng;
+      }
+      // Seed CT32/CT24/alphaFF vs ct32_word.
+      gpu_seed_ct32_rect(vram.data(), 0, 10, r, got.data());
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          CHECK(got[size_t(y - r.y0) * w + (x - r.x0)] ==
+                vram[sw::ct32_word(0, 10, uint32_t(x), uint32_t(y))]);
+      gpu_seed_ct24_rect(vram.data(), 510 * 32, 10, r, got.data());
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          CHECK(got[size_t(y - r.y0) * w + (x - r.x0)] ==
+                ((vram[sw::ct32_word(510 * 32, 10, uint32_t(x),
+                                     uint32_t(y))] &
+                  0xFFFFFFu) |
+                 0x80000000u));
+      gpu_seed_ct32_alpha_ff_rect(vram.data(), 0, 10, r, got.data());
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          CHECK(got[size_t(y - r.y0) * w + (x - r.x0)] ==
+                (vram[sw::ct32_word(0, 10, uint32_t(x),
+                                    uint32_t(y))] |
+                 0xFF000000u));
+      // Merge CT32 cru + CT24 preserva alto (base wrap 510).
+      std::vector<uint32_t> v2 = vram, r2 = vram;
+      gpu_merge_ct32_rect(lin.data(), v2.data(), 510 * 32, 10, r);
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          r2[sw::ct32_word(510 * 32, 10, uint32_t(x), uint32_t(y))] =
+              lin[size_t(y - r.y0) * w + (x - r.x0)];
+      CHECK(v2 == r2);
+      v2 = vram; r2 = vram;
+      gpu_merge_ct24_rect(lin.data(), v2.data(), 0, 10, r);
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) {
+          uint32_t& word =
+              r2[sw::ct32_word(0, 10, uint32_t(x), uint32_t(y))];
+          word = (word & 0xFF000000u) |
+                 (lin[size_t(y - r.y0) * w + (x - r.x0)] &
+                  0xFFFFFFu);
+        }
+      CHECK(v2 == r2);
+      // Z24 seed+merge (zx, quantize, byte alto).
+      std::vector<float> fgot(size_t(w) * h), flin(size_t(w) * h);
+      gpu_seed_z24_rect(vram.data(), 210 * 32, 10, r, fgot.data());
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x)
+          CHECK(fgot[size_t(y - r.y0) * w + (x - r.x0)] ==
+                float(vram[sw::ct32_word(210 * 32, 10, uint32_t(x),
+                                         uint32_t(y), 0x18u)] &
+                      0xFFFFFFu) /
+                    16777216.0f);
+      for (float& f : flin) {
+        rng = rng * 1664525u + 1013904223u;
+        f = float(rng >> 8) / 16777216.0f;
+      }
+      v2 = vram; r2 = vram;
+      gpu_merge_z24_rect(flin.data(), v2.data(), 210 * 32, 10, r);
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) {
+          uint32_t& word = r2[sw::ct32_word(210 * 32, 10,
+                                            uint32_t(x),
+                                            uint32_t(y), 0x18u)];
+          word = (word & 0xFF000000u) |
+                 gpu_z24_quantize(
+                     flin[size_t(y - r.y0) * w + (x - r.x0)]);
+        }
+      CHECK(v2 == r2);
+    }
+  }
+  // Feedback plano-consciente: escrita derivada + decisao.
+  {
+    GpuDrawPlan p;
+    p.fbmsk = 0xFFFFFFFFu;  // nao escreve cor
+    GpuSegState g;
+    g.zwrite = true;
+    p.tri_segs = {g};
+    GpuWritePlanes w = gpu_plan_write_planes(p);
+    CHECK(!w.color && w.depth);
+    CHECK(!gpu_feedback_plane_decision(true, false, w, false).refuse);
+    CHECK(gpu_feedback_plane_decision(true, false, w, false)
+              .plane_skip);
+    CHECK(gpu_feedback_plane_decision(false, true, w, false).refuse);
+    p.fbmsk = 0;
+    g.zwrite = false;
+    p.tri_segs = {g};
+    w = gpu_plan_write_planes(p);
+    CHECK(w.color && !w.depth);
+    CHECK(!gpu_feedback_plane_decision(false, true, w, false).refuse);
+    CHECK(gpu_feedback_plane_decision(true, false, w, false).refuse);
+    CHECK(!gpu_feedback_plane_decision(true, false, w, true).refuse);
+    // Atest ZbOnly: fail escreve Z, pass cor+Z; func NEVER so
+    // fail (Z), func ALWAYS so pass.
+    g.atest = true;
+    g.atest_func = 0;  // NEVER
+    g.test_reg = 1u | (2u << 12);
+    g.zwrite = true;
+    p.tri_segs = {g};
+    w = gpu_plan_write_planes(p);
+    CHECK(!w.color && w.depth);
+    g.atest_func = 1;  // ALWAYS
+    w = gpu_plan_write_planes(
+        [&] { GpuDrawPlan q = p; q.tri_segs = {g}; return q; }());
+    CHECK(w.color && w.depth);
+    // FbOnly NEVER: so cor. RgbOnly NEVER: cor (sem alfa).
+    g.atest_func = 0;
+    g.test_reg = 1u | (1u << 12);
+    p.tri_segs = {g};
+    w = gpu_plan_write_planes(p);
+    CHECK(w.color && !w.depth);
+    g.test_reg = 1u | (3u << 12);
+    p.tri_segs = {g};
+    w = gpu_plan_write_planes(p);
+    CHECK(w.color && !w.depth);
+    // Keep NEVER: nao escreve nada.
+    g.test_reg = 1u;
+    p.tri_segs = {g};
+    w = gpu_plan_write_planes(p);
+    CHECK(!w.color && !w.depth);
+    CHECK(!gpu_feedback_plane_decision(true, true, w, false).refuse);
+  }
+  std::printf("rt16_pure: atlas/subtract/pares/feedback OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -1719,6 +2004,7 @@ int main() {
   test_rt13_pure();
   test_rt14_pure();
   test_rt15_pure();
+  test_rt16_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

@@ -350,6 +350,18 @@ class GsCore {
       gpu_sink_->set_barrier_touch2(write_ranges, read_ranges);
     flush_gpu_batch(reason);
   }
+  // rt16: touch com escritas exatas por plano (subtract valid
+  // por retangulo no sink; ranges seguem p/ materialize/memo).
+  void flush_gpu_batch_touch3(
+      GpuFlushReason reason,
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
+      const std::vector<GpuWriteRect>& write_rects) {
+    if (gpu_sink_)
+      gpu_sink_->set_barrier_touch3(write_ranges, read_ranges,
+                                    write_rects);
+    flush_gpu_batch(reason);
+  }
   // Paginas [lo,hi) de um retangulo (x,y,w,h) num buffer psm/bw
   // (base em paginas). Geometria por PSM (B3: y>>5 p/ todo PSM
   // errava CT16/Z16 e o dsay do xfer sumia do range).
@@ -415,14 +427,16 @@ class GsCore {
         (!gpu_batch_.empty() || gpu_sink_->resident_dirty() ||
          gpu_sink_->resident_valid())) {
       std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
-      cpu_prim_touch(nv, wr, rd);
-      gpu_sink_->set_barrier_touch2(wr, rd);
+      std::vector<GpuWriteRect> rects;
+      cpu_prim_touch(nv, wr, rd, rects);
+      gpu_sink_->set_barrier_touch3(wr, rd, rects);
     }
     flush_gpu_batch(GpuFlushReason::CpuPrim);
   }
   void cpu_prim_touch(
       int nv, std::vector<std::pair<uint32_t, uint32_t>>& write_out,
-      std::vector<std::pair<uint32_t, uint32_t>>& read_out) {
+      std::vector<std::pair<uint32_t, uint32_t>>& read_out,
+      std::vector<GpuWriteRect>& rects_out) {
     const int c = ctx();
     int32_t bx0, by0, bx1, by1;
     prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
@@ -435,16 +449,26 @@ class GsCore {
     // fbmsk parcial/atest fail que preserva dst. Duvida mantem.
     const AlphaTestConfig at = decode_alpha_test(test_[c]);
     const bool abe = ((prim_ >> 6) & 1u) != 0;
-    if (fbmsk_[c] != 0xFFFFFFFFu)
+    // rt16: bbox ja e bbox n scissor (prim_bbox_px clipa).
+    const GpuRect bbox{bx0, by0, bx1, by1};
+    if (fbmsk_[c] != 0xFFFFFFFFu) {
       rect_page_ranges(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
                        bx1 - bx0, by1 - by0, write_out);
+      if (!bbox.empty())
+        rects_out.push_back(GpuWriteRect{fbp_[c], fbw, psm_[c],
+                                         bbox});
+    }
     if (abe || pabe_ || fbmsk_[c] != 0 ||
         (at.enabled && at.fail_action != AlphaFailAction::Keep))
       rect_page_ranges(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
                        bx1 - bx0, by1 - by0, read_out);
-    if (!zmsk_[c])
+    if (!zmsk_[c]) {
       rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
                        bx1 - bx0, by1 - by0, write_out);
+      if (!bbox.empty())
+        rects_out.push_back(GpuWriteRect{zbp_[c], fbw, zpsm_[c],
+                                         bbox});
+    }
     if (zte_[c] && ztst_[c] != 1u)
       rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
                        bx1 - bx0, by1 - by0, read_out);
@@ -1033,13 +1057,21 @@ class GsCore {
       const int32_t rrw = int32_t(trxreg_ & 0xFFFu);
       const int32_t rrh = int32_t((trxreg_ >> 32) & 0xFFFu);
       std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
-      if (dir == 0 || dir == 2)
+      std::vector<GpuWriteRect> rects;
+      if (dir == 0 || dir == 2) {
         rect_page_ranges(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, wr);
+        // rt16: dst exato so casa plano com dbp alinhado a
+        // pagina; desalinhado mantem subtract por pagina.
+        if ((dbp & 31u) == 0 && rrw > 0 && rrh > 0)
+          rects.push_back(GpuWriteRect{
+              dbp / 32u, dbw, dpsm,
+              GpuRect{dsax, dsay, dsax + rrw, dsay + rrh}});
+      }
       if (dir == 2)
         rect_page_ranges(sbp, sbw, spsm, ssax, ssay, rrw, rrh, rd);
       if (dir == 1)  // LOCAL->HOST: leitura do src
         rect_page_ranges(sbp, sbw, spsm, ssax, ssay, rrw, rrh, rd);
-      flush_gpu_batch_touch2(GpuFlushReason::Xfer, wr, rd);
+      flush_gpu_batch_touch3(GpuFlushReason::Xfer, wr, rd, rects);
     }
     st_.survey.barrier();
     flush_pending_copy();  // xfer le/escreve VRAM
@@ -1541,7 +1573,13 @@ class GsCore {
       return GpuDecision{};
     const GpuPrimState s = prim_state_snapshot(nv);
     GpuDecision d;
-    if ((st_.survey.classify_calls & 63u) == 0) {
+    // rt16 BUG: classify_calls so incrementava em survey.note()
+    // (survey ON); com survey OFF o contador ficava 0, toda prim
+    // pagava 2 steady_clock e classify_us saia inflado x64.
+    // Contador proprio incrementa SEMPRE; classify_calls conta
+    // toda classificacao (note() nao conta mais, ver classifier).
+    ++st_.survey.classify_calls;
+    if (((st_.survey.classify_calls - 1u) & 63u) == 0) {
       const uint64_t t0 = now_us();
       d = gpu_classify(s);
       st_.survey.classify_us_sampled += (now_us() - t0) * 64u;
@@ -3938,8 +3976,9 @@ inline void GsCore::flush_pending_copy() {
       (!gpu_batch_.empty() || gpu_sink_->resident_dirty() ||
        gpu_sink_->resident_valid())) {
     std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
-    cpu_prim_touch(2, wr, rd);
-    gpu_sink_->set_barrier_touch2(wr, rd);
+    std::vector<GpuWriteRect> rects;
+    cpu_prim_touch(2, wr, rd, rects);
+    gpu_sink_->set_barrier_touch3(wr, rd, rects);
     flush_gpu_batch(GpuFlushReason::CpuPrim);
   }
   executing_deferred_ = true;
