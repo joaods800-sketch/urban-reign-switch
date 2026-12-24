@@ -1796,3 +1796,40 @@ entrega-jogo/urban-gpu-rt16.nro sha256 52f249f3
 Gate proximo log (mesmo clock/cena): tex_up/p<10,
 evict/retry ~0, subpx/mat/submit caindo, direct gameplay
 >=78%, HUD 100%, zero artefato, tela manda.
+
+## rt16b (24/12/2026) — bloqueador revisao rt16: subtract exato ignorava alias wrap &511
+
+Revisao achou: xfer dsay=1664 fbw=10 CT32 rect {0,1664,64,1696}
+casa base/fbw/psm do epoch, mas pagina fisica 52*10=520&511=8
+= celula epoch x512-576 y0-32; subtract exato subtraia so o
+rect (total=0) e o valid seguia cobrindo a celula = stale.
+Correcao minima em gpu_draw.hpp: rect casado so e exato dentro
+do ciclo canonico sem alias do plano
+(gpu_write_rect_exact_for_plane = matches + x1<=fbw*64 e toda
+pagina row*fbw+col<512, teste por pagina; base wrap segue
+exato porque (base+p)&511 e bijecao p/ p<512; T8/T4 nunca
+exato). Fora do ciclo cai no nao-casado: celula inteira &511
+nos dois planos. Extra simetrico: paginas de rect exato ainda
+subtraem celula valid nao-canonica (col>=fbw ou pagina>=512)
+que aliasa a mesma pagina fisica. Vale cpu-prim/refuse/xfer:
+todos funilam em subtract_write_exact via subtract_valid_all.
+Nota: teto y1<=ph*(512/gcd(fbw,512)) NAO bastava (fbw10 daria
+8192 e o caso dsay1664 passaria exato); o teste por pagina
+row*fbw+col<512 e o ciclo sem alias de verdade.
+
+Teste host novo em test_rt16_pure: caso dsay1664/fbw10
+(exact=0, total=2048, celula 512,0 fora, vizinhas intactas,
+depth intacto e variante zbp=8 perdendo celula Z, rect Z fora
+do ciclo), fronteiras do ciclo (pagina 510 exato, 512 nao,
+x>fbw*64 nao, straddle nao), valid nao-canonico aliasado por
+rect exato, varredura wrap fbw{1,3,10,16,32} x base{0,210,510}
+x dsay{0,416,1600,1632,1664,2048} x dsax{0,fbw*64-64,fbw*64}
+com oraculo por celula. Provas: host -O1 test_gpu_sink_plan
+rc0, test_gpu_classifier rc0, test_gif rc0 golden D1195719;
+ASan+UBSan sink_plan rc0. Build Switch mesmo padrao rt16:
+sync ur_novo diff vazio, threaded -O3 + sink -O2, ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp, HOMEBREW/NRO0,
+strings rt16 no ELF. Eden nao rodado (MemAvailable ~0,4-1GB
+< 4,5GB). NRO entrega-jogo/urban-gpu-rt16.nro sha256
+62352322710a0dbaa9871bb414024e40d7bfd67f8437e16990d30bc15a7d37ad
+(90791992 B), substitui o 52f249f3, NAO entregue ao Joao.

@@ -10,7 +10,7 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt16 NAO entregue; rt15 testada log 57kd)
+## Estado em 24/12/2026 (snapshot rt16b NAO entregue; rt15 testada log 57kd)
 
 - **rt15 testada (log 57kd)**: gameplay ~151ms/present
   (1581/460/1600), direct gameplay 78%, resets 306->0,
@@ -18,7 +18,20 @@ código e do problema atual de GPU — commits locais são a memória do projeto
   re-subia o atlas 2048x1024 inteiro/present (tex_up
   41,8/p, tex 7,24MB/p, evict~upload, multi 32,6/p).
   Sink ~49ms/p (submit 32,7 + mat 16,2), subpx 2,23x frame.
-- **rt16 (este snapshot 2e85054 local, NAO entregue)**:
+- **rt16b (este snapshot 0049ced local, NAO entregue)**:
+  correcao do bloqueador de revisao do rt16 — subtract exato
+  ignorava alias fisico wrap &511 (xfer dsay=1664 fbw=10
+  CT32 rect {0,1664,64,1696} = pagina 520&511=8 = celula
+  epoch x512-576 y0-32, valid stale). Rect casado so e exato
+  dentro do ciclo canonico sem alias (x1<=fbw*64 e toda
+  pagina row*fbw+col<512); fora, celula inteira &511 nos
+  dois planos (cpu-prim/refuse/xfer funilam no mesmo
+  subtract). Teste host do caso + varredura wrap
+  fbw/base/dsay/dsax; host -O1 sink_plan/classifier/gif
+  golden D1195719 rc0, ASan+UBSan sink_plan rc0; sem Eden
+  (memoria). NRO 62352322 (90791992 B) fora do repo
+  publico, substitui o 52f249f3 do rt16.
+- **rt16 (snapshot 2e85054 local, NAO entregue)**:
   atlas 2048x2048 (+8MiB imagem, staging tex no teto rt15
   com chunk de upload; falha alloc = CPU intacto) +
   telemetria ocupacao; fix classify sampling (contador

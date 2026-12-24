@@ -1792,6 +1792,164 @@ static void test_rt16_pure() {
     CHECK(gpu_rects_cover(rtw.color_valid_rects, GpuRect{0, 0, 64, 32}));
     CHECK(!gpu_rects_cover(rtw.color_valid_rects,
                            GpuRect{0, 32, 64, 64}));
+    // rt16b bloqueador: xfer dsay=1664 fbw=10 CT32 rect
+    // {0,1664,64,1696} casa base/fbw/psm mas pagina fisica
+    // 52*10=520&511=8 = celula epoch x512-576 y0-32. Exato
+    // antigo: total=0 e valid stale. Agora: celula &511.
+    {
+      CHECK(!gpu_write_rect_exact_for_plane(
+          GpuWriteRect{0, 10, sw::PSMCT32,
+                       GpuRect{0, 1664, 64, 1696}},
+          0, 10, sw::PSMCT32));
+      // Fronteira do ciclo: row51 col0 = pagina 510 exato;
+      // row51 col2 = 512 nao; x alem de fbw*64 nao; straddle
+      // da fronteira nao (rect inteiro cai p/ celula).
+      CHECK(gpu_write_rect_exact_for_plane(
+          GpuWriteRect{0, 10, sw::PSMCT32,
+                       GpuRect{0, 1632, 64, 1664}},
+          0, 10, sw::PSMCT32));
+      CHECK(!gpu_write_rect_exact_for_plane(
+          GpuWriteRect{0, 10, sw::PSMCT32,
+                       GpuRect{128, 1632, 192, 1664}},
+          0, 10, sw::PSMCT32));
+      CHECK(!gpu_write_rect_exact_for_plane(
+          GpuWriteRect{0, 10, sw::PSMCT32,
+                       GpuRect{640, 0, 704, 32}},
+          0, 10, sw::PSMCT32));
+      CHECK(!gpu_write_rect_exact_for_plane(
+          GpuWriteRect{0, 10, sw::PSMCT32,
+                       GpuRect{0, 1600, 64, 1696}},
+          0, 10, sw::PSMCT32));
+      GpuResidentState rb;
+      rb.begin_epoch(0, 10, 210, sw::PSMZ24, sw::PSMCT32);
+      rb.note_draw_rects(&full, 1, true, true);
+      rb.after_materialize(true);
+      const GpuWriteRect xb{0, 10, sw::PSMCT32,
+                            GpuRect{0, 1664, 64, 1696}};
+      exact = -1;
+      const int64_t totb =
+          rb.subtract_write_exact({}, &xb, 1, &exact);
+      CHECK(exact == 0);
+      CHECK(totb == 64 * 32);
+      CHECK(!gpu_rects_cover(rb.color_valid_rects,
+                             GpuRect{512, 0, 576, 32}));
+      CHECK(gpu_rects_cover(rb.color_valid_rects,
+                            GpuRect{448, 0, 512, 32}));
+      CHECK(gpu_rects_cover(rb.color_valid_rects,
+                            GpuRect{576, 0, 640, 32}));
+      CHECK(gpu_rects_cover(rb.color_valid_rects,
+                            GpuRect{512, 32, 576, 64}));
+      // Depth (zbp210): pagina 8 nao e celula Z do valid.
+      CHECK(gpu_rects_cover(rb.depth_valid_rects, full));
+      // Mesmo write aliasando celula Z (zbp=8): depth perde a
+      // celula {0,0,64,32} pelo caminho nao-casado.
+      GpuResidentState rz;
+      rz.begin_epoch(0, 10, 8, sw::PSMZ24, sw::PSMCT32);
+      rz.note_draw_rects(&full, 1, true, true);
+      rz.after_materialize(true);
+      rz.subtract_write_exact({}, &xb, 1, nullptr);
+      CHECK(!gpu_rects_cover(rz.depth_valid_rects,
+                             GpuRect{0, 0, 64, 32}));
+      CHECK(!gpu_rects_cover(rz.color_valid_rects,
+                             GpuRect{512, 0, 576, 32}));
+      // Rect Z fora do ciclo: base210 dsay1664 pagina
+      // (210+520)&511=218 = celula depth row0 col8.
+      GpuResidentState rwz;
+      rwz.begin_epoch(0, 10, 210, sw::PSMZ24, sw::PSMCT32);
+      rwz.note_draw_rects(&full, 1, true, true);
+      rwz.after_materialize(true);
+      const GpuWriteRect wz2{210, 10, sw::PSMZ24,
+                             GpuRect{0, 1664, 64, 1696}};
+      exact = -1;
+      rwz.subtract_write_exact({}, &wz2, 1, &exact);
+      CHECK(exact == 0);
+      CHECK(!gpu_rects_cover(rwz.depth_valid_rects,
+                             GpuRect{512, 0, 576, 32}));
+      // Valid nao-canonico aliasado por rect exato canonico:
+      // celula row51 col2 (pagina 512&511=0) e celula col10
+      // (x>=fbw*64, pagina 10) caem inteiras; canonica so o
+      // rect exato.
+      GpuResidentState ra;
+      ra.begin_epoch(0, 10, 210, sw::PSMZ24, sw::PSMCT32);
+      const GpuRect ra_rects[] = {full, GpuRect{128, 1632, 192, 1664},
+                                  GpuRect{640, 0, 704, 32}};
+      ra.note_draw_rects(ra_rects, 3, true, true);
+      ra.after_materialize(true);
+      const GpuWriteRect we{0, 10, sw::PSMCT32,
+                            GpuRect{3, 3, 20, 20}};
+      exact = -1;
+      ra.subtract_write_exact({}, &we, 1, &exact);
+      CHECK(exact == 17 * 17);
+      CHECK(gpu_rects_cover(ra.color_valid_rects,
+                            GpuRect{20, 0, 64, 32}));
+      CHECK(!gpu_rects_cover(ra.color_valid_rects,
+                             GpuRect{128, 1632, 192, 1664}));
+      CHECK(gpu_rects_cover(ra.color_valid_rects,
+                            GpuRect{640, 0, 704, 32}));
+      const GpuWriteRect we2{0, 10, sw::PSMCT32,
+                             GpuRect{0, 32, 64, 64}};
+      ra.subtract_write_exact({}, &we2, 1, nullptr);
+      CHECK(!gpu_rects_cover(ra.color_valid_rects,
+                             GpuRect{640, 0, 704, 32}));
+      // Varredura wrap: fbw/base/dsay/dsax variados, oraculo
+      // por celula -- pagina fisica escrita => celula valid
+      // fora (ou so o rect, se exato canonico); pagina nao
+      // escrita => celula intacta.
+      for (uint32_t fbw : {1u, 3u, 10u, 16u, 32u})
+        for (uint32_t base : {0u, 210u, 510u})
+          for (int wy : {0, 416, 1600, 1632, 1664, 2048})
+            for (int wxr : {0, 1, 2}) {
+              const int wx = wxr == 0 ? 0
+                             : wxr == 1 ? int(fbw) * 64 - 64
+                                        : int(fbw) * 64;
+              const int vw = int(std::min<uint32_t>(fbw, 10)) * 64;
+              const GpuRect vfull{0, 0, vw, 448};
+              GpuResidentState rs;
+              rs.begin_epoch(base, fbw, 300, sw::PSMZ24,
+                             sw::PSMCT32);
+              rs.note_draw_rects(&vfull, 1, true, true);
+              rs.after_materialize(true);
+              const GpuWriteRect w{base, fbw, sw::PSMCT32,
+                                   GpuRect{wx + 3, wy + 5,
+                                           wx + 23, wy + 15}};
+              std::vector<uint32_t> wpages;
+              gpu_write_rect_pages(w, wpages);
+              bool written_pg[512] = {};
+              for (uint32_t pg : wpages) written_pg[pg & 511u] = true;
+              const bool is_exact = gpu_write_rect_exact_for_plane(
+                  w, base, fbw, sw::PSMCT32);
+              rs.subtract_write_exact({}, &w, 1, nullptr);
+              for (int row = 0; row < 14; ++row)
+                for (int col = 0; col * 64 < vw; ++col) {
+                  const GpuRect cell{col * 64, row * 32,
+                                     col * 64 + 64, row * 32 + 32};
+                  const uint32_t pg =
+                      (base + uint32_t(row) * fbw +
+                       uint32_t(col)) & 511u;
+                  if (!written_pg[pg]) {
+                    CHECK(gpu_rects_cover(rs.color_valid_rects,
+                                          cell));
+                  } else if (is_exact) {
+                    // So o rect sai: canto da celula fora dele
+                    // segue valido (rect nao toca x+0..2).
+                    CHECK(gpu_rects_cover(
+                        rs.color_valid_rects,
+                        GpuRect{cell.x0, cell.y0, cell.x0 + 3,
+                                cell.y1}));
+                    CHECK(!gpu_rects_cover(
+                        rs.color_valid_rects,
+                        GpuRect{wx + 3, wy + 5, wx + 23, wy + 15}));
+                  } else {
+                    CHECK(!gpu_rects_cover(
+                        rs.color_valid_rects,
+                        GpuRect{cell.x0, cell.y0, cell.x0 + 1,
+                                cell.y0 + 1}));
+                  }
+                }
+            }
+      std::printf("rt16b wrap: dsay1664/fbw10 celula 512,0 + "
+                  "varredura OK\n");
+    }
     // Oraculo pixel: valid final = full menos rect exato menos
     // celulas das paginas sem rect (varredura deterministica).
     uint32_t rng = 0x16ABCDEFu;

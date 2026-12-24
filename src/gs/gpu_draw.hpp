@@ -507,6 +507,39 @@ inline bool gpu_write_rect_matches_plane(const GpuWriteRect& wr,
   const bool b32 = psm == 0x00u || psm == 0x01u;
   return a32 && b32;
 }
+// rt16b (bloqueador revisao): casar base/fbw/psm NAO basta p/
+// exato. Pagina fisica e &511: rect fora do ciclo canonico do
+// plano (col>=fbw ou row*fbw+col>=512) aliasa OUTRA celula do
+// epoch (ex.: xfer dsay=1664 fbw=10 CT32 rect {0,1664,64,1696}
+// = pagina 520&511=8 = celula epoch x512-576 y0-32; exato
+// subtraia so o rect longe do valid e a celula ficava stale).
+// Exato so dentro do ciclo sem alias: x em [0,fbw*64) e toda
+// pagina row*fbw+col < 512 (base wrap nao importa: (base+p)
+// &511 e bijecao p/ p em [0,512)). Fora disso o rect cai no
+// caminho nao-casado: celula inteira &511 nos dois planos.
+// T8/T4 (pagina 128 larga, stride fbw/2) nunca exato aqui.
+inline bool gpu_write_rect_in_alias_free_cycle(
+    const GpuWriteRect& wr, uint32_t fbw, uint32_t psm) {
+  const GpuRect& r = wr.rect;
+  if (r.empty() || r.x0 < 0 || r.y0 < 0) return false;
+  if (wr.psm == 0x13u || wr.psm == 0x14u || psm == 0x13u ||
+      psm == 0x14u)
+    return false;
+  const int64_t w = std::max<uint32_t>(1, fbw);
+  if (int64_t(r.x1) > w * 64) return false;
+  const int64_t ph = (psm == 0x02u || psm == 0x0Au ||
+                      psm == 0x32u || psm == 0x3Au) ? 64 : 32;
+  const int64_t row1 = int64_t(r.y1 - 1) / ph;
+  const int64_t col1 = int64_t(r.x1 - 1) >> 6;
+  return row1 * w + col1 < 512;
+}
+inline bool gpu_write_rect_exact_for_plane(const GpuWriteRect& wr,
+                                           uint32_t base,
+                                           uint32_t fbw,
+                                           uint32_t psm) {
+  return gpu_write_rect_matches_plane(wr, base, fbw, psm) &&
+         gpu_write_rect_in_alias_free_cycle(wr, fbw, psm);
+}
 
 // Paginas fisicas (&511) de um GpuWriteRect na geometria do
 // psm dele (T8 128x64/T4 128x128 stride fbw/2, CT16/Z16 64x64,
@@ -652,6 +685,10 @@ struct GpuResidentState {
   // pagina de escrita sem rect nunca some da lista por cruzar
   // pagina de rect de outra fonte (refuse_fine particiona por
   // fonte; barreira deriva do touch de fonte unica do core).
+  // rt16b: casado fora do ciclo sem alias (wrap &511) tambem
+  // e nao-casado (celula); exato so em
+  // gpu_write_rect_exact_for_plane. Vale p/ cpu-prim, refuse
+  // e xfer: todos funilam aqui via subtract_valid_all.
   // exact_px_out = px subtraidos pelo caminho exato.
   int64_t subtract_write_exact(
       const std::vector<std::pair<uint32_t, uint32_t>>& page_ranges,
@@ -678,13 +715,21 @@ struct GpuResidentState {
       const int32_t ph = (psm == 0x02u || psm == 0x0Au ||
                           psm == 0x32u || psm == 0x3Au) ? 64 : 32;
       // Celulas: escritas sem rect + rects que nao casam este
-      // plano (alias/outro epoch). Rect casado entra exato.
+      // plano OU casam fora do ciclo sem alias (rt16b: alias
+      // fisico &511 p/ outra celula do epoch). Rect exato entra
+      // pelo retangulo; as paginas dele ainda subtraem celula
+      // valid NAO-canonica (col>=fbw ou pagina>=512) que aliasa
+      // a mesma pagina fisica -- a canonica e a do proprio rect.
       bool cell[512];
       std::memcpy(cell, written, sizeof(cell));
+      bool alias_cell[512] = {};
       bool has_exact = false;
       for (size_t i = 0; i < n_rects; ++i) {
-        if (gpu_write_rect_matches_plane(rects[i], base, w, psm)) {
+        if (gpu_write_rect_exact_for_plane(rects[i], base, w,
+                                           psm)) {
           has_exact = true;
+          for (uint32_t pg : rect_pages[i])
+            alias_cell[pg & 511u] = true;
         } else {
           for (uint32_t pg : rect_pages[i]) cell[pg & 511u] = true;
         }
@@ -703,7 +748,11 @@ struct GpuResidentState {
           for (int32_t col = c0; col <= c1 && !pieces.empty(); ++col) {
             const uint32_t pg =
                 (base + uint32_t(row) * w + uint32_t(col)) & 511u;
-            if (!cell[pg]) continue;
+            const bool canonical =
+                uint32_t(col) < w &&
+                uint32_t(row) * w + uint32_t(col) < 512u;
+            if (!cell[pg] && (canonical || !alias_cell[pg]))
+              continue;
             gpu_rects_subtract(
                 pieces, GpuRect{col * 64, row * ph,
                                 (col + 1) * 64, (row + 1) * ph});
@@ -714,7 +763,8 @@ struct GpuResidentState {
       if (has_exact) {
         const int64_t before_exact = gpu_rects_area(valid);
         for (size_t i = 0; i < n_rects; ++i)
-          if (gpu_write_rect_matches_plane(rects[i], base, w, psm))
+          if (gpu_write_rect_exact_for_plane(rects[i], base, w,
+                                             psm))
             gpu_rects_subtract(valid, rects[i].rect);
         if (exact_px_out)
           *exact_px_out += before_exact - gpu_rects_area(valid);
