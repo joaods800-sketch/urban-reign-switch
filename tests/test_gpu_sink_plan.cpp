@@ -2223,6 +2223,97 @@ static void test_rt17_pure() {
   std::printf("rt17_pure: guillotine/invariante/heterogeneo OK\n");
 }
 
+static void test_rt18_pure() {
+  // Oraculo pixel a pixel: minus_list/coalesce exatos mesmo com
+  // have disjunto (fast-path) e fragmentacao diagonal.
+  uint32_t rng = 0x12345678u;
+  auto rnd = [&]() { rng = rng * 1664525u + 1013904223u;
+                     return int(rng >> 16); };
+  for (int trial = 0; trial < 300; ++trial) {
+    const GpuRect base{0, 0, 64, 48};
+    std::vector<GpuRect> have;
+    bool want[48][64];
+    for (int y = 0; y < 48; ++y)
+      for (int x = 0; x < 64; ++x) want[y][x] = true;
+    const int n = rnd() % 24;
+    for (int i = 0; i < n; ++i) {
+      const int x0 = rnd() % 80 - 8, y0 = rnd() % 64 - 8;
+      const GpuRect r{x0, y0, x0 + rnd() % 24, y0 + rnd() % 18};
+      have.push_back(r);
+      for (int y = std::max(0, r.y0); y < std::min(48, r.y1); ++y)
+        for (int x = std::max(0, r.x0); x < std::min(64, r.x1); ++x)
+          want[y][x] = false;
+    }
+    const auto rest = gpu_rect_minus_list(base, have);
+    const auto coal = gpu_rects_coalesce(rest);
+    bool got[48][64] = {}, gotc[48][64] = {};
+    for (const GpuRect& r : rest)
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) {
+          CHECK(x >= 0 && x < 64 && y >= 0 && y < 48);
+          CHECK(!got[y][x]);  // disjuntos
+          got[y][x] = true;
+        }
+    for (const GpuRect& r : coal)
+      for (int y = r.y0; y < r.y1; ++y)
+        for (int x = r.x0; x < r.x1; ++x) gotc[y][x] = true;
+    for (int y = 0; y < 48; ++y)
+      for (int x = 0; x < 64; ++x) {
+        CHECK(got[y][x] == want[y][x]);
+        CHECK(gotc[y][x] == want[y][x]);
+      }
+  }
+  // Atlas: vitima adjacente a free cria retangulo que cabe;
+  // protegido nunca e vitima; invariante live+free.
+  {
+    GpuTexAtlas at;
+    at.slots.clear();
+    at.slots.push_back(GpuTexAtlas::Slot{11, 0, 0, 256, 256, 1, true});
+    at.slots.push_back(GpuTexAtlas::Slot{0, 256, 0, 256, 256, 0, false});
+    at.slots.push_back(GpuTexAtlas::Slot{22, 512, 0, 256, 256, 2, true});
+    at.slots.push_back(GpuTexAtlas::Slot{44, 768, 0, 1280, 256, 3, true});
+    at.slots.push_back(GpuTexAtlas::Slot{55, 0, 256, 2048, 1792, 4, true});
+    // Pedido 512x256: free 256x256 + vizinho 11 (LRU mais velho
+    // e adjacente) cabe; 22 protegido nao pode cair.
+    auto* sl = at.alloc_evict_multi(33, 512, 256, {22, 44, 55});
+    CHECK(sl != nullptr && sl->key == 33);
+    CHECK(at.find(22) != nullptr);
+    CHECK(at.adj_victims >= 1);
+    int64_t total = 0;
+    for (const auto& s2 : at.slots) total += int64_t(s2.w) * s2.h;
+    CHECK(total == int64_t(2048) * 2048);
+  }
+  {
+    // rt18 flicker: alloc que falha NAO mata vitima (rank>0
+    // com budget finito + rollback transacional).
+    GpuTexAtlas at;
+    at.slots.clear();
+    at.slots.push_back(GpuTexAtlas::Slot{11, 0, 0, 512, 512, 1, true});
+    at.slots.push_back(GpuTexAtlas::Slot{22, 512, 0, 512, 512, 2, true});
+    at.slots.push_back(GpuTexAtlas::Slot{33, 1024, 0, 1024, 512, 3, true});
+    at.slots.push_back(GpuTexAtlas::Slot{44, 0, 512, 2048, 1536, 4, true});
+    const uint64_t ev0 = at.evictions;
+    // 512x512 so cabe evictando protegido 11/22; budget 4
+    // protegendo os dois: falha sem matar 33/44.
+    CHECK(at.alloc_evict_multi(55, 512, 512, {11, 22, 33, 44}, 4) ==
+          nullptr);
+    CHECK(at.find(11) && at.find(22) && at.find(33) &&
+          at.find(44));
+    CHECK(at.evictions == ev0);
+    int64_t total = 0;
+    for (const auto& s2 : at.slots) total += int64_t(s2.w) * s2.h;
+    CHECK(total == int64_t(2048) * 2048);
+    // Overlap par-a-par zero.
+    for (size_t i = 0; i < at.slots.size(); ++i)
+      for (size_t j = i + 1; j < at.slots.size(); ++j) {
+        const auto& a = at.slots[i]; const auto& b = at.slots[j];
+        CHECK(!(a.x < b.x + b.w && b.x < a.x + a.w &&
+                a.y < b.y + b.h && b.y < a.y + a.h));
+      }
+  }
+  std::printf("rt18_pure: minus/coalesce oraculo + atlas adj OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2260,6 +2351,7 @@ int main() {
   test_rt15_pure();
   test_rt16_pure();
   test_rt17_pure();
+  test_rt18_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

@@ -1882,3 +1882,37 @@ add_us, hist conta tris, check protegido do teste vazio).
 NRO entrega-jogo/urban-gpu-rt17.nro sha256
 44469e196fcd6f7e23a3f7882e86ea3cdc3f41bc3d7bcfa7a6815901dc01a7ba
 (90791992 B), NAO entregue ao Joao. Eden nao rodado.
+
+rt18 (24/12/2026, log rt17 q7yw present 33/250/251,
+direct229, clock1581/460/1600): janela GPU 270 presents
+135,0ms/p, direct74,4% (rt16b 143,2/77,8% -- gate >=15ms e
+direct>=78% NAO cumpridos; tex_up9,2/p<10 e unrepresented0
+cumpridos). Timers inclusivos: barrier56, add41, strips19
+ms/p; barrier_skip548/p, valid max668. Joao: textura
+piscando bugada. Causa atlas: multi-evict destrutivo
+queimava 4,03 vitimas/retry (evict9,3/p retry1,7/p com
+51% livre fragmentado) + retry sem protecao destruia WS.
+Pilha rt18: minus/subtract sem alocacao p/ disjunto,
+coalesce O(n log n) faixas, subtract skip por prefixo de
+paginas + coalesce valid>96, seed base+grown, barrier
+bitmap512+retorno cedo+guard lazy, hit amostra1/64, memo
+reverso/substitui/reusa foot, censo unordered_set,
+subrects saida cedo>32, atlas coalesce ordenacao + vitima
+adjacente rank0 + multi transacional rollback + retry
+protege prev_texes. Telemetria rt18=fast_skip/hit_sample/
+hash_words/adj_victim (hits nao comparavel rt17).
+Host sink_plan/classifier/gif rc0, ASan+UBSan rc0, oraculo
+rt18 minus/coalesce pixel + atlas rank>0 preserva vitimas.
+Revisao independente LIBERA teste controlado (oraculos
+proprios ASan; ressalva alloc_evict single sem adjacencia).
+Build: devkitpro backup, sync ur_novo, threaded-O3
+sink-O2, ar, relink libdeko3d, elf2nro HOMEBREW/NRO0,
+strings rt18=. NRO entrega-jogo/urban-gpu-rt18.nro sha256
+0e8b9b8f0029f396f49766cc783e55ae26bebb398c99d0ad684bca59366dd46c
+(90808376 B), NAO entregue. Eden nao rodado.
+Gate proximo log mesmo clock/cena, tela manda: flicker
+zero, evict/p<2 retry/p<0,2 tex_up/p<3, barrier/add/strips
+caindo vs 56/41/19, ms/p caindo, direct>=78%, HUD100%,
+barra segmentada, zero artefato. Se flicker persistir com
+evict~0: hipotese direct x scanout valid stale, A/B direct
+off.

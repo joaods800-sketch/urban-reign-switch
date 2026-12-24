@@ -1593,6 +1593,7 @@ struct GpuTexAtlasT {
   uint64_t splits = 0;
   uint64_t coalesces = 0, fail_protected = 0, fail_no_fit = 0;
   uint64_t multi_victims = 0, multi_max = 0, multi_calls = 0;
+  uint64_t adj_victims = 0;  // rt18: vitima adjacente a free
   Slot* find(uint64_t key) {
     if (key == 0) return nullptr;
     for (Slot& sl : slots)
@@ -1625,26 +1626,27 @@ struct GpuTexAtlasT {
     for (const Slot& f : rests) { slots.push_back(f); ++splits; }
   }
   void coalesce_free() {
-    bool merged = true;
-    while (merged) {
-      merged = false;
-      for (size_t i = 0; i < slots.size() && !merged; ++i) {
-        if (slots[i].key != 0) continue;
-        for (size_t j = i + 1; j < slots.size(); ++j) {
-          if (slots[j].key != 0) continue;
-          Slot& a = slots[i]; Slot& b = slots[j];
-          const bool side = a.y == b.y && a.h == b.h &&
-              (a.x + a.w == b.x || b.x + b.w == a.x);
-          const bool stack = a.x == b.x && a.w == b.w &&
-              (a.y + a.h == b.y || b.y + b.h == a.y);
-          if (!side && !stack) continue;
-          if (side) { a.x = std::min(a.x, b.x); a.w += b.w; }
-          else { a.y = std::min(a.y, b.y); a.h += b.h; }
-          slots.erase(slots.begin() + int(j));
-          ++coalesces; merged = true; break;
-        }
-      }
+    // rt18: O(n log n) via coalesce exato de faixas; a versao
+    // O(S^2) com restart+erase rodava por vitima do multi.
+    std::vector<GpuRect> free_rects;
+    size_t live_n = 0;
+    for (const Slot& sl : slots) {
+      if (sl.key != 0) ++live_n;
+      else free_rects.push_back(
+          GpuRect{sl.x, sl.y, sl.x + sl.w, sl.y + sl.h});
     }
+    if (free_rects.size() < 2) return;
+    std::vector<GpuRect> merged = gpu_rects_coalesce(free_rects);
+    if (merged.size() == free_rects.size()) return;
+    coalesces += free_rects.size() - merged.size();
+    std::vector<Slot> out;
+    out.reserve(live_n + merged.size());
+    for (const Slot& sl : slots)
+      if (sl.key != 0) out.push_back(sl);
+    for (const GpuRect& r : merged)
+      out.push_back(Slot{0, r.x0, r.y0, r.x1 - r.x0,
+                         r.y1 - r.y0, 0, false});
+    slots.swap(out);
   }
   Slot* alloc(uint64_t key, int w, int h) {
     if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
@@ -1707,6 +1709,14 @@ struct GpuTexAtlasT {
     if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
     if (Slot* sl = alloc_evict(key, w, h, protect)) return sl;
     ++multi_calls;
+    // rt18 transacional: falhar nao pode deixar vitimas mortas
+    // (q7yw: 4,03 vitimas/retry queimadas, textura viva caia e
+    // re-subia no present seguinte -- piscando). Snapshot
+    // barato (~60 slots); rollback restaura slots/contadores.
+    const std::vector<Slot> snap_slots = slots;
+    const uint64_t snap_ev = evictions, snap_mv = multi_victims;
+    const uint64_t snap_adj = adj_victims, snap_co = coalesces;
+    const uint64_t snap_sp = splits, snap_clock = clock;
     uint64_t victims = 0;
     for (;;) {
       coalesce_free();
@@ -1714,19 +1724,55 @@ struct GpuTexAtlasT {
         multi_max = std::max(multi_max, victims);
         return sl;
       }
+      // rt18: vitima adjacente a free rect primeiro (LRU entre
+      // as que, ao liberar, criam retangulo que CABE; depois
+      // adjacente qualquer; depois LRU global). LRU puro
+      // gastava o budget de 4 com slots isolados e forcava
+      // flush-retry (q7yw retry 1,7/p, evict 9,3/p).
       Slot* victim = nullptr;
+      int victim_rank = 3;
       for (Slot& sl : slots) {
         if (sl.key == 0 || sl.key == key) continue;
         bool prot = false;
         for (uint64_t k : protect) prot = prot || sl.key == k;
         if (prot) continue;
-        if (!victim || sl.last_use < victim->last_use) victim = &sl;
+        int rank = 2;
+        for (const Slot& f : slots) {
+          if (f.key != 0) continue;
+          const bool side = f.y == sl.y && f.h == sl.h &&
+              (f.x + f.w == sl.x || sl.x + sl.w == f.x);
+          const bool stack = f.x == sl.x && f.w == sl.w &&
+              (f.y + f.h == sl.y || sl.y + sl.h == f.y);
+          if (!side && !stack) continue;
+          const int mw = side ? f.w + sl.w : sl.w;
+          const int mh = stack ? f.h + sl.h : sl.h;
+          rank = std::min(rank, (mw >= w && mh >= h) ? 0 : 1);
+          if (rank == 0) break;
+        }
+        if (!victim || rank < victim_rank ||
+            (rank == victim_rank &&
+             sl.last_use < victim->last_use)) {
+          victim = &sl; victim_rank = rank;
+        }
       }
       if (!victim || victims >= victim_budget) break;
+      // rt18 flicker/thrash: com pend vivo (budget finito), so
+      // evicta vitima que cria retangulo que CABE. Evictar
+      // isolado queimava 4 vitimas, falhava, flush-retry --
+      // textura viva caia e re-subia no frame seguinte
+      // (piscando). Sem rank0: falha limpa, chamador flush+a
+      // e retry sem protecao preservando o resto.
+      if (victim_budget != ~0ull && victim_rank > 0) break;
+      if (victim_rank < 2) ++adj_victims;
       victim->key = 0; victim->uploaded = false;
       ++victims; ++multi_victims; ++evictions;
     }
     multi_max = std::max(multi_max, victims);
+    // Rollback: nenhuma vitima morre num alloc que falhou.
+    slots = snap_slots;
+    evictions = snap_ev; multi_victims = snap_mv;
+    adj_victims = snap_adj; coalesces = snap_co;
+    splits = snap_sp; clock = snap_clock;
     bool any_live = false;
     for (const Slot& sl : slots) any_live = any_live || sl.key != 0;
     if (!any_live) { reset(); return alloc(key, w, h); }

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <unordered_set>
 #include "gs/psm_sink.hpp"
 #include "gs/swizzle.hpp"
 #include "platform/deko3d_sink_shaders.hpp"
@@ -180,6 +181,9 @@ struct Deko3dSink::Impl {
   // usadas pelo pend; slot residente no atlas nao re-sobe.
   GpuTexAtlas atlas;
   std::vector<uint64_t> pend_texes;
+  // rt18: chaves do ultimo flush (present corrente); retry
+  // pos-flush protege estas antes de evictar sem protecao.
+  std::vector<uint64_t> prev_texes;
   // rt14: protecao de evict = SO pend_texes. A protecao dos 3
   // flushes recentes (rt11) protegia o working set inteiro
   // (43 chaves > 38 uploads/present no ssnl): alloc_evict
@@ -212,7 +216,7 @@ struct Deko3dSink::Impl {
     uint64_t last_use = 0;
   };
   std::vector<TexEntry> tex_cache;
-  std::vector<uint64_t> rt17_img_keys, rt17_img_clut_keys;
+  std::unordered_set<uint64_t> rt17_img_keys, rt17_img_clut_keys;
   size_t tex_cache_px = 0;  // soma pixels (teto de bytes rt14)
   uint64_t tex_clock = 0;
   uint64_t tex_cache_hits = 0;
@@ -931,7 +935,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt16_submit_us=%llu/%llu/%llu "
       "rt16_fbref=%llu/%llu/0x%llx/%lld,%lld,%lld,%lld/%lld,%lld,%lld,%lld "
       "rt17_us=%llu/%llu/%llu/%llu/%llu rt17_n=%llu/%llu "
-      "rt17_small=%llu/%llu/%llu/%llu rt17_img=%llu/%llu",
+      "rt17_small=%llu/%llu/%llu/%llu rt17_img=%llu/%llu "
+      "rt18=%llu/%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1108,7 +1113,11 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt17_small_hist[2],
       (unsigned long long)s.rt17_small_hist[3],
       (unsigned long long)s.rt17_img_distinct,
-      (unsigned long long)s.rt17_img_clut_distinct);
+      (unsigned long long)s.rt17_img_clut_distinct,
+      (unsigned long long)s.rt18_barrier_fast_skip,
+      (unsigned long long)s.rt18_hit_sample_n,
+      (unsigned long long)s.rt18_hash_words,
+      (unsigned long long)s.rt18_atlas_adj_victim);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1243,6 +1252,9 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                       std::min(rx1, int(std::ceil(mxx))),
                       std::min(ry1, int(std::ceil(mxy)))};
       gpu_rects_add(subrects, r, 64);
+      // rt18: >32 colapsa p/ regiao de qualquer forma; sair
+      // cedo evita O(tris x subrects) a toa (cap era decorativo).
+      if (subrects.size() > 32) break;
     }
     if (subrects.empty() || subrects.size() > 32 ||
         gpu_rects_area(subrects) >= region.area()) {
@@ -1294,8 +1306,9 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   // materializa SO os dirty rects que cruzam o footprint
   // (parcial, epoch segue residente) e aceita -- decode le a
   // VRAM ja mergeada nessas paginas, sem replay CPU.
+  std::vector<uint32_t> tex_foot;  // rt18: reuso no memo abaixo
   if (plan.texture.present) {
-    std::vector<uint32_t> foot;
+    std::vector<uint32_t>& foot = tex_foot;
     gpu_tex_footprint_page_list(plan.texture, foot);
     auto rects_hit = [&](const std::vector<GpuRect>& rects,
                          uint32_t base, uint32_t fbw, uint32_t psm) {
@@ -1437,21 +1450,44 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                                plan.zpsm, plan.frame_psm);
     }
   }
-  // Hit residente: subrects ja validos (epoch + pend). Hit nao
-  // paga seed/readback/fence.
-  bool hit = true;
-  if (seed_color || seed_depth) {
-    std::vector<GpuRect> eff_color = rt_[active_].color_valid_rects;
-    std::vector<GpuRect> eff_depth = rt_[active_].depth_valid_rects;
-    for (const Seg& sg : pend_segs)
-      for (const GpuRect& r : sg.subrects) {
-        gpu_rects_add(eff_color, r);
-        if (sg.depth_ensured) gpu_rects_add(eff_depth, r);
+  // Hit residente: telemetria pura (nao decide seed/flush).
+  // rt18: amostra 1/64 e sem copiar eff_color/eff_depth nem
+  // gpu_rects_add do pend por batch (q7yw add 41ms/p).
+  bool hit = false;
+  if ((seed_color || seed_depth) &&
+      (stats.batches_accepted & 63u) == 0) {
+    ++stats.rt18_hit_sample_n;
+    hit = true;
+    auto covered = [&](const std::vector<GpuRect>& valid,
+                       bool depth) {
+      for (const GpuRect& r : subrects) {
+        std::vector<GpuRect> rest = gpu_rect_minus_list(r, valid);
+        for (const Seg& sg : pend_segs) {
+          if (rest.empty()) break;
+          if (depth && !sg.depth_ensured) continue;
+          for (const GpuRect& pr : sg.subrects) {
+            std::vector<GpuRect> next;
+            for (const GpuRect& x : rest) {
+              if (!gpu_rects_overlap(x, pr)) {
+                next.push_back(x); continue;
+              }
+              const GpuRectStrips st = gpu_rect_minus(x, pr);
+              for (int i = 0; i < st.n; ++i) next.push_back(st.r[i]);
+            }
+            rest.swap(next);
+            if (rest.empty()) break;
+          }
+        }
+        if (!rest.empty()) return false;
       }
-    for (const GpuRect& r : subrects) {
-      if (seed_color && !gpu_rects_cover(eff_color, r)) hit = false;
-      if (seed_depth && !gpu_rects_cover(eff_depth, r)) hit = false;
-    }
+      return true;
+    };
+    if (seed_color &&
+        !covered(rt_[active_].color_valid_rects, false))
+      hit = false;
+    if (seed_depth &&
+        !covered(rt_[active_].depth_valid_rects, true))
+      hit = false;
   }
 
   // Caps do agregado: tris/segmentos (textura nao flush mais:
@@ -1462,14 +1498,19 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (plan.texture.present) {
     params_key = tex_key_of(plan, clut, vram.data(), false);
     bool memo_hit = false;
-    for (const TexKeyMemo& m : tex_key_memo)
-      if (m.params == params_key && memo_still_valid(m)) {
-        tkey = m.full; memo_hit = true; break;
+    // rt18: mais novo primeiro; miss substitui a entrada do
+    // mesmo params (antes acumulava duplicatas invalidadas e
+    // cada chamada varria todas x paginas do footprint).
+    for (auto it = tex_key_memo.rbegin();
+         it != tex_key_memo.rend(); ++it)
+      if (it->params == params_key && memo_still_valid(*it)) {
+        tkey = it->full; memo_hit = true; break;
       }
     if (memo_hit) {
       ++stats.tex_hash_skips;
     } else {
       ++stats.tex_hash_full;
+      stats.rt18_hash_words += uint64_t(tex_foot.size()) * 2048u;
       uint64_t h = params_key;
       h ^= gpu_tex_content_hash(vram.data(), plan.texture) +
            0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
@@ -1477,11 +1518,18 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       TexKeyMemo memo;
       memo.params = params_key; memo.full = tkey;
       memo.gen = vram_write_gen;
-      gpu_tex_footprint_page_list(plan.texture, memo.pages);
-      tex_key_memo.push_back(std::move(memo));
-      if (tex_key_memo.size() > 128)
-        tex_key_memo.erase(tex_key_memo.begin(),
-                           tex_key_memo.begin() + 64);
+      memo.pages = tex_foot;  // ja calculado p/ feedback
+      bool replaced = false;
+      for (TexKeyMemo& m : tex_key_memo)
+        if (m.params == params_key) {
+          m = memo; replaced = true; break;
+        }
+      if (!replaced) {
+        tex_key_memo.push_back(std::move(memo));
+        if (tex_key_memo.size() > 128)
+          tex_key_memo.erase(tex_key_memo.begin(),
+                             tex_key_memo.begin() + 64);
+      }
     }
   }
   if (plan.texture.present) {
@@ -1492,19 +1540,15 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     };
     mix17(tx.tex0.tbp0); mix17(tx.tex0.tbw); mix17(tx.tex0.psm);
     mix17(tx.tex0.tw); mix17(tx.tex0.th);
-    bool seen = false;
-    for (uint64_t k : rt17_img_keys) if (k == ik) { seen = true; break; }
-    if (!seen && rt17_img_keys.size() < 4096) {
-      rt17_img_keys.push_back(ik);
+    if (rt17_img_keys.size() < 4096) {
+      rt17_img_keys.insert(ik);
       stats.rt17_img_distinct = rt17_img_keys.size();
     }
     // Variante = imagem+params (crop/CLUT, sem conteudo):
     // params_key ja e tex_key_of(with_content=false).
     const uint64_t ck = ik ^ (params_key + 0x9E3779B97F4A7C15ull);
-    seen = false;
-    for (uint64_t k : rt17_img_clut_keys) if (k == ck) { seen = true; break; }
-    if (!seen && rt17_img_clut_keys.size() < 8192) {
-      rt17_img_clut_keys.push_back(ck);
+    if (rt17_img_clut_keys.size() < 8192) {
+      rt17_img_clut_keys.insert(ck);
       stats.rt17_img_clut_distinct = rt17_img_clut_keys.size();
     }
   }
@@ -1584,9 +1628,17 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         if (!pend_segs.empty() && !flush_aggregate())
           return GpuSinkRefusal::Dead;
         ++stats.rt15_flush_retry;
+        // rt18: retry protege o present corrente (prev) com
+        // budget/rank0; sem protecao so como ultimo recurso.
         slot = atlas.alloc_evict_multi(tkey,
                                        plan.texture.upload_w(),
-                                       plan.texture.upload_h(), {});
+                                       plan.texture.upload_h(),
+                                       prev_texes, 4);
+        if (!slot)
+          slot = atlas.alloc_evict_multi(tkey,
+                                         plan.texture.upload_w(),
+                                         plan.texture.upload_h(),
+                                         {});
       }
       stats.atlas_evictions = atlas.evictions;
       stats.rt11_atlas_split = atlas.splits;
@@ -1594,6 +1646,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       stats.rt14_atlas_fail_prot = atlas.fail_protected;
       stats.rt14_atlas_fail_nofit = atlas.fail_no_fit;
       stats.rt15_multi_victims = atlas.multi_victims;
+      stats.rt18_atlas_adj_victim = atlas.adj_victims;
       stats.rt15_multi_max = atlas.multi_max;
       if (!slot) {
         atlas.reset();
@@ -1860,18 +1913,41 @@ bool Deko3dSink::Impl::flush_aggregate() {
                         const std::vector<GpuRect>& valid0) {
     std::vector<GpuRect> strips;
     std::vector<GpuRect> valid = valid0;
+    if (valid.size() > 96) valid = gpu_rects_coalesce(valid);
+    // rt18: valid efetivo = base + grown (subrects dos segs
+    // anteriores), sem gpu_rects_add O(n^2) por subrect;
+    // minus_list pula have disjunto sem alocar. Mesmo conjunto
+    // exato e mesma ordem sequencial de seed.
+    std::vector<GpuRect> grown;
     GpuRect need{};
     for (const Seg& sg : segs) {
       if (color ? sg.seed_color : sg.seed_depth)
         for (const GpuRect& r : sg.subrects) {
           need = need.united(r);
+          std::vector<GpuRect> rest =
+              gpu_rect_minus_list(r, valid);
+          if (!grown.empty() && !rest.empty()) {
+            std::vector<GpuRect> next;
+            for (const GpuRect& st : rest)
+              for (const GpuRect& d :
+                   gpu_rect_minus_list(st, grown))
+                next.push_back(d);
+            rest.swap(next);
+          }
           // Strips disjuntas: soma <= area do RT (staging).
-          for (const GpuRect& st : gpu_rect_minus_list(r, valid))
+          for (const GpuRect& st : rest)
             for (const GpuRect& d : gpu_rect_minus_list(st, strips))
               strips.push_back(d);
+          if (strips.size() > 256)
+            strips = gpu_rects_coalesce(strips);
         }
       for (const GpuRect& r : sg.subrects)
-        if (color || sg.depth_ensured) gpu_rects_add(valid, r);
+        if (color || sg.depth_ensured) grown.push_back(r);
+      if (grown.size() > 128) {
+        valid.insert(valid.end(), grown.begin(), grown.end());
+        valid = gpu_rects_coalesce(valid);
+        grown.clear();
+      }
     }
     // rt10b: coalesce EXATO, sem fallback uniao (bloqueio
     // GPT: uniao(need)-uniao(valid) semeia gaps validos/dirty
@@ -2220,6 +2296,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
   pend_verts.clear();
   pend_segs.clear();
   pend_tris = 0;
+  prev_texes = pend_texes;
   pend_texes.clear();
   return true;
 }
@@ -2503,6 +2580,13 @@ bool Deko3dSink::Impl::epoch_dirty_overlaps(
   // rt11: ranges cruzando 511 partidos (pagina fisica &511).
   const std::vector<std::pair<uint32_t, uint32_t>> ranges =
       gpu_split_page_ranges(ranges_in);
+  // rt18: bitmap das paginas tocadas; hit vira O(paginas),
+  // nao O(paginas x ranges) com duplicatas (q7yw barrier
+  // 548 chamadas/present, maioria skip).
+  bool page_hit[512] = {};
+  for (const auto& rg : ranges)
+    for (uint32_t pg = rg.first; pg < rg.second && pg < 512u; ++pg)
+      page_hit[pg] = true;
   const GpuResidentState& rt = rt_[slot];
   if (!rt.key_valid) return false;
   // rt9: paginas EXATAS do dirty x intervalos tocados (o
@@ -2522,15 +2606,15 @@ bool Deko3dSink::Impl::epoch_dirty_overlaps(
         uint32_t((std::max(1, u.y1) - 1) / ph) * w +
         uint32_t((std::max(1, u.x1) - 1) >> 6) + 1;
     bool interval_hit = hi > 512u;  // wrap: sem pre-filtro
-    for (const auto& rg : ranges)
-      interval_hit = interval_hit || (lo < rg.second && rg.first < hi);
+    for (uint32_t pg = lo; pg < hi && pg < 512u && !interval_hit;
+         ++pg)
+      interval_hit = page_hit[pg];
     if (!interval_hit) return false;
     std::vector<uint32_t> pages;
     for (const GpuRect& r : rects)
       gpu_rect_pages(r, base, rt.fbw, psm, pages);
     for (uint32_t pg : pages)
-      for (const auto& rg : ranges)
-        if (pg >= rg.first && pg < rg.second) return true;
+      if (pg < 512u && page_hit[pg]) return true;
     return false;
   };
   if (hit(rt.dirty_rects, rt.fbp, rt.frame_psm) ||
@@ -2580,12 +2664,18 @@ bool Deko3dSink::Impl::materialize_partial_ordered(
   bool overlaps[2] = {false, false};
   for (int n = 0; n < epochs_; ++n)
     overlaps[n] = epoch_dirty_overlaps(order[n], ranges);
+  if (!overlaps[0] && !overlaps[1]) {
+    ++stats.rt18_barrier_fast_skip;
+    return !stats.dead;
+  }
   // Guard A-B-A: novo parcial + dirty cruzado -> velho FULL
   // antes (senao rect velho restante sobrescreve o merge
   // novo no materialize posterior). Vale p/ barreira fina,
-  // refuse_fine e feedback parcial.
+  // refuse_fine e feedback parcial. rt18: so monta as paginas
+  // dos dois epochs se o novo cruza (guard retorna false sem
+  // isso; antes avaliava os dois sorts sempre).
   const bool cross =
-      epochs_ > 1 &&
+      epochs_ > 1 && overlaps[1] &&
       gpu_partial_cross_guard(epoch_dirty_pages(order[0]),
                               epoch_dirty_pages(order[1]),
                               overlaps[1]);

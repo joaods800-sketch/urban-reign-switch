@@ -404,31 +404,50 @@ inline bool gpu_rects_add(std::vector<GpuRect>& rs, GpuRect r,
 }
 // Subtrai `cut` de cada retangulo (valid apos escrita CPU/xfer
 // nas paginas tocadas: epoch sobrevive, seed so do subtraido).
+// rt18 (log q7yw): barrier 56ms/p, ~555 barriers/p; a versao
+// antiga alocava `out` e reconstruia a lista mesmo com cut
+// disjunto de tudo. Sem overlap = sem alocacao/sem troca.
+inline bool gpu_rects_overlap(GpuRect a, GpuRect b) {
+  return !a.empty() && !b.empty() && a.x0 < b.x1 && b.x0 < a.x1 &&
+         a.y0 < b.y1 && b.y0 < a.y1;
+}
 inline void gpu_rects_subtract(std::vector<GpuRect>& rs, GpuRect cut) {
   if (cut.empty() || rs.empty()) return;
+  bool any = false;
+  for (const GpuRect& r : rs)
+    if (gpu_rects_overlap(r, cut)) { any = true; break; }
+  if (!any) return;
   std::vector<GpuRect> out;
   out.reserve(rs.size() + 4);
   for (const GpuRect& r : rs) {
-    // minus inline (gpu_rect_minus esta acima; lista p/ nao
-    // depender de ordem de declaracao de minus_list).
+    if (!gpu_rects_overlap(r, cut)) { out.push_back(r); continue; }
     const GpuRectStrips st = gpu_rect_minus(r, cut);
     for (int i = 0; i < st.n; ++i) out.push_back(st.r[i]);
   }
   rs.swap(out);
 }
 // Partes de `need` fora de todos os `have` (seed que falta).
+// rt18: have disjunto nao aloca next nem varre cur de novo
+// (seed_strips era 19ms/p com valid de ate 668 rects).
 inline std::vector<GpuRect> gpu_rect_minus_list(
     GpuRect need, const std::vector<GpuRect>& have) {
   std::vector<GpuRect> cur;
   if (!need.empty()) cur.push_back(need);
+  std::vector<GpuRect> next;
   for (const GpuRect& h : have) {
-    std::vector<GpuRect> next;
+    if (cur.empty()) break;
+    bool any = false;
+    for (const GpuRect& r : cur)
+      if (gpu_rects_overlap(r, h)) { any = true; break; }
+    if (!any) continue;
+    next.clear();
+    next.reserve(cur.size() + 3);
     for (const GpuRect& r : cur) {
+      if (!gpu_rects_overlap(r, h)) { next.push_back(r); continue; }
       const GpuRectStrips st = gpu_rect_minus(r, h);
       for (int i = 0; i < st.n; ++i) next.push_back(st.r[i]);
     }
     cur.swap(next);
-    if (cur.empty()) break;
   }
   // rt10b (bloqueio GPT): NUNCA colapsa p/ uniao. Uniao de
   // strips fragmentadas inclui gaps validos/dirty: seed da
@@ -442,11 +461,51 @@ inline std::vector<GpuRect> gpu_rect_minus_list(
 // rt10: coalesce EXATO (vizinhos alinhados adjacentes/sobrepostos
 // viram um rect; conjunto de pixels identico, sem gap). Usado
 // p/ teto de comandos de seed/direct sem mudar semantica.
+// rt18: ordena e funde faixas alinhadas em 2 passadas
+// O(n log n); a versao via gpu_rects_add era O(n^2) com erase
+// por merge (strips ate 434 no q7yw). So funde mesma faixa
+// y0/y1 (depois x0/x1) com overlap/toque: uniao == soma, o
+// conjunto de pixels nao muda (oraculo rt18).
 inline std::vector<GpuRect> gpu_rects_coalesce(
     std::vector<GpuRect> rs) {
-  std::vector<GpuRect> out;
-  for (const GpuRect& r : rs) gpu_rects_add(out, r);
-  return out;
+  rs.erase(std::remove_if(rs.begin(), rs.end(),
+                          [](const GpuRect& r) { return r.empty(); }),
+           rs.end());
+  if (rs.size() < 2) return rs;
+  auto merge_pass = [](std::vector<GpuRect>& v, bool horizontal) {
+    std::sort(v.begin(), v.end(),
+              [horizontal](const GpuRect& a, const GpuRect& b) {
+                if (horizontal) {
+                  if (a.y0 != b.y0) return a.y0 < b.y0;
+                  if (a.y1 != b.y1) return a.y1 < b.y1;
+                  return a.x0 < b.x0;
+                }
+                if (a.x0 != b.x0) return a.x0 < b.x0;
+                if (a.x1 != b.x1) return a.x1 < b.x1;
+                return a.y0 < b.y0;
+              });
+    std::vector<GpuRect> out;
+    out.reserve(v.size());
+    for (const GpuRect& r : v) {
+      if (!out.empty()) {
+        GpuRect& e = out.back();
+        const bool same_band = horizontal
+            ? (e.y0 == r.y0 && e.y1 == r.y1 && r.x0 <= e.x1)
+            : (e.x0 == r.x0 && e.x1 == r.x1 && r.y0 <= e.y1);
+        if (same_band) {
+          if (horizontal) e.x1 = std::max(e.x1, r.x1);
+          else e.y1 = std::max(e.y1, r.y1);
+          continue;
+        }
+      }
+      out.push_back(r);
+    }
+    v.swap(out);
+  };
+  merge_pass(rs, true);
+  merge_pass(rs, false);
+  merge_pass(rs, true);
+  return rs;
 }
 inline bool gpu_rects_cover(const std::vector<GpuRect>& have,
                             GpuRect need) {
@@ -734,6 +793,26 @@ struct GpuResidentState {
           for (uint32_t pg : rect_pages[i]) cell[pg & 511u] = true;
         }
       }
+      // rt18: prefixo de paginas escritas p/ pular rect valid
+      // cujo intervalo de paginas nao cruza escrita (barrier
+      // q7yw: 548 skips/p pagavam varredura celula a celula).
+      // Intervalo e superconjunto (gaps de stride inclusos):
+      // pular so quando nem o superconjunto cruza -- seguro.
+      int cell_prefix[513] = {};
+      int alias_prefix[513] = {};
+      for (int i = 0; i < 512; ++i) {
+        cell_prefix[i + 1] = cell_prefix[i] + (cell[i] ? 1 : 0);
+        alias_prefix[i + 1] =
+            alias_prefix[i] + (alias_cell[i] ? 1 : 0);
+      }
+      auto pages_hit = [&](const int* prefix, uint32_t lo,
+                           uint32_t hi) {
+        if (hi <= lo) return false;
+        if (hi - lo >= 512u) return prefix[512] > 0;
+        const uint32_t a = lo & 511u, b = a + (hi - lo);
+        if (b <= 512u) return prefix[b] - prefix[a] > 0;
+        return prefix[512] - prefix[a] + prefix[b - 512u] > 0;
+      };
       const int64_t before = gpu_rects_area(valid);
       std::vector<GpuRect> out;
       out.reserve(valid.size() + 4);
@@ -743,6 +822,23 @@ struct GpuResidentState {
         const int32_t c1 = (std::max(1, r.x1) - 1) >> 6;
         const int32_t r0 = std::max(0, r.y0) / ph;
         const int32_t r1 = (std::max(1, r.y1) - 1) / ph;
+        const uint32_t plo =
+            base + uint32_t(std::max(0, r0)) * w +
+            uint32_t(std::max(0, c0));
+        const uint32_t phi =
+            base + uint32_t(std::max(0, r1)) * w +
+            uint32_t(std::max(0, c1)) + 1u;
+        const bool canonical_rect =
+            c0 >= 0 && uint32_t(c1) < w &&
+            base + uint32_t(std::max(0, r1)) * w +
+                    uint32_t(c1) <
+                512u;
+        if (!pages_hit(cell_prefix, plo, phi) &&
+            (canonical_rect ||
+             !pages_hit(alias_prefix, plo, phi))) {
+          out.push_back(r);
+          continue;
+        }
         std::vector<GpuRect> pieces{r};
         for (int32_t row = r0; row <= r1 && !pieces.empty(); ++row)
           for (int32_t col = c0; col <= c1 && !pieces.empty(); ++col) {
@@ -769,6 +865,10 @@ struct GpuResidentState {
         if (exact_px_out)
           *exact_px_out += before_exact - gpu_rects_area(valid);
       }
+      // rt18: subtract fragmenta valid (q7yw max 668); coalesce
+      // exato quando a lista cresce, p/ barrier/seed seguintes
+      // nao pagarem O(n^2) sobre fragmentos alinhados.
+      if (valid.size() > 96) valid = gpu_rects_coalesce(valid);
       px += before - gpu_rects_area(valid);
       if (valid.empty()) approx = false;
     };

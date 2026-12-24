@@ -10,7 +10,26 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt17 NAO entregue; rt16b testada log rhv4)
+## Estado em 24/12/2026 (snapshot rt18 NAO entregue; rt17 testada log q7yw)
+
+- **rt18 (snapshot 9cd9af1 local, NAO entregue)**:
+  log q7yw rt17 33/250/251 direct229 clock1581/460/1600;
+  janela 270 presents 135,0ms/p direct74,4%, tex_up9,2/p,
+  unrepresented0, mas barrier56/add41/strips19 ms/p e
+  textura piscando (Joao). Causa atlas: multi-evict
+  destrutivo 4,03 vitimas/retry, evict9,3/p retry1,7/p com
+  51% livre fragmentado. Delta: algebra rects sem alocacao
+  p/ disjunto, coalesce O(n log n), subtract skip prefixo
+  paginas, seed base+grown, barrier bitmap+retorno cedo+
+  guard lazy, hit amostra1/64, memo sem duplicata, atlas
+  vitima adjacente rank0 + multi transacional rollback +
+  retry protege present corrente, telemetria rt18.
+  Host/ASan rc0, revisao independente LIBERA teste
+  controlado. NRO fora do repo sha256
+  0e8b9b8f0029f396f49766cc783e55ae26bebb398c99d0ad684bca59366dd46c
+  (90808376 B). Gate: flicker zero, evict/p<2, retry/p<0,2,
+  tex_up/p<3, barrier/add/strips caindo, direct>=78%,
+  HUD100%, zero artefato, tela manda.
 
 - **rt17 (este snapshot be7eb01 local, NAO entregue)**:
   log rhv4 rt16b 33/250/251 direct 166; janela 180 presents

@@ -180,6 +180,13 @@ struct Deko3dSinkStats {
   // (imagem+CLUT) vistas na sessao -- decide cache-por-imagem
   // vs paleta-no-shader sem chute.
   uint64_t rt17_img_distinct = 0, rt17_img_clut_distinct = 0;
+  // rt18 (log q7yw): algebra de rects/barrier sem alocacao
+  // redundante, memo sem duplicata, atlas vitima adjacente.
+  // hit_sample_n: resident_hits virou amostra 1/64 (telemetria
+  // pura fora do caminho quente); hash_words = palavras do
+  // content-hash (footprint*2048) p/ atribuir o add restante.
+  uint64_t rt18_barrier_fast_skip = 0, rt18_hit_sample_n = 0;
+  uint64_t rt18_hash_words = 0, rt18_atlas_adj_victim = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
