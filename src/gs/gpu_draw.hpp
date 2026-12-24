@@ -36,6 +36,7 @@
 #include <array>
 #include <cstdint>
 #include <algorithm>
+#include <utility>
 #include <vector>
 #include "gs/raster.hpp"
 
@@ -111,10 +112,48 @@ struct GpuBatchState {
   Scissor scissor{0, 0, 0, 0};
 };
 
+// Estado por prim dentro do batch (segmento): campos que mudam
+// quase toda prim no combate (log qhgu rt4: flush_state=514235
+// p/ 701284 divertidos, batch ~1,3 prim -> refuse_small=515682
+// e replay de 672297 prims) mas que o sink aplica como uniform/
+// estado por draw. CLAMP (regiao do atlas por objeto), ALPHA
+// identidade, TEST/atest, Z test/write/func, scissor e tfx/tcc
+// viajam por prim; o batch so quebra em tier/FB/Z/textura/CLUT/
+// texa/iip (state_key do classifier). Sink agrupa prims
+// consecutivas de mesmo segmento num draw; replay CPU restaura
+// o segmento de cada prim (bit-identico).
+struct GpuSegState {
+  uint64_t clamp_reg = 0, alpha_reg = 0, test_reg = 0, tex1_reg = 0;
+  uint32_t fogcol = 0;
+  Scissor scissor{0, 0, 0, 0};
+  bool abe = false, fge = false;
+  bool atest = false;
+  uint32_t atest_func = 1, atest_ref = 0;
+  bool ztest = false, zwrite = false;
+  uint32_t zfunc = 1;
+  uint32_t tex_tfx = 0;
+  bool tex_tcc = true;
+  bool operator==(const GpuSegState& o) const {
+    return clamp_reg == o.clamp_reg && alpha_reg == o.alpha_reg &&
+           test_reg == o.test_reg && tex1_reg == o.tex1_reg &&
+           fogcol == o.fogcol && scissor.x0 == o.scissor.x0 &&
+           scissor.y0 == o.scissor.y0 && scissor.x1 == o.scissor.x1 &&
+           scissor.y1 == o.scissor.y1 && abe == o.abe &&
+           fge == o.fge && atest == o.atest &&
+           atest_func == o.atest_func && atest_ref == o.atest_ref &&
+           ztest == o.ztest && zwrite == o.zwrite &&
+           zfunc == o.zfunc && tex_tfx == o.tex_tfx &&
+           tex_tcc == o.tex_tcc;
+  }
+  bool operator!=(const GpuSegState& o) const { return !(*this == o); }
+};
+
 // Batch = prims consecutivas elegiveis de mesmo state_key (um so
 // tier/kind por batch: a chave inclui o tier). Nome historico
 // GpuTriBatch mantido (sink deko3d consome); sprites do T2 vao em
-// `sprites`, tris T1/T3 em `tris`.
+// `sprites`, tris T1/T3 em `tris`. tri_segs/sprite_segs sao
+// paralelos a tris/sprites (vazio = batch legado, estado unico
+// em st).
 struct GpuTriBatch {
   uint64_t state_key = 0;
   GpuBatchState st;
@@ -127,10 +166,12 @@ struct GpuTriBatch {
   int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;  // uniao bbox clipado
   std::vector<std::array<GpuVertex, 3>> tris;
   std::vector<GpuSprite> sprites;
+  std::vector<GpuSegState> tri_segs, sprite_segs;
   size_t prims() const { return tris.size() + sprites.size(); }
   bool empty() const { return tris.empty() && sprites.empty(); }
   void clear() {
     tris.clear(); sprites.clear();
+    tri_segs.clear(); sprite_segs.clear();
     bx0 = by0 = bx1 = by1 = 0;
     st = GpuBatchState{};
   }
@@ -406,6 +447,22 @@ struct GpuDrawSink {
   // vazio). false = materializacao falhou e trabalho aceito foi
   // perdido (contado no sink; nao ha replay possivel).
   virtual bool barrier(GpuFlushReason /*reason*/) { return true; }
+  // Barreira com paginas tocadas pela prim CPU/xfer seguinte
+  // (FB/Z bbox + footprint amostrado, paginas de 2048 palavras):
+  // se disjuntas das paginas do epoch residente, o sink NAO
+  // materializa (readback zero no combate; RT segue residente).
+  // Hint consumido pela proxima barrier/submit_reason real.
+  virtual void set_barrier_touch(
+      const std::vector<std::pair<uint32_t, uint32_t>>& /*ranges*/) {}
+  // Present direto RT->swapchain: prepara (flush agregado,
+  // cobertura, fence) e devolve a view opaca (DkImageView no
+  // sink deko3d) em view_out. false = fallback materialize+
+  // scanout CPU. Nao materializa nem limpa dirty/epoch.
+  virtual bool direct_present_prepare(uint32_t /*fbp*/,
+                                      uint32_t /*fbw*/, int /*w*/,
+                                      int /*h*/, void* /*view_out*/) {
+    return false;
+  }
   // Telemetria GS-GPU-SINK (0 = sem linha; sink deko3d implementa).
   virtual int format_stats(char*, int) const { return 0; }
 };

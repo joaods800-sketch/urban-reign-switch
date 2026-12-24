@@ -190,6 +190,17 @@ struct GsStats {
   uint64_t gpu_tier_no_sink[kGpuTierCount]={};
   uint64_t gpu_tier_replay[kGpuTierCount]={};
   uint64_t gpu_strict_tris=0;  // elegivel em strict golden: nao desvia
+  uint64_t gpu_const_sprite_cpu=0;  // sprite const: const_fill CPU (bqtd)
+  // P0 encaminhamento (GPT RT4): contadores SEMPRE ligados quando
+  // algum tier esta ON, independente do survey (survey OFF no
+  // log bqtd zerava family/eligible e nao provava o caminho
+  // classifier->batch->submit do texturizado). Custo: poucos
+  // incrementos sobre o classify que ja roda p/ desviar.
+  uint64_t gpu_family_prims[kGpuFamilyCount]={};
+  uint64_t gpu_eligible_tier[kGpuTierCount]={};
+  uint64_t gpu_reject_prims[kGpuRejectBits]={};
+  uint64_t gpu_submit_tier[kGpuTierCount]={};       // batches aceitos
+  uint64_t gpu_submit_tier_prims[kGpuTierCount]={};
   uint64_t gpu_flush[kGpuFlushReasons]={};
 };
 
@@ -307,12 +318,44 @@ class GsCore {
     gpu_sink_ = sink;
   }
   bool gpu_sink_present() const { return gpu_sink_ != nullptr; }
+  GpuDrawSink* gpu_sink() const { return gpu_sink_; }
+  bool pending_copy_valid() const { return pending_valid_; }
   // Survey marco2 ligado por padrao (coleta p/ ranking); desligar
   // apos decidir familia. Com survey off e flag GPU off, classify
   // nem roda (custo zero); com flag on, classifica sem contar.
   void set_gpu_survey_enabled(bool e) { gpu_survey_enabled_ = e; }
   bool gpu_survey_enabled() const { return gpu_survey_enabled_; }
   void flush_gpu_batch(GpuFlushReason reason);  // barreira de ordem
+  // Flush com paginas tocadas pela prim CPU/xfer seguinte:
+  // sink residente pula materialize se disjunto do epoch.
+  void flush_gpu_batch_touch(
+      GpuFlushReason reason,
+      const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+    if (gpu_sink_) gpu_sink_->set_barrier_touch(ranges);
+    flush_gpu_batch(reason);
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> cpu_prim_touch(int nv) {
+    const int c = ctx();
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    int32_t bx0, by0, bx1, by1;
+    prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
+    const uint32_t fbw = std::max<uint32_t>(1, fbw_[c]);
+    auto bbox_pages = [&](uint32_t base) {
+      const int32_t x0 = std::max(0, bx0), y0 = std::max(0, by0);
+      const int32_t x1 = std::max(x0 + 1, bx1), y1 = std::max(y0 + 1, by1);
+      out.emplace_back(base + uint32_t(y0 >> 5) * fbw + uint32_t(x0 >> 6),
+                       base + uint32_t((y1 - 1) >> 5) * fbw +
+                           uint32_t((x1 - 1) >> 6) + 1);
+    };
+    bbox_pages(fbp_[c]);
+    bbox_pages(zbp_[c]);
+    if ((prim_ >> 4) & 1u) {  // footprint amostrado (leitura)
+      const uint32_t lo = tex0_[c].tbp0 / 32u;
+      const uint32_t rows = (tex0_[c].height() + 31u) / 32u;
+      out.emplace_back(lo, lo + std::max<uint32_t>(1, tex0_[c].tbw) * rows + 1);
+    }
+    return out;
+  }
   void set_pal_slots(int n) { pal_slots_ = n < 1 ? 1 : n > 64 ? 64 : n; }
   bool sprite_fast_enabled() const { return sprite_fast_enabled_; }
 
@@ -822,7 +865,17 @@ class GsCore {
   }
 
   void xfer_begin(uint32_t dir) {
-    flush_gpu_batch(GpuFlushReason::Xfer);  // ordem: tris GPU antes
+    {  // paginas src/dst do xfer: disjunto do epoch = sem readback
+      const uint32_t sbp = static_cast<uint32_t>(bb_ & 0x3FFFu);
+      const uint32_t sbw = std::max<uint32_t>(1u, static_cast<uint32_t>((bb_ >> 16) & 0x3Fu));
+      const uint32_t dbp = static_cast<uint32_t>((bb_ >> 32) & 0x3FFFu);
+      const uint32_t dbw = std::max<uint32_t>(1u, static_cast<uint32_t>((bb_ >> 48) & 0x3Fu));
+      const uint32_t rrh = static_cast<uint32_t>((trxreg_ >> 32) & 0xFFFu);
+      const uint32_t rows = (rrh + 31u) / 32u + 1u;
+      flush_gpu_batch_touch(GpuFlushReason::Xfer,
+                            {{sbp / 32u, sbp / 32u + sbw * rows},
+                             {dbp / 32u, dbp / 32u + dbw * rows}});
+    }
     st_.survey.barrier();
     flush_pending_copy();  // xfer le/escreve VRAM
     ++work_seq_;
@@ -1305,6 +1358,10 @@ class GsCore {
       d = gpu_classify(s);
     }
     if (gpu_survey_enabled_) st_.survey.note(s, d);
+    ++st_.gpu_family_prims[int(d.family)];
+    if (d.eligible) ++st_.gpu_eligible_tier[d.tier];
+    for (uint32_t r = d.reject; r; r &= r - 1)
+      ++st_.gpu_reject_prims[__builtin_ctz(r)];
     return d;
   }
   // Captura o estado completo no batch novo (draw + replay CPU).
@@ -1337,7 +1394,9 @@ class GsCore {
     st.tex_csa = tex0_[c].csa; st.tex_cld = tex0_[c].cld;
     st.clamp_reg = clamp_[c]; st.tex1_reg = tex1_[c];
     st.texa_ta0 = texa_.ta0; st.texa_ta1 = texa_.ta1; st.texa_aem = texa_.aem;
-    if (st.tme && (st.tex_psm == sw::PSMT4 || st.tex_psm == sw::PSMT8)) {
+    if (st.tme && (st.tex_psm == sw::PSMT4 || st.tex_psm == sw::PSMT8 ||
+                   st.tex_psm == sw::PSMT8H || st.tex_psm == sw::PSMT4HL ||
+                   st.tex_psm == sw::PSMT4HH)) {
       st.clut_present = true;
       std::memcpy(st.clut, clut_[c].e, sizeof(st.clut));
     }
@@ -1357,6 +1416,23 @@ class GsCore {
       gpu_batch_.by1 = std::max(gpu_batch_.by1, y1);
     }
   }
+  // Segmento por prim (GpuSegState): estado que o sink troca
+  // por draw sem quebrar o batch (clamp do atlas etc, log qhgu).
+  GpuSegState gpu_seg_capture(const GpuDecision& dec) const {
+    const int c = ctx();
+    GpuSegState g;
+    g.clamp_reg = clamp_[c]; g.alpha_reg = alpha_[c];
+    g.test_reg = test_[c]; g.tex1_reg = tex1_[c];
+    g.fogcol = fogcol_; g.scissor = scissor(c);
+    g.abe = ((prim_ >> 6) & 1u) != 0;
+    g.fge = ((prim_ >> 5) & 1u) != 0;
+    const AlphaTestConfig at = decode_alpha_test(test_[c]);
+    g.atest = at.enabled;
+    g.atest_func = uint32_t(at.func); g.atest_ref = at.ref;
+    g.ztest = dec.ztest; g.zwrite = dec.zwrite; g.zfunc = dec.zfunc;
+    g.tex_tfx = tex0_[c].tfx; g.tex_tcc = tex0_[c].tcc;
+    return g;
+  }
   // Portao comum da diversao: elegivel + flag do tier + sink +
   // fora do strict golden (golden pula FGE/textura: desviar
   // mudaria o CRC D1195719). Recusa sempre contada por tier.
@@ -1373,7 +1449,10 @@ class GsCore {
       ++st_.gpu_tier_no_sink[dec.tier];
       return false;
     }
-    if (!gpu_batch_.empty() && gpu_batch_.state_key != dec.state_key)
+    if (!gpu_batch_.empty() &&
+        (gpu_batch_.state_key != dec.state_key || dec.feedback))
+      // Feedback: batch novo p/ o sink decidir footprint x dirty
+      // sem arrastar prims limpas p/ um replay possivel.
       flush_gpu_batch(GpuFlushReason::StateChange);
     if (gpu_batch_.empty()) gpu_batch_capture(dec);
     return true;
@@ -1382,6 +1461,7 @@ class GsCore {
   bool gpu_try_divert(const Vertex& a, const Vertex& b, const Vertex& d) {
     if (!gpu_divert_gate(tri_decision_)) return false;
     gpu_batch_union_bbox(3);
+    gpu_batch_.tri_segs.push_back(gpu_seg_capture(tri_decision_));
     gpu_batch_.tris.push_back(
         {gpu_vertex_uv(a, vq_[0].u16, vq_[0].v16, vq_[0].fog),
          gpu_vertex_uv(b, vq_[1].u16, vq_[1].v16, vq_[1].fog),
@@ -1397,6 +1477,16 @@ class GsCore {
   // antes (invariante pending x batch nunca coexistem) e faz a
   // contabilidade de prim (prims/note_prim/work_seq) se desviar.
   bool gpu_try_divert_sprite(const GpuDecision& dec) {
+    // Sprite const (sem TME) nunca desvia (log bqtd rt3): as
+    // tiras 64x448 de clear eram o unico desvio e a GPU pagou
+    // seed+readback+merge fullscreen cor+depth por batch
+    // (~50ms/materialize, hits=0) pelo que o const_fill CPU
+    // faz por pagina em bandas. Contado; chamador segue CPU e
+    // o flush CpuPrim materializa o diferido antes (ordem).
+    if (dec.family == GpuFamily::SpriteConst) {
+      if (dec.eligible && !gpu_replaying_) ++st_.gpu_const_sprite_cpu;
+      return false;
+    }
     if (!gpu_divert_gate(dec)) return false;
     const int c = ctx();
     gpu_batch_union_bbox(2);
@@ -1406,6 +1496,7 @@ class GsCore {
                      vq_[i].z};
       sp.v[i] = gpu_vertex_uv(v, vq_[i].u16, vq_[i].v16, vq_[i].fog);
     }
+    gpu_batch_.sprite_segs.push_back(gpu_seg_capture(dec));
     gpu_batch_.sprites.push_back(sp);
     ++st_.gpu_diverted_tris;
     ++st_.gpu_tier_diverted[dec.tier];
@@ -1488,7 +1579,7 @@ class GsCore {
       }
     }
     if (gpu_try_divert(a, b, d)) return;  // batch GPU T1/T3 (flag)
-    flush_gpu_batch(GpuFlushReason::CpuPrim);  // ordem vs batch pendente
+    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(3));
     const uint64_t tri_w0 = st_.pipe.writes;
     emit_with_pipe(c, [&](auto& pipe) {
       if ((prim_ >> 4) & 1u) {
@@ -1942,7 +2033,7 @@ class GsCore {
 
   void draw_point() {
     survey_note(1);
-    flush_gpu_batch(GpuFlushReason::CpuPrim);
+    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(1));
     flush_pending_copy();
     ++work_seq_;
     if (!supported()) return;
@@ -1955,7 +2046,7 @@ class GsCore {
 
   void draw_line() {
     survey_note(2);
-    flush_gpu_batch(GpuFlushReason::CpuPrim);
+    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(2));
     flush_pending_copy();
     ++work_seq_;
     if (!supported()) return;
@@ -2171,7 +2262,7 @@ class GsCore {
         return;
       }
     }
-    flush_gpu_batch(GpuFlushReason::CpuPrim);
+    flush_gpu_batch_touch(GpuFlushReason::CpuPrim, cpu_prim_touch(2));
     int rx0, ry0, rx1, ry1;
     const int64_t dpx = executing_deferred_ ? -1
         : defer_qualify(rx0, ry0, rx1, ry1);
@@ -3484,6 +3575,10 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
   if (ok) {
     ++st_.gpu_submit_calls;
     st_.gpu_submit_tris += gpu_batch_.tris.size();
+    if (tier >= 1 && tier < kGpuTierCount) {
+      ++st_.gpu_submit_tier[tier];
+      st_.gpu_submit_tier_prims[tier] += gpu_batch_.prims();
+    }
   } else {
     // Fallback explicito: replay CPU bit-identico do batch inteiro
     // com o estado capturado (sink recusou/ausente). Nunca descarta
@@ -3535,7 +3630,23 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
     // a CLUT do batch nao pode reusar slot da CLUT vigente, nem o
     // slot inserido no replay pode valer p/ a CLUT restaurada.
     ++clut_content_gen_[c];
+    size_t tri_i = 0;
     for (const auto& t : gpu_batch_.tris) {
+      if (tri_i < gpu_batch_.tri_segs.size()) {
+        const GpuSegState& g = gpu_batch_.tri_segs[tri_i];
+        clamp_[c] = g.clamp_reg; alpha_[c] = g.alpha_reg;
+        test_[c] = g.test_reg; tex1_[c] = g.tex1_reg;
+        fogcol_ = g.fogcol;
+        sx0_[c] = g.scissor.x0; sx1_[c] = g.scissor.x1 - 1;
+        sy0_[c] = g.scissor.y0; sy1_[c] = g.scissor.y1 - 1;
+        zte_[c] = g.ztest; zmsk_[c] = !g.zwrite;
+        ztst_[c] = static_cast<uint8_t>(g.zfunc & 3u);
+        tex0_[c].tfx = static_cast<uint8_t>(g.tex_tfx);
+        tex0_[c].tcc = g.tex_tcc;
+        prim_ = (prim_ & ~((1u << 5) | (1u << 6))) |
+                (g.fge ? (1u << 5) : 0u) | (g.abe ? (1u << 6) : 0u);
+      }
+      ++tri_i;
       Vertex vs[3];
       for (int i = 0; i < 3; ++i) {
         vs[i] = gpu_vertex_back(t[i]);
@@ -3546,10 +3657,26 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
         if (bs.tme)
           draw_textured_tri(pipe, c, vs[0], vs[1], vs[2], bs.iip);
         else
-          fill_triangle(pipe, vs[0], vs[1], vs[2], bs.scissor);
+          fill_triangle(pipe, vs[0], vs[1], vs[2], scissor(c));
       });
     }
+    size_t spr_i = 0;
     for (const auto& sp : gpu_batch_.sprites) {
+      if (spr_i < gpu_batch_.sprite_segs.size()) {
+        const GpuSegState& g = gpu_batch_.sprite_segs[spr_i];
+        clamp_[c] = g.clamp_reg; alpha_[c] = g.alpha_reg;
+        test_[c] = g.test_reg; tex1_[c] = g.tex1_reg;
+        fogcol_ = g.fogcol;
+        sx0_[c] = g.scissor.x0; sx1_[c] = g.scissor.x1 - 1;
+        sy0_[c] = g.scissor.y0; sy1_[c] = g.scissor.y1 - 1;
+        zte_[c] = g.ztest; zmsk_[c] = !g.zwrite;
+        ztst_[c] = static_cast<uint8_t>(g.zfunc & 3u);
+        tex0_[c].tfx = static_cast<uint8_t>(g.tex_tfx);
+        tex0_[c].tcc = g.tex_tcc;
+        prim_ = (prim_ & ~((1u << 5) | (1u << 6))) |
+                (g.fge ? (1u << 5) : 0u) | (g.abe ? (1u << 6) : 0u);
+      }
+      ++spr_i;
       for (int i = 0; i < 2; ++i) {
         const Vertex v = gpu_vertex_back(sp.v[i]);
         vq_[i] = QVertex{sp.v[i].fx, sp.v[i].fy, v.c, sp.v[i].z,

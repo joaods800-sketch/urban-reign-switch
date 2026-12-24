@@ -269,7 +269,10 @@ static void test_tier_gate() {
   // Blend real recusa contado; clamp region DENTRO da textura
   // (64x64) aceita com MIN/MAX no plano (log 02rt: era a recusa
   // dominante, REGION_REPEAT de atlas); fora recusa ClampMode.
-  b.st.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
+  b.st.alpha_reg = alpha_reg(0, 1, 0, 1, 0);  // blend real dual
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
+  CHECK(p.abe);
+  b.st.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // C=DstAlpha: fora
   CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::BlendReal);
   b.st.alpha_reg = 0xa;
   // WMS=3 REGION_REPEAT mascara MINU=15 origem MAXU=16;
@@ -316,15 +319,46 @@ static void test_tier_gate() {
 }
 
 void test_ports_tricks() {
-  // Limiar: fullscreen 2 tris passa; sprite pequeno fica CPU;
-  // muitos tris em bbox media passa.
+  // Limiar (log bqtd rt3): area grande sozinha nao passa --
+  // merge+seed por px custa mais que o raster CPU e o epoch
+  // nao sobrevive a barreira (hits=0). So batch com muitos
+  // tris por seed/merge; sprite const nunca (const_fill CPU).
   GpuDrawPlan p;
+  p.tier = 3;
   p.tris.resize(2);
-  CHECK(gpu_plan_worth_gpu(p, 640 * 448));
+  CHECK(!gpu_plan_worth_gpu(p, 640 * 448));
   CHECK(!gpu_plan_worth_gpu(p, 64 * 64));
   p.tris.resize(64);
   CHECK(gpu_plan_worth_gpu(p, 128 * 128));
   CHECK(!gpu_plan_worth_gpu(p, 32 * 32));
+  // Recalibracao rt5: batch denso vale, area grande c/ 16 tris vale.
+  p.tris.resize(256);
+  CHECK(gpu_plan_worth_gpu(p, 32 * 32));
+  p.tris.resize(16);
+  CHECK(gpu_plan_worth_gpu(p, 256 * 256));
+  CHECK(!gpu_plan_worth_gpu(p, 128 * 128));
+  // Tiras const do clear: 20 tris fullscreen, tier2 sem textura.
+  p.tier = 2;
+  p.tris.resize(20);
+  CHECK(!gpu_plan_worth_gpu(p, 640 * 448));
+  p.tris.resize(128);  // nem com muitos tris: const e CPU
+  CHECK(!gpu_plan_worth_gpu(p, 640 * 448));
+  p.texture.present = true;  // texop com batch grande pode
+  CHECK(gpu_plan_worth_gpu(p, 640 * 448));
+  // FB/Z alias com zwrite recusa (merge depth clobbera cor);
+  // sem zwrite nao ha merge de depth e passa.
+  p = GpuDrawPlan{};
+  p.tier = 2; p.fbp = 210; p.fbw = 10; p.zbp = 210; p.zpsm = 0x31;
+  p.bx0 = 0; p.by0 = 0; p.bx1 = 640; p.by1 = 448;
+  p.ztest = true; p.zwrite = true; p.zfunc = 1;
+  p.tris.resize(2);
+  CHECK(gpu_plan_validate(p) == GpuSinkRefusal::FbZAlias);
+  p.zwrite = false;
+  CHECK(gpu_plan_validate(p) == GpuSinkRefusal::None);
+  p.zwrite = true; p.zbp = 0;  // paginas disjuntas: passa
+  CHECK(gpu_plan_validate(p) == GpuSinkRefusal::None);
+  p.zbp = 210 + 10 * 16;  // encosta sem cruzar: passa
+  CHECK(gpu_plan_validate(p) == GpuSinkRefusal::None);
   // Full-cover quad: seed de cor/depth pulavel sem blend/atest.
   p = GpuDrawPlan{};
   gpu_sprite_quad(p, 0, 0, 640, 448, 0, 0, 0, 0, 0x80000000u, 0);
@@ -493,6 +527,20 @@ int main() {
   test_clamp_wrap_axis();
   test_rect_lists();
   test_ports_tricks();
+  {  // Hash de conteudo da textura: estavel, muda com a fonte.
+    std::vector<uint32_t> mem(kVramWords, 0x12345678u);
+    GpuTextureUpload t;
+    t.present = true; t.tex0.tbp0 = 310 * 32; t.tex0.tbw = 2;
+    t.tex0.psm = 0x14; t.tex0.tw = 7; t.tex0.th = 7;
+    const uint64_t h0 = gpu_tex_content_hash(mem.data(), t);
+    CHECK(gpu_tex_content_hash(mem.data(), t) == h0);
+    mem[(310u * 32u * 64u) & (kVramWords - 1u)] ^= 1u;
+    CHECK(gpu_tex_content_hash(mem.data(), t) != h0);
+    uint32_t lo, hi;
+    gpu_tex_footprint_pages(t, lo, hi);
+    CHECK(lo == 310u && hi > lo);
+    std::printf("tex_content_hash: estavel/muda com fonte OK\n");
+  }
   test_resident_rt();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");

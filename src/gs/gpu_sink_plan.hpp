@@ -98,6 +98,47 @@ inline std::vector<uint32_t> gpu_decode_texture(const Vram& vram,
   return out;
 }
 
+// Hash de conteudo da fonte da textura na VRAM (palavras do
+// footprint de paginas do decode inteiro). Chave do cache de
+// decode/upload do sink: barreira CpuPrim/Xfer nao limpa mais o
+// cache -- se o conteudo nao mudou, o decode cacheado e o
+// mesmo texel que a CPU amostaria; se mudou, o hash muda e
+// redecodifica. Log qhgu: cache limpo a cada barreira/replay
+// dava tex_hit=0 e upload de 4MB (atlas 1024x1024) em cada um
+// dos 255 submits. Footprint pode incluir palavra de vizinho
+// (stride de pagina): falso miss, nunca hit velho.
+inline uint64_t gpu_tex_content_hash(const uint32_t* vram_words,
+                                     const GpuTextureUpload& t) {
+  uint32_t page_w = 64, page_h = 32, stride = std::max<uint32_t>(1, t.tex0.tbw);
+  if (t.tex0.psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
+  else if (t.tex0.psm == sw::PSMT4) { page_w = 128; page_h = 128; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
+  else if (t.tex0.psm == sw::PSMCT16 || t.tex0.psm == sw::PSMCT16S) page_h = 64;
+  const uint32_t cols = (uint32_t(t.width()) + page_w - 1) / page_w;
+  const uint32_t rows = (uint32_t(t.height()) + page_h - 1) / page_h;
+  const uint32_t span = ((rows - 1) * stride + cols) * 2048u;
+  const uint32_t base = uint32_t(t.tex0.tbp0) * 64u;
+  uint64_t h = 1469598103934665603ull;
+  for (uint32_t i = 0; i < span; ++i) {
+    h ^= vram_words[(base + i) & (kVramWords - 1u)];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+// Paginas VRAM (2048 palavras) do footprint de decode da
+// textura: [lo,hi) conservador (stride de pagina incluso).
+inline void gpu_tex_footprint_pages(const GpuTextureUpload& t,
+                                    uint32_t& lo, uint32_t& hi) {
+  uint32_t page_w = 64, page_h = 32, stride = std::max<uint32_t>(1, t.tex0.tbw);
+  if (t.tex0.psm == sw::PSMT8) { page_w = 128; page_h = 64; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
+  else if (t.tex0.psm == sw::PSMT4) { page_w = 128; page_h = 128; stride = std::max<uint32_t>(1, t.tex0.tbw >> 1); }
+  else if (t.tex0.psm == sw::PSMCT16 || t.tex0.psm == sw::PSMCT16S) page_h = 64;
+  const uint32_t cols = (uint32_t(t.width()) + page_w - 1) / page_w;
+  const uint32_t rows = (uint32_t(t.height()) + page_h - 1) / page_h;
+  lo = uint32_t(t.tex0.tbp0) / 32u;
+  hi = lo + (rows - 1) * stride + cols;
+}
+
 // Wrap de um eixo UV: MESMA formula do WrapAxis/wrap_coord do
 // core CPU (gs_core.hpp) e do shader do sink (gs_sink_fsh*.glsl).
 // v em texels inteiros (floor do UV interpolado), size=1<<TW/TH.
@@ -139,6 +180,10 @@ struct GpuDrawPlan {
   Scissor scissor{0, 0, 0, 0};
   int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;  // bbox clipado [x0,x1)
   std::vector<std::array<GpuPlanVertex, 3>> tris;
+  // Segmento por tri (paralelo a tris; vazio = estado unico do
+  // plano, caminho legado submit_plan). Sink agrupa runs de
+  // mesmo segmento num draw com uniform proprio (clamp etc).
+  std::vector<GpuSegState> tri_segs;
   GpuTextureUpload texture{};
   // Blend GS (PRIM.ABE + ALPHA + COLCLAMP + PABE).
   bool abe = false;
@@ -361,6 +406,10 @@ enum class GpuSinkRefusal : uint8_t {
   BlendReal,       // ABE nao-identidade num tier (classificador barra)
   SmallBatch,      // batch pequeno: seed/readback/fence custam mais
                    // que o raster CPU (truque ports: limiar)
+  Feedback,        // footprint da textura cruza dirty do RT ou
+                   // bbox do batch: decode snapshot != amostra CPU
+  FbZAlias,        // FB e Z nas mesmas paginas com zwrite: merge de
+                   // depth sobrescreveria o merge de cor (log bqtd)
   Count
 };
 inline constexpr int kGpuSinkRefusals = int(GpuSinkRefusal::Count);
@@ -387,6 +436,8 @@ inline const char* gpu_sink_refusal_name(GpuSinkRefusal r) {
     case GpuSinkRefusal::SpriteAlign: return "sprite_align";
     case GpuSinkRefusal::BlendReal: return "blend_real";
     case GpuSinkRefusal::SmallBatch: return "small_batch";
+    case GpuSinkRefusal::Feedback: return "feedback";
+    case GpuSinkRefusal::FbZAlias: return "fb_z_alias";
     default: return "?";
   }
 }
@@ -405,23 +456,41 @@ inline bool gpu_plan_depth_needed(const GpuDrawPlan& p) {
 // invalidacao do core quando CPU prim/xfer escreve a VRAM -- sem
 // epoch provado, RT velho viraria segunda autoridade. Minimo
 // seguro agora, sem mudar semantica:
-// 1) Batch pequeno nem vai pra GPU: seed+readback da bbox +
-//    submit + fence sincrono custam mais que o raster CPU de
-//    poucos kpx. Recusa SmallBatch contada -> replay CPU.
-//    Fullscreen (524k px, 2 tris) e batch de combate (bbox
-//    grande / muitos tris) passam; sprite pequeno fica CPU.
+// 1) So desvia o que a CPU faz caro E em batch que amortiza.
+//    Log bqtd (rt3, present=300): o unico desvio era sprite
+//    const (tiras 64x448 de clear, 5474 prims/551 submits ~20
+//    tris) -- familia que a CPU ja resolve com const_fill por
+//    pagina em bandas (quase gratis) e que na GPU pagou seed
+//    1,22GB + readback 1,23GB + merge pixel-a-pixel swizzle
+//    27,4s (~50ms/materialize, hits=0, mat=inval=551: barreira
+//    xfer/cpuprim invalida o epoch a cada batch, residency
+//    nunca amortiza). Present piorou 50/75/100 -> 50/150/251.
+//    Merge ~87ns/px + seed ~16ns/px > raster CPU medido
+//    (tri direto ~52ns/px, sprite ~26ns/px): area grande NAO
+//    salva o ratio, so batch com muitos tris por seed/merge
+//    (continuacao residente hit/dirty, no sink) tem ganho
+//    plausivel. Sprite const (T2 sem textura) nunca desvia:
+//    const_fill CPU e o caminho provado (core nem captura).
+//    Recusa SmallBatch contada -> replay CPU.
 // 2) Quad unico cobrindo a regiao inteira, sem blend e sem
 //    atest-discard: todo pixel da regiao e escrito pelo draw,
 //    seed de cor e lixo -- pula seed (clear fullscreen do xull
 //    era exatamente isso). Depth idem se ALWAYS+escrita ou
 //    depth irrelevante. Readback/merge continua (VRAM unica).
-inline constexpr int64_t kGpuMinRegionPx = 32768;
 inline constexpr int64_t kGpuMinRegionPxManyTris = 8192;
 inline constexpr size_t kGpuManyTris = 64;
+// Recalibracao log qhgu (rt4): com segmento por prim o batch
+// nao quebra mais em clamp/alpha/test (era ~1,3 prim/batch,
+// refuse_small=515682) e o epoch/cache sobrevivem entre
+// batches -- seed/merge amortizam na residencia e o custo que
+// a GPU evita e o setup+raster CPU por tri. Batch denso de
+// tris pequenos (combate) vale mesmo com area util menor;
+// area grande com poucos tris segue fora (merge/px > raster).
 inline bool gpu_plan_worth_gpu(const GpuDrawPlan& p, int64_t region_px) {
-  if (region_px >= kGpuMinRegionPx) return true;
-  return region_px >= kGpuMinRegionPxManyTris &&
-         p.tris.size() >= kGpuManyTris;
+  if (p.tier == 2 && !p.texture.present) return false;  // const: CPU
+  const size_t n = p.tris.size();
+  return (region_px >= kGpuMinRegionPxManyTris && n >= 32) ||
+         (region_px >= 32768 && n >= 16) || n >= 256;
 }
 
 // Quad = 2 tris cujos 6 vertices sao os 4 cantos da regiao
@@ -470,6 +539,28 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
     if (p.zpsm != 0x31u) return GpuSinkRefusal::Z32;
     if (p.zfunc < 1 || p.zfunc > 3) return GpuSinkRefusal::ZFunc;
   }
+  // FB/Z alias com zwrite (log bqtd: tiras de clear fbp==zbp):
+  // seed le as mesmas palavras como cor e depth, e o merge de
+  // depth (depois do de cor) sobrescreve a cor com o Z nas
+  // paginas que os dois merges tocam -- retangulo preto +
+  // geometria seguinte rejeitada/translucida. Paginas tocadas
+  // = bbox do plano (merge so nela); bases disjuntas nessa
+  // bbox passam (layout real fbp0/zbp210). CPU pipe/const_fill
+  // tratam alias por pixel; sink recusa contado e replaya.
+  // Sem zwrite nao ha merge de depth e nao colide.
+  if (p.zwrite) {
+    const int32_t cx0 = std::max<int32_t>(0, p.bx0) >> 6;
+    const int32_t cx1 = (p.bx1 - 1) >> 6;
+    const int32_t cy0 = std::max<int32_t>(0, p.by0) >> 5;
+    const int32_t cy1 = (p.by1 - 1) >> 5;
+    const uint32_t fbw = std::max<uint32_t>(1, p.fbw);
+    const uint32_t off = uint32_t(cy0) * fbw + uint32_t(cx0);
+    const uint32_t span =
+        uint32_t(cy1 - cy0) * fbw + uint32_t(cx1 - cx0) + 1u;
+    if (p.fbp + off < p.zbp + off + span &&
+        p.zbp + off < p.fbp + off + span)
+      return GpuSinkRefusal::FbZAlias;
+  }
   if (p.abe) {
     if (p.pabe) return GpuSinkRefusal::BlendPabe;
     if (!p.colclamp) return GpuSinkRefusal::BlendWrap;
@@ -501,26 +592,63 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
   if (st.tier != 2 && !b.sprites.empty()) return GpuSinkRefusal::TierGate;
   if (st.tier == 1 && (st.tme || st.abe || st.atest || st.fge))
     return GpuSinkRefusal::TierGate;
-  // Blend: tiers so aceitam ABE ausente ou identidade (A==B,D=Src).
-  const bool blend_identity =
-      st.abe && (st.alpha_reg & 3u) == ((st.alpha_reg >> 2) & 3u) &&
-      ((st.alpha_reg >> 6) & 3u) == 0u &&
-      (st.alpha_reg & 3u) <= 2u && ((st.alpha_reg >> 4) & 3u) <= 2u;
-  if (st.abe && !blend_identity) return GpuSinkRefusal::BlendReal;
-  if (st.abe && (st.pabe || !st.colclamp)) return GpuSinkRefusal::BlendReal;
-  // Atest: so off ou fail=Keep (discard). Outro fail = recusa.
-  if (st.atest) {
-    const uint32_t afail = uint32_t((st.test_reg >> 12) & 3u);
-    if (afail != 0) return GpuSinkRefusal::Atest;
+  // Segmentos por prim (batch legado sem segs = estado unico).
+  // Blend/atest/clamp validados POR SEGMENTO: batch segmentado
+  // mistura clamp/alpha/test sem quebrar (log qhgu).
+  auto seg_of_st = [&]() {
+    GpuSegState g;
+    g.clamp_reg = st.clamp_reg; g.alpha_reg = st.alpha_reg;
+    g.test_reg = st.test_reg; g.tex1_reg = st.tex1_reg;
+    g.fogcol = st.fogcol; g.scissor = st.scissor;
+    g.abe = st.abe; g.fge = st.fge;
+    g.atest = st.atest; g.atest_func = st.atest_func;
+    g.atest_ref = st.atest_ref;
+    g.ztest = b.ztest; g.zwrite = b.zwrite; g.zfunc = b.zfunc;
+    g.tex_tfx = st.tex_tfx; g.tex_tcc = st.tex_tcc;
+    return g;
+  };
+  const std::vector<GpuSegState>& prim_segs =
+      st.tier == 2 ? b.sprite_segs : b.tri_segs;
+  const size_t n_prims = st.tier == 2 ? b.sprites.size() : b.tris.size();
+  std::vector<GpuSegState> segs;
+  segs.reserve(n_prims);
+  for (size_t i = 0; i < n_prims; ++i)
+    segs.push_back(i < prim_segs.size() ? prim_segs[i] : seg_of_st());
+  for (const GpuSegState& g : segs) {
+    // Blend: tiers so aceitam ABE ausente ou identidade (A==B,D=Src).
+    const bool blend_identity =
+        g.abe && (g.alpha_reg & 3u) == ((g.alpha_reg >> 2) & 3u) &&
+        ((g.alpha_reg >> 6) & 3u) == 0u &&
+        (g.alpha_reg & 3u) <= 2u && ((g.alpha_reg >> 4) & 3u) <= 2u;
+    if (g.abe && !blend_identity &&
+        (st.tier != 3 || !gpu_blend_state(g.alpha_reg).supported))
+      return GpuSinkRefusal::BlendReal;  // T3 dual-source +-1LSB
+    if (g.abe && (st.pabe || !st.colclamp))
+      return GpuSinkRefusal::BlendReal;
+    // Atest: so off ou fail=Keep (discard). Outro fail = recusa.
+    if (g.atest && ((g.test_reg >> 12) & 3u) != 0)
+      return GpuSinkRefusal::Atest;
+    if (g.zfunc < 1 || g.zfunc > 3) return GpuSinkRefusal::ZFunc;
+    if (st.tme && g.tex_tfx > 1) return GpuSinkRefusal::TierGate;
+  }
+  if (!segs.empty() && segs[0].atest) {
     p.atest_keep = true;
-    p.atest_func = st.atest_func & 7u;
-    p.atest_ref = st.atest_ref & 0xFFu;
+    p.atest_func = segs[0].atest_func & 7u;
+    p.atest_ref = segs[0].atest_ref & 0xFFu;
   }
   p.fbp = b.fbp; p.fbw = b.fbw; p.zbp = b.zbp; p.zpsm = b.zpsm;
-  p.ztest = b.ztest; p.zwrite = b.zwrite; p.zfunc = b.zfunc;
+  p.ztest = false; p.zwrite = false; p.zfunc = b.zfunc;
+  for (const GpuSegState& g : segs) {
+    p.ztest |= g.ztest; p.zwrite |= g.zwrite;
+  }
   p.scissor = b.scissor;
   p.bx0 = b.bx0; p.by0 = b.by0; p.bx1 = b.bx1; p.by1 = b.by1;
   p.abe = false;  // identidade/ausente: desenha Src exato
+  for (const GpuSegState& g : segs)
+    if (g.abe && !((g.alpha_reg & 3u) == ((g.alpha_reg >> 2) & 3u) &&
+                   ((g.alpha_reg >> 6) & 3u) == 0u)) {
+      p.abe = true; p.alpha_reg = g.alpha_reg;
+    }
   p.fog_enable = false;  // core ignora FGE; sink idem (pixel igual)
   p.fogcol = st.fogcol;
   if (st.tme) {
@@ -531,19 +659,23 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
     // Mode 2/3 agora desenha: shader aplica gpu_wrap_axis com
     // MIN/MAX do CLAMP, identico ao WrapAxis da CPU.
     GpuTextureUpload clamp_tmp;
-    gpu_clamp_decode(st.clamp_reg, clamp_tmp);
-    if (!gpu_clamp_axis_ok(clamp_tmp.wrap_u, clamp_tmp.clamp_min_u,
-                           clamp_tmp.clamp_max_u,
-                           1 << int(st.tex_tw & 15u)) ||
-        !gpu_clamp_axis_ok(clamp_tmp.wrap_v, clamp_tmp.clamp_min_v,
-                           clamp_tmp.clamp_max_v,
-                           1 << int(st.tex_th & 15u)))
-      return GpuSinkRefusal::ClampMode;
-    if (st.tier == 3 && st.tex_psm != 0x13u && st.tex_psm != 0x14u)
-      return GpuSinkRefusal::TierGate;  // T3: so T8/T4 indexado
+    for (const GpuSegState& g : segs) {
+      gpu_clamp_decode(g.clamp_reg, clamp_tmp);
+      if (!gpu_clamp_axis_ok(clamp_tmp.wrap_u, clamp_tmp.clamp_min_u,
+                             clamp_tmp.clamp_max_u,
+                             1 << int(st.tex_tw & 15u)) ||
+          !gpu_clamp_axis_ok(clamp_tmp.wrap_v, clamp_tmp.clamp_min_v,
+                             clamp_tmp.clamp_max_v,
+                             1 << int(st.tex_th & 15u)))
+        return GpuSinkRefusal::ClampMode;
+    }
+    gpu_clamp_decode(segs.empty() ? st.clamp_reg : segs[0].clamp_reg,
+                     clamp_tmp);
+    if (st.tier == 3 && st.tex_psm >= 0x30u)
+      return GpuSinkRefusal::TierGate;  // T3: formato decodificavel
     if (st.tier == 2 && st.tex_psm != 0x00u)
       return GpuSinkRefusal::TierGate;  // T2 texop: so CT32 (HUD fora)
-    if (st.tex_tfx > 1) return GpuSinkRefusal::TierGate;  // HIGHLIGHT fora
+    // tfx HIGHLIGHT recusado por segmento acima.
     GpuTextureUpload& t = p.texture;
     t.present = true;
     t.tex0.tbp0 = uint16_t(st.tex_tbp0);
@@ -565,13 +697,17 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
     if (st.clut_present) {
       p.clut_present = true;
       for (int i = 0; i < 512; ++i) p.clut[i] = st.clut[i];
-    } else if (st.tex_psm == 0x13u || st.tex_psm == 0x14u) {
+    } else if (st.tex_psm == 0x13u || st.tex_psm == 0x14u ||
+               st.tex_psm == 0x1Bu || st.tex_psm == 0x24u ||
+               st.tex_psm == 0x2Cu) {
       return GpuSinkRefusal::TexPsm;  // indexado sem snapshot CLUT
     }
   }
   if (st.tier == 2) {
     // Sprite -> quad de cobertura CPU exata.
+    size_t spr_i = 0;
     for (const auto& sp : b.sprites) {
+      const GpuSegState& sg = segs[spr_i++];
       const int32_t ax = sp.v[0].fx, bx = sp.v[1].fx;
       const int32_t ay = sp.v[0].fy, by = sp.v[1].fy;
       const int32_t x0 = std::min(ax, bx), x1 = std::max(ax, bx);
@@ -615,11 +751,14 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
                              sp.v[1].z, u0, v1, 255};
       p.tris.push_back({qa, qb, qc});
       p.tris.push_back({qa, qc, qd});
+      p.tri_segs.push_back(sg);
+      p.tri_segs.push_back(sg);
     }
     if (p.tris.empty()) return GpuSinkRefusal::Empty;
     return gpu_plan_validate(p);
   }
   p.tris.reserve(b.tris.size());
+  p.tri_segs = segs;
   for (const auto& t : b.tris) {
     std::array<GpuPlanVertex, 3> tri;
     for (int i = 0; i < 3; ++i)

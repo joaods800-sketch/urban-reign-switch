@@ -918,3 +918,124 @@ provou boot; prova é o Switch do Victor.
   hits>0, mat<<batches, tex_dec/tex_up baixos vs batches,
   seed/readback por tri despenca, dead=0, barra/HUD intactos,
   present mesmo clock vs 50/75/100.
+
+## urban-gpu-rt4: const fora, alias, P0 FWD, Texture First (23/12/2026)
+- Log bqtd (rt3): present 50/150/251 (rt2 50/75/100), retangulo
+  preto direita + personagem translucido, fps caiu. present=300:
+  diverted=5474 prims TODOS T2 sprite const (tiras 64x448 clear),
+  div_tier=0/5474/0, submits=551 tris=10948 (~20/batch), strips=
+  1094 (subrects colapsam p/ regiao: soma==area), seed 1,22GB +
+  readback 1,23GB, merge_us=27,4s (~50ms/materialize), seed_us=
+  4,7s, hits=0 mat=inval=551 epoch_seed=547, tex_kb=0, refuse_*=0,
+  flush_xfer=472 flush_cpuprim=52, clock cpu1581/gpu460, tfeed41s.
+- Causa fps provada: desvio roubava exatamente a familia que a
+  CPU ja faz barata (const_fill por pagina em bandas; const_fill=
+  0 no log porque desvio vem antes) e pagava seed+readback+merge
+  fullscreen cor+depth pixel-a-pixel swizzle por batch. Merge
+  ~87ns/px + seed ~16ns/px > raster CPU (tri ~52, sprite ~26
+  ns/px): area grande nao salva ratio; epoch nunca sobrevive a
+  barreira xfer/cpuprim (hits=0), residency nao amortiza.
+- Causa artefato (construcao): tiras de clear fbp==zbp com
+  zwrite (seed 2 retangulos fullscreen = cor+depth). Merge de
+  depth depois do de cor nas mesmas paginas sobrescreve cor com
+  Z: preto onde Z=0 e geometria seguinte rejeitada/translucida.
+  CPU pipe/const_fill tratam alias por pagina/pixel; sink nao
+  tinha guarda. Recusa FbZAlias contada (paginas da bbox do
+  plano; layout real fbp0/zbp210 passa), replay CPU.
+- Correcao (1bfd11d): sprite const nunca desvia (core nem
+  captura, contador const_cpu; worth tier2 sem textura=false de
+  defesa), worth_gpu so batch >=64 tris e >=8192px uteis (area
+  sozinha fora; continuacao hit/dirty residente segue), alias
+  acima. HUD software, fallback replay, watchdog intactos.
+- P0 encaminhamento (GPT): survey OFF zerava family/eligible no
+  log e nao provava classifier->batch->submit do texturizado.
+  Contadores sempre ligados com tier ON (family/eligible/reject/
+  submit por tier) + linha GS-FWD. Host: T3 eligible32=
+  diverted32=submit_prims32, T2 texop5, const4 CPU. T3 zero no
+  present=300 do bqtd era cena (tri_tme=11484, pre-combate;
+  stats so present300) e rt2 ja tinha diverted T3=571351: nao
+  era quebra de encaminhamento, era falta de contador.
+- P1 Texture First (GPT): texturizado nunca executou no Switch
+  (tex_kb=0 rt2/rt3). Gate stage4 upload textura+fence, depois
+  bind+quad amostrado+readback verificado, no bringup isolado
+  (retorno 3 so com textura; falha=2 tiers OFF) e no init do
+  sink nos recursos reais. Nunca bind textura recusada/perdida
+  (cache sumiu = kill contado, nao amostra tex_image velha);
+  LRU pin textura pendente e ja subida (fence/epoch); troca de
+  chave de epoch limpa cache de textura (merge pode ter escrito
+  a regiao do decode inteiro, feedback amostrado nao cobre).
+- Gemini timeline: readback/fence fora do caminho quente pelo
+  corte de desvio (const+worth); materialize segue so em
+  barreira real, epoch mantido em Materialize; telemetria
+  wait_n/mat_us/epoch no GS-GPU-SINK, refuse_alias, const_cpu.
+- Prova: test_gif rc0 golden D1195719, test_gpu_classifier rc0
+  (equivalencia pixel CPU/modelo/replay/sem-sink, P0 acima),
+  test_gpu_sink_plan rc0 (worth/const/alias novos), compilados
+  -O1 host. Sync ur_novo diff vazio, threaded -O3 + sink -O2
+  Switch (devkitpro backup), ar 74 sem duplicata dos trocados,
+  relink manual libdeko3d (nao debug), elf2nro --nacp, NRO0,
+  strings GS-FWD/const_cpu/refuse_alias/stage4a/stage4b/wait_n/
+  mat_us no ELF.
+- Build entrega-jogo/urban-gpu-rt4.nro sha256 6dad13e4
+  (90722360 B). NAO entregue, aguardando revisao IA.
+- Gate log esperado: stage4a/stage4b ok antes de tiers ON;
+  GS-FWD fam_sprconst>0 const_cpu~=fam_sprconst div_tier T2 so
+  texop, elig_tier3/div_tier3/submit_tier3 provam caminho T3 ou
+  rej_* nomeia o bloqueio; refuse_alias conta clear alias;
+  seed/readback/merge por present despencam vs bqtd, hits/mat
+  e wait_n/mat_us mostram timeline; present mesmo clock volta
+  p/ faixa CPU 50/75/100 ou melhor, sem retangulo preto.
+
+## urban-gpu-rt5 salto: segmento + cobertura + residente + direct (23/12/2026)
+- Log qhgu (rt4): present 50/75/150, elig_tier3=927279,
+  div=701284, submit_tier3=444 prims=28987, replay=672297,
+  flush_state=514235 (batch ~1,3 prim: clamp_reg do atlas e
+  afins na state_key quebravam quase toda prim), refuse_small=
+  515682, sink submits=255 tris=28798 tex_kb=1044480 (4MB x255,
+  tex_hit=0: barreira/replay limpava cache+epoch), seed 22MB
+  readback 23MB. rej_texfmt=603921 rej_feedback=530226
+  rej_blendeq=333279; rej_state/fpsm/z ~389k = sprite tex HUD
+  (software, intocado).
+- 1 Cobertura: GpuSegState por prim (clamp/alpha/test/atest/z/
+  scissor/tfx/tcc/fogcol/tex1) fora da state_key; sink agrupa
+  runs de mesmo segmento em draws com uniform proprio (seed
+  sequencial entre segmentos: seed posterior nao apaga draw
+  anterior), replay/modelo restauram por prim. Blend real de
+  tri dual-source (+-1 LSB, C=DstAlpha fora), texfmt tri todo
+  formato texel_rgba (CT/T8H/T4H c/ CLUT snapshot), feedback
+  de tri decide no sink (footprint x dirty/bbox; cruzou =
+  refuse_feedback + materializa + replay). worth recalibrado
+  (32 tris/8192px, 16/32768, 256 denso). Cache textura com
+  hash de conteudo da fonte: sobrevive barreira/epoch, nunca
+  hit velho (upload 4MB/submit morre se conteudo nao muda).
+- 2 Readback zero: barreira CpuPrim/Xfer com paginas tocadas
+  (FB/Z bbox + footprint amostrado; src/dst do xfer) disjuntas
+  do epoch NAO materializa (barrier_skip); VSync nao
+  materializa. Materialize so barreira real que toca o epoch,
+  present fallback, troca de chave, flag off.
+- 3 Present direto: RT->swapchain via presentImageView do
+  recomp (callback), gate no sink (epoch=frame apresentado,
+  draw GPU no epoch, seed da regiao nao coberta da VRAM,
+  fence watchdog 100ms); HUD CPU no frame invalida epoch ->
+  fallback materialize+scanout com HUD. Exige RT no device do
+  present: default ON apos bringup stage3, arquivo
+  gs_gpu_direct_present_off volta device proprio sem direct;
+  gs_gpu_off desliga tudo. GS-DIRECT + direct/barrier_skip/
+  refuse_feedback no GS-GPU-SINK.
+- Prova host: test_gpu_classifier rc0 (segmento clamp/alpha/
+  atest por prim submits=3, blend real, CT32, feedback
+  disjunto: modelo==CPU==replay; tier stream idem),
+  test_gpu_sink_plan rc0 (worth/hash/footprint), ASan/UBSan
+  nos dois, test_gif golden D1195719 rc0. Sync ur_novo diff
+  vazio; threaded -O3 + sink -O2 Switch, ar 74, relink manual
+  libdeko3d, elf2nro --nacp, strings GS-DIRECT/direct_present/
+  barrier_skip/refuse_feedback no ELF.
+- Build entrega-jogo/urban-gpu-rt5.nro sha256 82fbde5a
+  (90734648 B). NAO entregue, aguardando revisao IA.
+- Gate log esperado: boot direct_present=1; GS-FWD elig/div/
+  submit_tier3 sobem (maioria do combate), replay despenca,
+  refuse_small ~0, tex_hit>0 tex_kb/submit despenca,
+  barrier_skip>0 readback_kb/present ~0 no combate, direct=
+  ok/fallback e GS-DIRECT provam present sem scanout (fallback
+  nomeado quando HUD CPU no frame), HUD 100%, sem artefato,
+  present mesmo clock melhor que 50/75/150.

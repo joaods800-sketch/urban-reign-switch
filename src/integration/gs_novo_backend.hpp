@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -135,8 +136,13 @@ class GsNovoBackend final : public GSRasterBackend {
 
   void VSync(const GSVSyncRegs& regs) override {
     flush_raw_batch();
-    core_.flush_gpu_batch(GpuFlushReason::Materialize);
-    core_.flush_pending_copy();  // scanout le VRAM: copia diferida materializa
+    // Sem materializar no vsync: RT residente atravessa o frame;
+    // Present decide direct (RT->swapchain) ou materialize+
+    // scanout. Copia diferida pendente forca o caminho CPU.
+    if (core_.pending_copy_valid()) {
+      core_.flush_gpu_batch(GpuFlushReason::Materialize);
+      core_.flush_pending_copy();
+    }
     last_vsync_ = regs;
     has_vsync_ = true;
     if (regs.regset1[7] != 0) latest_dispfb1_ = regs.regset1[7];
@@ -157,8 +163,6 @@ class GsNovoBackend final : public GSRasterBackend {
     // lia VRAM pre-copia (frame velho/preto) e a copia exibida podia
     // ser dropada pela do frame seguinte -- ganho falso. Flush apos
     // o batch (que pode criar a pendente), antes de qualquer leitura.
-    core_.flush_gpu_batch(GpuFlushReason::Materialize);
-    core_.flush_pending_copy();
     ++stats_.present_count;
     if (stats_.present_count == 1) {  // marcador: prova qual binario rodou
       const char* marker = "GS-BUILD zplane+psm_sink skipped_by_reason nz_diag=1 presented_fbp_fallback=1 nz_buf=1 sprite_fast=1 diag_light=1 tfx_fix=1 tri_tex=1 prim_diag=1\n";
@@ -239,6 +243,50 @@ class GsNovoBackend final : public GSRasterBackend {
     stats_.last_present_fbp = fbp;
     stats_.last_pmode = pmode;
     stats_.last_present_used_fb0_fallback = used_fb0_fallback;
+    // Present direto GPU (rt5): RT residente -> swapchain sem
+    // readback/scanout CPU. Gate no sink (epoch=frame, draw GPU
+    // no epoch, fence watchdog); HUD CPU no frame invalida o
+    // epoch e cai aqui p/ materialize+scanout com HUD. Flag
+    // gs_gpu_direct_present_off no recomp desliga (callback nulo).
+    if (direct_present_cb_ && core_.gpu_sink() &&
+        psm == sw::PSMCT32 && dbx == 0 && dby == 0 &&
+        !core_.pending_copy_valid()) {
+      core_.flush_gpu_batch(GpuFlushReason::StateChange);
+      alignas(16) unsigned char view_buf[256];
+      if (core_.gpu_sink()->direct_present_prepare(
+              fbp, fbw, int(w), int(h), view_buf) &&
+          direct_present_cb_(view_buf, w, h)) {
+        dirty_ = false;
+        if (stats_.present_count <= 3 ||
+            (stats_.present_count % 300u) == 0) {
+          char dl[512];
+          std::snprintf(dl, sizeof(dl),
+            "GS-DIRECT present=%llu fbp=%u fbw=%u w=%u h=%u div=%llu submit_prims=%llu replay=%llu\n",
+            (unsigned long long)stats_.present_count, fbp, fbw, w, h,
+            (unsigned long long)core_.stats().gpu_diverted_tris,
+            (unsigned long long)core_.stats().gpu_submit_tier_prims[3],
+            (unsigned long long)core_.stats().gpu_fallback_tris);
+#ifdef UR_NOVO_HAS_LOG
+          urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
+          if (gpu_sink_owned_) { char gsl[1024];
+            if (gpu_sink_owned_->format_stats(gsl, sizeof(gsl)) > 0)
+              urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, gsl); }
+#else
+          std::fprintf(stderr, "%s", dl);
+#endif
+        }
+        PresentationFrame frame;
+        frame.width = w; frame.height = h;
+        frame.displayFbp = fbp; frame.sourceFbp = fbp;
+        frame.usedPreferred = request.hasPreferredSource;
+        frame.gpuPresented = true; frame.newContent = true;
+        frame.contentSeq = content_seq_;
+        return frame;
+      }
+    }
+    // Fallback: materializa RT na VRAM e scanout CPU (ordem).
+    core_.flush_gpu_batch(GpuFlushReason::Materialize);
+    core_.flush_pending_copy();
     { // log so em transicao de tupla (sem sonda periodica)
       const uint64_t key = eff_dispfb ^ (display << 1) ^ (uint64_t(w) << 40) ^ (uint64_t(forced_ct32) << 60);  // sem tex0: mudava todo present (log/IO por present na fila)
       if (key != last_scanout_key_) { last_scanout_key_ = key;
@@ -494,7 +542,7 @@ class GsNovoBackend final : public GSRasterBackend {
         auto flag_str=[&](bool on){ return !on ? "OFF"
             : core_.gpu_sink_present() ? "ON" : "ON_NO_SINK"; };
         char svl[2048]; std::snprintf(svl,sizeof(svl),
-          "GS-SURVEY present=%llu gs_gpu_survey=%s gs_gpu_opaque_tri=%s gs_gpu_sprite=%s gs_gpu_texblend_tri=%s classify=%llu classify_us=%llu elig=%llu/%llu elig_noz=%llu/%llu tier1=%llu/%llu tier2=%llu/%llu tier3=%llu/%llu tier0=%llu/%llu opflat=%llu/%llu opiip=%llu/%llu optexidx=%llu/%llu optexct=%llu/%llu blendtri=%llu/%llu atesttri=%llu/%llu sprconst=%llu/%llu sprtexop=%llu/%llu sprother=%llu/%llu ptline=%llu/%llu other=%llu/%llu runs=%llu max_run=%llu run_ge8=%llu run_ge32=%llu run_px_ge8=%llu diverted=%llu/%llu div_tier=%llu/%llu/%llu submit=%llu/%llu fallback_replay=%llu/%llu replay_tier=%llu/%llu/%llu flag_off=%llu flag_off_tier=%llu/%llu/%llu no_sink=%llu strict=%llu flush_state=%llu flush_cpuprim=%llu flush_xfer=%llu flush_mat=%llu flush_full=%llu\n",
+          "GS-SURVEY present=%llu gs_gpu_survey=%s gs_gpu_opaque_tri=%s gs_gpu_sprite=%s gs_gpu_texblend_tri=%s classify=%llu classify_us=%llu elig=%llu/%llu elig_noz=%llu/%llu tier1=%llu/%llu tier2=%llu/%llu tier3=%llu/%llu tier0=%llu/%llu opflat=%llu/%llu opiip=%llu/%llu optexidx=%llu/%llu optexct=%llu/%llu blendtri=%llu/%llu atesttri=%llu/%llu sprconst=%llu/%llu sprtexop=%llu/%llu sprother=%llu/%llu ptline=%llu/%llu other=%llu/%llu runs=%llu max_run=%llu run_ge8=%llu run_ge32=%llu run_px_ge8=%llu diverted=%llu/%llu div_tier=%llu/%llu/%llu submit=%llu/%llu fallback_replay=%llu/%llu replay_tier=%llu/%llu/%llu flag_off=%llu flag_off_tier=%llu/%llu/%llu no_sink=%llu strict=%llu flush_state=%llu flush_cpuprim=%llu flush_xfer=%llu flush_mat=%llu flush_full=%llu const_cpu=%llu\n",
           (unsigned long long)stats_.present_count,
           core_.gpu_survey_enabled() ? "ON" : "OFF",
           flag_str(core_.gpu_opaque_tri_enabled()),
@@ -547,12 +595,59 @@ class GsNovoBackend final : public GSRasterBackend {
           (unsigned long long)gs2.gpu_flush[1],
           (unsigned long long)gs2.gpu_flush[2],
           (unsigned long long)gs2.gpu_flush[3],
-          (unsigned long long)gs2.gpu_flush[4]);
+          (unsigned long long)gs2.gpu_flush[4],
+          (unsigned long long)gs2.gpu_const_sprite_cpu);
 #ifdef UR_NOVO_HAS_LOG
         urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, svl);
 #else
         std::fprintf(stderr, "%s", svl);
 #endif
+        { // P0 encaminhamento: family/eligible/diverted/submit/
+          // replay por tier, sempre (survey OFF nao zera mais).
+          char fwl[1024]; std::snprintf(fwl,sizeof(fwl),
+            "GS-FWD present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu\n",
+            (unsigned long long)stats_.present_count,
+            (unsigned long long)gs2.gpu_family_prims[0],
+            (unsigned long long)gs2.gpu_family_prims[1],
+            (unsigned long long)gs2.gpu_family_prims[2],
+            (unsigned long long)gs2.gpu_family_prims[3],
+            (unsigned long long)gs2.gpu_family_prims[4],
+            (unsigned long long)gs2.gpu_family_prims[5],
+            (unsigned long long)gs2.gpu_family_prims[6],
+            (unsigned long long)gs2.gpu_family_prims[7],
+            (unsigned long long)gs2.gpu_family_prims[8],
+            (unsigned long long)gs2.gpu_eligible_tier[1],
+            (unsigned long long)gs2.gpu_eligible_tier[2],
+            (unsigned long long)gs2.gpu_eligible_tier[3],
+            (unsigned long long)gs2.gpu_tier_diverted[1],
+            (unsigned long long)gs2.gpu_tier_diverted[2],
+            (unsigned long long)gs2.gpu_tier_diverted[3],
+            (unsigned long long)gs2.gpu_submit_tier[1],
+            (unsigned long long)gs2.gpu_submit_tier[2],
+            (unsigned long long)gs2.gpu_submit_tier[3],
+            (unsigned long long)gs2.gpu_submit_tier_prims[1],
+            (unsigned long long)gs2.gpu_submit_tier_prims[2],
+            (unsigned long long)gs2.gpu_submit_tier_prims[3],
+            (unsigned long long)gs2.gpu_tier_replay[1],
+            (unsigned long long)gs2.gpu_tier_replay[2],
+            (unsigned long long)gs2.gpu_tier_replay[3],
+            (unsigned long long)gs2.gpu_tier_flag_off[1],
+            (unsigned long long)gs2.gpu_tier_flag_off[2],
+            (unsigned long long)gs2.gpu_tier_flag_off[3],
+            (unsigned long long)gs2.gpu_const_sprite_cpu,
+            (unsigned long long)gs2.gpu_reject_prims[3],
+            (unsigned long long)gs2.gpu_reject_prims[2],
+            (unsigned long long)gs2.gpu_reject_prims[12],
+            (unsigned long long)gs2.gpu_reject_prims[13],
+            (unsigned long long)gs2.gpu_reject_prims[14],
+            (unsigned long long)gs2.gpu_reject_prims[10],
+            (unsigned long long)gs2.gpu_reject_prims[11]);
+#ifdef UR_NOVO_HAS_LOG
+          urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, fwl);
+#else
+          std::fprintf(stderr, "%s", fwl);
+#endif
+        }
         // Recusa = o que impede T1-T3 (tri+sprite, bbox_px por bit).
         char rjl[1024]; std::snprintf(rjl,sizeof(rjl),
           "GS-SURVEY-REJ present=%llu bbox_px_por_recusa ptline=%llu type=%llu texfmt=%llu blendeq=%llu atestfail=%llu fbmsk=%llu fba=%llu date=%llu aa1=%llu fix=%llu fpsm=%llu z=%llu feedback=%llu clut=%llu state=%llu tfx=%llu\n",
@@ -908,6 +1003,12 @@ class GsNovoBackend final : public GSRasterBackend {
     gpu_sink_owned_ = std::move(sink);
     set_gpu_draw_sink_tiers(gpu_sink_owned_.get(), t1, t2, t3);
   }
+  // Callback de present direto (recomp: presentImageView com a
+  // view do RT). Nulo = direct desligado, scanout CPU sempre.
+  void set_direct_present_cb(
+      std::function<bool(const void*, uint32_t, uint32_t)> cb) {
+    direct_present_cb_ = std::move(cb);
+  }
   void set_gpu_draw_sink(GpuDrawSink* sink, bool enabled) {
     set_gpu_draw_sink_tiers(sink, enabled, false, false);
   }
@@ -925,6 +1026,7 @@ class GsNovoBackend final : public GSRasterBackend {
  private:
   Vram vram_;
   std::unique_ptr<GpuDrawSink> gpu_sink_owned_;
+  std::function<bool(const void*, uint32_t, uint32_t)> direct_present_cb_;
   mutable GsCore core_;  // flush GPU em leitura const de VRAM
   RawGifBatch raw_batch_;
   std::array<uint8_t, 16> raw_tail_{};

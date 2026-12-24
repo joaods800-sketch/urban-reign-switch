@@ -60,8 +60,12 @@ static void test_classifier() {
     CHECK(!dd.eligible && dd.tier == 0);
     CHECK((dd.reject & bit) != 0);
   };
-  flip([](GpuPrimState& s) { s.prim |= 1u << 6; s.alpha_reg = 0x44; },
-       kRejBlendEq);  // blend real = tier 4
+  {  // blend real tri dual-source = T3 (rt5)
+    GpuPrimState s = base; s.prim |= 1u << 6; s.alpha_reg = 0x44;
+    CHECK(gpu_classify(s).tier == 3 && gpu_classify(s).eligible);
+  }
+  flip([](GpuPrimState& s) { s.prim |= 1u << 6; s.alpha_reg = 0x54; },
+       kRejBlendEq);  // C=DstAlpha sem forma dual
   flip([](GpuPrimState& s) { s.test_reg |= 1 | (1ull << 12); },
        kRejAtestFail);
   flip([](GpuPrimState& s) { s.fbmsk = 0xFF000000u; }, kRejFbmsk);
@@ -104,14 +108,15 @@ static void test_classifier() {
       GpuDecision dd = gpu_classify(s);
       CHECK(!dd.eligible && (dd.reject & bit) != 0);
     };
-    tflip([](GpuPrimState& s) { s.alpha_reg = 0x44; }, kRejBlendEq);
-    tflip([](GpuPrimState& s) { s.tex_psm = kGpuPsmCt32; }, kRejTexFormat);
-    tflip([](GpuPrimState& s) { s.tex_psm = kGpuPsmT8H; }, kRejTexFormat);
-    tflip([](GpuPrimState& s) { s.tex_psm = kGpuPsmT4Hh; }, kRejTexFormat);
+    tflip([](GpuPrimState& s) { s.alpha_reg = 0x54; }, kRejBlendEq);
+    // CT32/T8H/T4HH decodificam igual ao fetch CPU: T3 (rt5).
     tflip([](GpuPrimState& s) { s.tex_tfx = 2; }, kRejTfx);
     tflip([](GpuPrimState& s) { s.clut_loaded = false; }, kRejClut);
     tflip([](GpuPrimState& s) { s.tex_csm = true; }, kRejClut);
-    tflip([](GpuPrimState& s) { s.tex_fb_overlap = true; }, kRejFeedback);
+    { GpuPrimState s = t; s.tex_fb_overlap = true;
+      GpuDecision dd = gpu_classify(s);
+      CHECK(dd.eligible && dd.feedback &&
+            (dd.reject & kRejFeedback) != 0); }  // sink decide
     tflip([](GpuPrimState& s) { s.tex_valid = false; }, kRejState);
     GpuPrimState s = t; s.tex_psm = kGpuPsmT8; s.tex_tfx = 1;
     s.tex_tcc = false;
@@ -173,10 +178,12 @@ static void test_classifier() {
     CHECK(gpu_classify(base).state_key == k0);
     GpuPrimState s = base; s.fbp = 140;
     CHECK(gpu_classify(s).state_key != k0);
+    // Segmento por prim (log qhgu): scissor/ztst/clamp/alpha/
+    // test/tex1/fogcol/tfx NAO quebram batch (uniform por draw).
     s = base; s.sc_x1 = 320;
-    CHECK(gpu_classify(s).state_key != k0);
+    CHECK(gpu_classify(s).state_key == k0);
     s = base; s.ztst = 3; s.test_reg = (1ull << 16) | (3ull << 17);
-    CHECK(gpu_classify(s).state_key != k0);
+    CHECK(gpu_classify(s).state_key == k0);
     s = base; s.bbox_px = 5;
     CHECK(gpu_classify(s).state_key == k0);
     s = base; s.prim |= 1u << 3;  // IIP sem TME: mesmo batch
@@ -187,10 +194,27 @@ static void test_classifier() {
     CHECK(gpu_classify(s).state_key != kt);
     s = t; s.prim &= ~(1u << 3);  // flat x IIP texturizado quebra
     CHECK(gpu_classify(s).state_key != kt);
-    s = t; s.alpha_reg = 0x2a;    // outra identidade (C muda)
+    s = t; s.alpha_reg = 0x2a;    // outra identidade: segmento
+    CHECK(gpu_classify(s).state_key == kt);
+    s = t; s.tex1_reg = 1ull << 5;  // filtro ignorado dos 2 lados
+    CHECK(gpu_classify(s).state_key == kt);
+    s = t; s.clamp_reg = 2u | (2u << 2) | (10u << 4) | (60u << 14) | (5u << 24) | (50ull << 34);
+    CHECK(gpu_classify(s).state_key == kt);  // clamp do atlas
+    s = t; s.tex_tbp0 = 999;  // textura muda: quebra
     CHECK(gpu_classify(s).state_key != kt);
-    s = t; s.tex1_reg = 1ull << 5;  // filtro vivo entra na chave
-    CHECK(gpu_classify(s).state_key != kt);
+    // Cobertura rt5: blend real tri dual-source, texfmt CT/T8H,
+    // feedback suspeito elegivel (sink decide).
+    s = t; s.alpha_reg = 0x44;  // (Src-Dst)*As+Dst
+    CHECK(gpu_classify(s).eligible);
+    s = t; s.alpha_reg = 0x54;  // C=DstAlpha: sem forma dual
+    CHECK(!gpu_classify(s).eligible);
+    s = t; s.tex_psm = kGpuPsmCt32;
+    CHECK(gpu_classify(s).eligible);
+    s = t; s.tex_psm = kGpuPsmT8H;
+    CHECK(gpu_classify(s).eligible);
+    s = t; s.tex_fb_overlap = true;
+    d = gpu_classify(s);
+    CHECK(d.eligible && d.feedback);
   }
   // Conversao de vertice exata em toda a faixa 12.4.
   for (int32_t fxv = -32768; fxv <= 65535; ++fxv) {
@@ -206,7 +230,7 @@ static void test_survey() {
   const GpuPrimState base = base_state();
   for (int i = 0; i < 10; ++i) sv.note(base, gpu_classify(base));
   GpuPrimState blend = base; blend.prim |= 1u << 6;
-  blend.alpha_reg = 0x44;  // blend real: tier0, quebra run
+  blend.alpha_reg = 0x44;  // blend real: T3, quebra run (tier)
   sv.note(blend, gpu_classify(blend));
   for (int i = 0; i < 5; ++i) sv.note(base, gpu_classify(base));
   // Subfamilias: tri tex blend-id+fog, sprite texop, feedback so
@@ -223,9 +247,9 @@ static void test_survey() {
   CHECK(sv.fam_prims[int(GpuFamily::OpaqueTriFlat)] == 15);
   CHECK(sv.fam_prims[int(GpuFamily::BlendTri)] == 2);
   CHECK(sv.tier_prims[1] == 15 && sv.tier_prims[2] == 1);
-  CHECK(sv.tier_prims[3] == 1 && sv.tier_prims[0] == 2);
-  CHECK(sv.eligible_prims == 17);
-  CHECK(sv.reject_px[3] == 1000);  // blendeq do blend real
+  CHECK(sv.tier_prims[3] == 2 && sv.tier_prims[0] == 1);
+  CHECK(sv.eligible_prims == 18);
+  CHECK(sv.reject_px[3] == 0);  // blend real dual nao recusa
   CHECK(sv.reject_px[4] == 1000);  // atestfail
   CHECK(sv.abe_prims == 2 && sv.blend_id_px == 1000);
   CHECK(sv.blend_real_px == 1000 && sv.blend_bad_px == 0);
@@ -246,7 +270,7 @@ static void test_survey() {
   CHECK(sv.fge_px[1] == 1000 && sv.fog_some_px == 1000);
   CHECK(sv.tex1_linear_px == 1000 && sv.tex1_nearest_px == 1000);
   CHECK(sv.frame_psm_px[0] == 19000);
-  CHECK(sv.runs == 4 && sv.max_run == 10);
+  CHECK(sv.runs == 5 && sv.max_run == 10);
   CHECK(sv.run_prims_ge8 == 10 && sv.run_prims_ge32 == 0);
   CHECK(sv.run_bbox_px_ge8 == 10000);
   std::printf("gpu_survey: tiers/subfamilias/recusa/runs OK\n");
@@ -626,7 +650,17 @@ static void test_tier_equivalence() {
   CHECK(sa.survey.tier_prims[3] >= 32);
   CHECK(sa.survey.tier_prims[2] >= 9);
   CHECK(sa.gpu_tier_flag_off[3] == sa.survey.tier_prims[3]);
-  CHECK(sa.gpu_tier_flag_off[2] == sa.survey.tier_prims[2]);
+  // Sprite const nunca desvia (bqtd): contado const_cpu, nao flag_off.
+  CHECK(sa.gpu_const_sprite_cpu ==
+        sa.gpu_family_prims[int(GpuFamily::SpriteConst)]);
+  CHECK(sa.gpu_const_sprite_cpu == 4);
+  CHECK(sa.gpu_tier_flag_off[2] ==
+        sa.survey.tier_prims[2] - sa.gpu_const_sprite_cpu);
+  // P0: family/eligible sempre contados (survey on aqui; em
+  // producao survey OFF e os contadores seguem vivos).
+  CHECK(sa.gpu_eligible_tier[3] == sa.survey.tier_prims[3]);
+  CHECK(sa.gpu_eligible_tier[2] == sa.survey.tier_prims[2]);
+  CHECK(sa.gpu_family_prims[int(GpuFamily::BlendTri)] > 0);
   CHECK(sa.survey.blend_id_px > 0 && sa.survey.blend_real_px > 0);
   CHECK(sa.survey.tex_psm_px[5] > 0);   // T4
   CHECK(sa.survey.tex_psm_px[4] > 0);   // T8
@@ -661,7 +695,14 @@ static void test_tier_equivalence() {
     g.flush_gpu_batch(GpuFlushReason::Materialize);
     const GsStats& sb = g.stats();
     CHECK(sb.gpu_tier_diverted[3] == sa.survey.tier_prims[3]);
-    CHECK(sb.gpu_tier_diverted[2] == sa.survey.tier_prims[2]);
+    CHECK(sb.gpu_tier_diverted[2] ==
+          sa.survey.tier_prims[2] - sa.gpu_const_sprite_cpu);
+    CHECK(sb.gpu_const_sprite_cpu == sa.gpu_const_sprite_cpu);
+    // P0 encaminhamento provado: eligible -> diverted -> submit.
+    CHECK(sb.gpu_eligible_tier[3] == sb.gpu_tier_diverted[3]);
+    CHECK(sb.gpu_submit_tier[3] > 0);
+    CHECK(sb.gpu_submit_tier_prims[3] == sb.gpu_tier_diverted[3]);
+    CHECK(sb.gpu_submit_tier_prims[2] == sb.gpu_tier_diverted[2]);
     CHECK(sb.gpu_fallback_replays == 0);
     CHECK(sb.gpu_submit_calls >= 6);  // estados/barreiras separam
     CHECK(model.merged_px > 0);
@@ -701,7 +742,8 @@ static void test_tier_equivalence() {
     g.set_gpu_texblend_tri_enabled(true);
     g.feed(w.q.data(), w.qwords());
     CHECK(g.stats().gpu_no_sink_tris ==
-          sa.survey.tier_prims[2] + sa.survey.tier_prims[3]);
+          sa.survey.tier_prims[2] + sa.survey.tier_prims[3] -
+              sa.gpu_const_sprite_cpu);
     CHECK(g.stats().gpu_diverted_tris == 0);
   }
   CHECK(same_vram(va, vd));
@@ -716,7 +758,8 @@ static void test_tier_equivalence() {
     g.set_gpu_sprite_enabled(true);
     g.feed(w.q.data(), w.qwords());
     g.flush_gpu_batch(GpuFlushReason::Materialize);
-    CHECK(g.stats().gpu_tier_diverted[2] == sa.survey.tier_prims[2]);
+    CHECK(g.stats().gpu_tier_diverted[2] ==
+          sa.survey.tier_prims[2] - sa.gpu_const_sprite_cpu);
     CHECK(g.stats().gpu_tier_diverted[3] == 0);
     CHECK(g.stats().gpu_tier_flag_off[3] == sa.survey.tier_prims[3]);
   }
@@ -740,8 +783,77 @@ static void test_tier_equivalence() {
               "so-T2 identicos; strict nao desvia\n");
 }
 
+static void test_segment_stream() {
+  // Clamp/alpha/atest mudando por tri (combate qhgu): um batch
+  // so, modelo == CPU == replay. + blend real, CT32, feedback
+  // disjunto do bbox.
+  rng_state = 4242;
+  GifWriter w;
+  gif_setup_frame(w, 0, 10, 640, 448, OFX, OFY);
+  const uint64_t test_z = (1ull << 16) | (2ull << 17);
+  ad_regs(w, {{R_ZBUF_1, 140ull | (1ull << 24)},
+              {R_TEST_1, test_z},
+              {R_ALPHA_1, 0xaull},
+              {R_TEX0_1, tex0_reg(310 * 32, 2, 0x14, 7, 7, true, 0, 340 * 32, 1)}});
+  for (int i = 0; i < 24; ++i) {
+    ad_regs(w, {{R_CLAMP_1, clamp_reg(2, 2, uint32_t(i % 40),
+                                      uint32_t(60 + i % 40), 0, 90)},
+                {R_ALPHA_1, (i % 3 == 0) ? 0x44ull : 0xaull},
+                {R_TEST_1, (i % 4 == 0)
+                     ? (1ull | (6ull << 1) | (uint64_t(20 + i) << 4) | test_z)
+                     : test_z}});
+    rand_tex_tris(w, 3u | 8u | 16u | 64u, 1, 120);
+  }
+  // CT32 tex tri blend real.
+  ad_regs(w, {{R_TEX0_1, tex0_reg(350 * 32, 2, 0x00, 7, 6, true, 0, 340 * 32, 0)},
+              {R_CLAMP_1, 0ull}, {R_ALPHA_1, 0x44ull}, {R_TEST_1, test_z}});
+  rand_tex_tris(w, 3u | 8u | 16u | 64u, 6, 120);
+  // Feedback disjunto: textura nas paginas 100.. do FB, bbox longe.
+  ad_regs(w, {{R_TEX0_1, tex0_reg(100 * 32, 2, 0x14, 7, 7, true, 0, 340 * 32, 1)},
+              {R_ALPHA_1, 0xaull}});
+  {
+    Vertex vs[3] = {rv(10, 10, 500000), rv(90, 10, 500000), rv(10, 90, 500000)};
+    int uv[3][2] = {{0, 0}, {100 * 16, 0}, {0, 100 * 16}};
+    uint8_t fog[3] = {255, 255, 255};
+    tex_tri(w, 3u | 16u | 64u, vs, uv, fog);
+  }
+  Vram va; seed_vram(va);
+  { GsCore g(va); g.set_strict_golden_compat(false);
+    g.feed(w.q.data(), w.qwords()); }
+  Vram vb; seed_vram(vb);
+  uint64_t submits = 0, diverted = 0;
+  { GsCore g(vb); g.set_strict_golden_compat(false);
+    GpuModelSink model(vb);
+    g.set_gpu_draw_sink(&model);
+    g.set_gpu_texblend_tri_enabled(true);
+    g.feed(w.q.data(), w.qwords());
+    g.flush_gpu_batch(GpuFlushReason::Materialize);
+    submits = g.stats().gpu_submit_calls;
+    diverted = g.stats().gpu_diverted_tris;
+    CHECK(g.stats().gpu_fallback_replays == 0);
+  }
+  CHECK(diverted == 31);
+  CHECK(submits <= 4);  // segmento: nao quebra por clamp/alpha/test
+  CHECK(same_vram(va, vb));
+  // Replay do batch segmentado (sink recusa 1o): identico.
+  Vram vc; seed_vram(vc);
+  { GsCore g(vc); g.set_strict_golden_compat(false);
+    GpuModelSink model(vc); model.set_fail_next(true);
+    g.set_gpu_draw_sink(&model);
+    g.set_gpu_texblend_tri_enabled(true);
+    g.feed(w.q.data(), w.qwords());
+    g.flush_gpu_batch(GpuFlushReason::Materialize);
+    CHECK(g.stats().gpu_fallback_replays >= 1);
+  }
+  CHECK(same_vram(va, vc));
+  std::printf("gpu_segment: clamp/alpha/atest por prim, blend real, "
+              "CT32, feedback disjunto: modelo==CPU==replay submits=%llu\n",
+              (unsigned long long)submits);
+}
+
 int main() {
   test_classifier();
+  test_segment_stream();
   test_survey();
   test_pixel_equivalence();
   test_tier_equivalence();

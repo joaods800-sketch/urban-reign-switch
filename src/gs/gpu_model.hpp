@@ -39,6 +39,8 @@
 #include "gs/alpha_test.hpp"
 #include "gs/depth.hpp"
 #include "gs/gpu_draw.hpp"
+#include "gs/clut.hpp"
+#include "gs/gpu_sink_plan.hpp"
 #include "gs/pixel_pipe.hpp"
 #include "gs/swizzle.hpp"
 #include "gs/tfx.hpp"
@@ -57,6 +59,31 @@ class GpuModelSink final : public GpuDrawSink {
 
   bool submit(const GpuTriBatch& b) override {
     if (fail_next_) { fail_next_ = false; ++refused; return false; }
+    // Feedback auto-cruzado: decode snapshot != amostra CPU
+    // prim a prim; recusa p/ replay (mesma regra do sink).
+    if (b.st.tme && !b.tris.empty()) {
+      GpuTextureUpload t;
+      t.present = true;
+      t.tex0.tbp0 = uint16_t(b.st.tex_tbp0);
+      t.tex0.tbw = uint16_t(std::max<uint32_t>(1, b.st.tex_tbw));
+      t.tex0.psm = uint8_t(b.st.tex_psm);
+      t.tex0.tw = uint8_t(b.st.tex_tw); t.tex0.th = uint8_t(b.st.tex_th);
+      uint32_t lo, hi;
+      gpu_tex_footprint_pages(t, lo, hi);
+      const uint32_t fbw = std::max<uint32_t>(1, b.fbw);
+      auto page_of = [&](uint32_t base, int32_t x, int32_t y) {
+        return base + uint32_t(std::max(0, y) >> 5) * fbw +
+               uint32_t(std::max(0, x) >> 6);
+      };
+      const uint32_t fb_lo = page_of(b.fbp, b.bx0, b.by0);
+      const uint32_t fb_hi = page_of(b.fbp, b.bx1 - 1, b.by1 - 1) + 1;
+      const uint32_t z_lo = page_of(b.zbp, b.bx0, b.by0);
+      const uint32_t z_hi = page_of(b.zbp, b.bx1 - 1, b.by1 - 1) + 1;
+      if ((lo < fb_hi && fb_lo < hi) || (lo < z_hi && z_lo < hi)) {
+        ++refused;
+        return false;
+      }
+    }
     ++submits;
     submit_tris += b.tris.size();
     if (b.st.tier >= 0 && b.st.tier < 4)
@@ -101,25 +128,50 @@ class GpuModelSink final : public GpuDrawSink {
     std::vector<uint8_t> dirty(size_t(w) * h, 0);
     DirtySink sink{&color, &dirty, w, h, x0, y0};
     OffsetDepth dep{&depth, x0, y0};
-    AlphaTestConfig atest{};
-    if (b.st.atest) {
-      atest.enabled = true;
-      atest.func = static_cast<AlphaTestFunc>(b.st.atest_func & 7u);
-      atest.ref = uint8_t(b.st.atest_ref);
-      atest.fail_action = AlphaFailAction::Keep;  // tiers: so Keep
-    }
-    GsPixelPipe<DirtySink, OffsetDepth> pipe{
-        sink, dep, atest, b.st.abe, b.st.alpha_reg, b.st.pabe,
-        b.st.colclamp, b.ztest, b.zwrite,
-        static_cast<DepthFunc>(b.zfunc & 3u), 0,
-        zmax_for_zpsm(b.zpsm)};
-    for (const auto& t : b.tris) {
-      if (b.st.tme) draw_tex_tri(pipe, b, t);
+    // Pipe por segmento (clamp/alpha/atest/z/scissor por prim,
+    // log qhgu): batch legado sem segs usa o estado unico de st.
+    auto seg_at = [&](const std::vector<GpuSegState>& v, size_t i) {
+      if (i < v.size()) return v[i];
+      GpuSegState g;
+      g.clamp_reg = b.st.clamp_reg; g.alpha_reg = b.st.alpha_reg;
+      g.test_reg = b.st.test_reg; g.scissor = b.scissor;
+      g.abe = b.st.abe; g.atest = b.st.atest;
+      g.atest_func = b.st.atest_func; g.atest_ref = b.st.atest_ref;
+      g.ztest = b.ztest; g.zwrite = b.zwrite; g.zfunc = b.zfunc;
+      g.tex_tfx = b.st.tex_tfx; g.tex_tcc = b.st.tex_tcc;
+      return g;
+    };
+    auto pipe_for = [&](const GpuSegState& g) {
+      AlphaTestConfig atest{};
+      if (g.atest) {
+        atest.enabled = true;
+        atest.func = static_cast<AlphaTestFunc>(g.atest_func & 7u);
+        atest.ref = uint8_t(g.atest_ref);
+        atest.fail_action = AlphaFailAction::Keep;  // tiers: so Keep
+      }
+      return GsPixelPipe<DirtySink, OffsetDepth>{
+          sink, dep, atest, g.abe, g.alpha_reg, b.st.pabe,
+          b.st.colclamp, g.ztest, g.zwrite,
+          static_cast<DepthFunc>(g.zfunc & 3u), 0,
+          zmax_for_zpsm(b.zpsm)};
+    };
+    bool any_zwrite = b.zwrite;
+    for (size_t i = 0; i < b.tris.size(); ++i) {
+      const GpuSegState g = seg_at(b.tri_segs, i);
+      any_zwrite |= g.zwrite;
+      auto pipe = pipe_for(g);
+      if (b.st.tme) draw_tex_tri(pipe, b, b.tris[i], g);
       else
-        fill_triangle(pipe, gpu_vertex_back(t[0]), gpu_vertex_back(t[1]),
-                      gpu_vertex_back(t[2]), b.scissor);
+        fill_triangle(pipe, gpu_vertex_back(b.tris[i][0]),
+                      gpu_vertex_back(b.tris[i][1]),
+                      gpu_vertex_back(b.tris[i][2]), g.scissor);
     }
-    for (const auto& sp : b.sprites) draw_sprite(pipe, b, sp);
+    for (size_t i = 0; i < b.sprites.size(); ++i) {
+      const GpuSegState g = seg_at(b.sprite_segs, i);
+      any_zwrite |= g.zwrite;
+      auto pipe = pipe_for(g);
+      draw_sprite(pipe, b, b.sprites[i], g);
+    }
     // Merge: so pixel sujo volta p/ VRAM (cor CT32; Z com mascara
     // do zpsm via write_px, byte alto do Z24 preservado no destino).
     for (int y = 0; y < h; ++y)
@@ -129,7 +181,7 @@ class GpuModelSink final : public GpuDrawSink {
         sw::write_px(vram_.data(), sw::PSMCT32, b.fbp * 32u, fbw,
                      uint32_t(x0 + x), uint32_t(y0 + y),
                      color[size_t(y) * w + x]);
-        if (b.zwrite)
+        if (any_zwrite)
           sw::write_px(vram_.data(), b.zpsm, b.zbp * 32u, fbw,
                        uint32_t(x0 + x), uint32_t(y0 + y),
                        depth.get(x, y));
@@ -158,12 +210,13 @@ class GpuModelSink final : public GpuDrawSink {
   // do core (gradientes truncados, origem no centro de (minx,miny)).
   template <class Pipe>
   void draw_tex_tri(Pipe& pipe, const GpuTriBatch& b,
-                    const std::array<GpuVertex, 3>& t) {
+                    const std::array<GpuVertex, 3>& t,
+                    const GpuSegState& g) {
     const int64_t ax = t[0].fx, ay = t[0].fy, bx = t[1].fx, by = t[1].fy,
                   dx = t[2].fx, dy = t[2].fy;
     const int64_t denom = (by - dy) * (ax - dx) + (dx - bx) * (ay - dy);
     if (denom == 0) return;
-    const Scissor sc = b.scissor;
+    const Scissor sc = g.scissor;
     const int minx = std::max(sc.x0, int(std::min({ax, bx, dx}) >> 4));
     const int maxx = std::min(sc.x1 - 1, int((std::max({ax, bx, dx}) + 15) >> 4));
     const int miny = std::max(sc.y0, int(std::min({ay, by, dy}) >> 4));
@@ -225,9 +278,10 @@ class GpuModelSink final : public GpuDrawSink {
     int64_t col_row0[4];
     for (int i = 0; i < 4; ++i)
       col_row0[i] = b.st.iip ? at(c0[i], gc_x[i], gc_y[i]) : c0[i];
-    const bool is_t4 = b.st.tex_psm == 0x14u;
-    const uint32_t csa_eff =
-        (b.st.tex_cpsm == 0) ? (b.st.tex_csa & 15u) : (b.st.tex_csa & 31u);
+    Clut clut_snap;
+    for (int i = 0; i < 512; ++i) clut_snap.e[i] = b.st.clut[i];
+    const Texa texa_snap{uint8_t(b.st.texa_ta0),
+                         uint8_t(b.st.texa_ta1), b.st.texa_aem};
     const uint32_t tbw = std::max<uint32_t>(1, b.st.tex_tbw);
     for (int y = miny; y <= maxy; ++y) {
       const int ry = y - miny;
@@ -248,25 +302,19 @@ class GpuModelSink final : public GpuDrawSink {
         const uint32_t zz = z <= 0 ? 0u
                             : z >= (int64_t(0xFFFFFFu) << 16) ? 0xFFFFFFu
                                                               : uint32_t(z >> 16);
-        const int iu = wrap_axis(b.st.clamp_reg, int(u >> 16), tex_w, false);
-        const int iv = wrap_axis(b.st.clamp_reg, int(v >> 16), tex_h, true);
-        uint32_t idx;
-        if (is_t4)
-          idx = sw::rd4(vram_.data(), sw::t4_nibble(b.st.tex_tbp0, tbw,
-                                                    uint32_t(iu), uint32_t(iv)));
-        else
-          idx = sw::rd8(vram_.data(), sw::t8_byte(b.st.tex_tbp0, tbw,
-                                                  uint32_t(iu), uint32_t(iv)));
-        const uint32_t pal =
-            is_t4 ? b.st.clut[(csa_eff * 16u + idx) & 511u]
-                  : b.st.clut[idx & 255u];
+        const int iu = wrap_axis(g.clamp_reg, int(u >> 16), tex_w, false);
+        const int iv = wrap_axis(g.clamp_reg, int(v >> 16), tex_h, true);
+        const uint32_t pal = texel_rgba(
+            vram_.data(), b.st.tex_psm, b.st.tex_tbp0, tbw,
+            uint32_t(iu), uint32_t(iv), clut_snap, b.st.tex_csa,
+            b.st.tex_cpsm, texa_snap);
         auto cl = [](int64_t vv) {
           const int32_t xx = int32_t(vv >> 16);
           return uint8_t(xx < 0 ? 0 : xx > 255 ? 255 : xx);
         };
         const Rgba8 vc{cl(col[0]), cl(col[1]), cl(col[2]), cl(col[3])};
         const uint32_t rgba =
-            apply_tfx(pal, vc, uint8_t(b.st.tex_tfx), b.st.tex_tcc);
+            apply_tfx(pal, vc, uint8_t(g.tex_tfx), g.tex_tcc);
         pipe.put(x, y, rgba, zz);
       }
     }
@@ -275,14 +323,15 @@ class GpuModelSink final : public GpuDrawSink {
   // Sprite T2: mesma cobertura/mapeamento dos caminhos CPU
   // (fast/direto/generico concordam no subconjunto do tier).
   template <class Pipe>
-  void draw_sprite(Pipe& pipe, const GpuTriBatch& b, const GpuSprite& sp) {
+  void draw_sprite(Pipe& pipe, const GpuTriBatch& b, const GpuSprite& sp,
+                   const GpuSegState& g) {
     const int32_t ax = sp.v[0].fx, bx = sp.v[1].fx;
     const int32_t ay = sp.v[0].fy, by = sp.v[1].fy;
     const int32_t x0 = std::min(ax, bx), x1 = std::max(ax, bx);
     const int32_t y0 = std::min(ay, by), y1 = std::max(ay, by);
     auto cov_lo = [](int32_t v) { return int((v - 8 + 15) >> 4); };
     auto cov_hi = [](int32_t v) { return int((v + 8) >> 4); };
-    const Scissor sc = b.scissor;
+    const Scissor sc = g.scissor;
     const int cx0 = std::max(cov_lo(x0), sc.x0);
     const int cx1 = std::min(cov_hi(x1), sc.x1);
     const int cy0 = std::max(cov_lo(y0), sc.y0);
@@ -311,7 +360,7 @@ class GpuModelSink final : public GpuDrawSink {
       int64_t tu16 = tu_acc;
       if (u_hi > u_lo) tu16 = std::max<int64_t>(u_lo, std::min<int64_t>(u_hi - 1, tu16));
       u_table[size_t(x - cx0)] =
-          uint32_t(wrap_axis(b.st.clamp_reg, int(tu16 >> 16), tex_w, false));
+          uint32_t(wrap_axis(g.clamp_reg, int(tu16 >> 16), tex_w, false));
     }
     const int64_t v_lo = std::min(sp.v[0].v16, sp.v[1].v16);
     const int64_t v_hi = std::max(sp.v[0].v16, sp.v[1].v16);
@@ -326,13 +375,13 @@ class GpuModelSink final : public GpuDrawSink {
       int64_t tv16 = v_start + dv * (int64_t(y) * 16 + 8 - y_top) / fh;
       if (v_hi > v_lo) tv16 = std::max<int64_t>(v_lo, std::min<int64_t>(v_hi - 1, tv16));
       const uint32_t vv =
-          uint32_t(wrap_axis(b.st.clamp_reg, int(tv16 >> 16), tex_h, true));
+          uint32_t(wrap_axis(g.clamp_reg, int(tv16 >> 16), tex_h, true));
       for (int x = cx0; x < cx1; ++x) {
         const uint32_t uu = u_table[size_t(x - cx0)];
         const uint32_t texel = vram_.data()[sw::ct32_word(
             b.st.tex_tbp0, tbw, uu, vv)];
         const uint32_t rgba = apply_tfx(texel, rgba_of(sp.v[1].rgba),
-                                        uint8_t(b.st.tex_tfx), b.st.tex_tcc);
+                                        uint8_t(g.tex_tfx), g.tex_tcc);
         pipe.put(x, y, rgba, zval);
       }
     }

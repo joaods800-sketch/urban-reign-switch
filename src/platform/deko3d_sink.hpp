@@ -57,7 +57,7 @@ struct Deko3dSinkStats {
   uint64_t submits = 0, submit_tris = 0, empty_scissor = 0;
   uint64_t seed_bytes = 0, readback_bytes = 0, tex_upload_bytes = 0;
   uint64_t seed_skipped = 0;  // full-cover sem blend/atest
-  uint64_t submit_us = 0, wait_us = 0, wait_max_us = 0;
+  uint64_t submit_us = 0, wait_us = 0, wait_max_us = 0, wait_n = 0;
   // RT residente / readback diferido (diagnostico separado):
   uint64_t batches_accepted = 0;   // batches core agregados
   uint64_t agg_flushes = 0, agg_segments = 0;  // submits GPU reais
@@ -69,12 +69,15 @@ struct Deko3dSinkStats {
   uint64_t invalidations = 0, key_changes = 0;
   uint64_t lost_batches = 0, lost_tris = 0;  // aceito e perdido
   uint64_t seed_us = 0, readback_us = 0, merge_us = 0;
-  uint64_t materialize_max_us = 0;
+  uint64_t materialize_max_us = 0, materialize_us = 0;  // timeline
   uint64_t refusals[gs::kGpuSinkRefusals] = {};       // batches
   uint64_t refusal_prims[gs::kGpuSinkRefusals] = {};  // prims
   uint64_t tex_decodes = 0, tex_uploads = 0;
+  uint64_t barrier_skips = 0;    // barreira disjunta: sem readback
+  uint64_t direct_presents = 0;  // RT->swapchain sem materializar
+  uint64_t direct_fallbacks = 0; // gate recusou: scanout CPU
   bool ready = false, dead = false;
-  int bringup = 0;  // estagios provados no init (1 fence 2 clear 3 draw)
+  int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
 
 class Deko3dSink final : public gs::GpuDrawSink {
@@ -128,6 +131,10 @@ class Deko3dSink final : public gs::GpuDrawSink {
   bool submit_reason(const gs::GpuTriBatch& batch,
                      gs::GpuFlushReason reason) override;
   bool barrier(gs::GpuFlushReason reason) override;
+  void set_barrier_touch(
+      const std::vector<std::pair<uint32_t, uint32_t>>& ranges) override;
+  bool direct_present_prepare(uint32_t fbp, uint32_t fbw, int w, int h,
+                              void* view_out) override;
   // Plano estendido legado sincrono (texturizado/blend/fog/
   // sprite). clut = cache do core ja carregado (obrigatorio p/
   // textura indexada).

@@ -174,6 +174,8 @@ struct GpuDecision {
   uint32_t zfunc = 1;        // ztst efetivo (ALWAYS se so escreve)
   bool blend_identity = false;  // ABE1 com equacao identidade
   bool atest_keep = false;      // atest ligado, fail=Keep
+  bool feedback = false;        // tri amostrado cruza FB/Z: sink
+                                // decide (dirty/bbox) ou recusa
 };
 
 namespace gpu_detail {
@@ -241,10 +243,17 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
       r |= kRejClut;
     if (s.tex_fb_overlap) r |= kRejFeedback;
     if (is_tri) {
-      // T3: so indexado T4/T8 (paleta crua/modulada provada host).
-      if (s.tex_psm != kGpuPsmT4 && s.tex_psm != kGpuPsmT8)
+      // T3: todo formato que texel_rgba decodifica igual ao
+      // fetch CPU (CT32/24/16/16S, T8/T4, T8H/T4H com CLUT
+      // snapshot) -- decode do sink e o mesmo texel_rgba.
+      // Log qhgu rej_texfmt=603921 era a maior familia fora.
+      if (s.tex_psm != kGpuPsmCt32 && s.tex_psm != kGpuPsmCt24 &&
+          s.tex_psm != kGpuPsmCt16 && s.tex_psm != kGpuPsmCt16s &&
+          s.tex_psm != kGpuPsmT8 && s.tex_psm != kGpuPsmT4 &&
+          s.tex_psm != kGpuPsmT8H && s.tex_psm != kGpuPsmT4Hl &&
+          s.tex_psm != kGpuPsmT4Hh)
         r |= kRejTexFormat;
-      if (s.tex_tfx > 1) r |= kRejTfx;  // HIGHLIGHT: tier 4
+      if (s.tex_tfx > 1) r |= kRejTfx;  // HIGHLIGHT: fora
     } else if (is_sprite) {
       // T2 texop: so fonte CT32. Indexado/CT24/CT16 = tier 4
       // (indexado e onde vive o HUD; CT24 tem alfa ambiguo entre
@@ -252,7 +261,19 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
       if (s.tex_psm != kGpuPsmCt32) r |= kRejTexFormat;
     }
   }
-  if (abe && !d.blend_identity) r |= kRejBlendEq;
+  // Blend real de TRI entra no T3 quando a equacao tem forma
+  // dual-source exata a +-1 LSB (gpu_blend_state: C!=DstAlpha,
+  // beta!=1+C/128); sprite blend real segue fora (HUD).
+  // Log qhgu rej_blendeq=333279.
+  if (abe && !d.blend_identity) {
+    const uint32_t ba = uint32_t(s.alpha_reg & 3u);
+    const uint32_t bb = uint32_t((s.alpha_reg >> 2) & 3u);
+    const uint32_t bc = uint32_t((s.alpha_reg >> 4) & 3u);
+    const uint32_t bd = uint32_t((s.alpha_reg >> 6) & 3u);
+    const bool dual_ok = is_tri && alpha_valid(s.alpha_reg) &&
+                         bc != 1u /*C=DstAlpha*/ && !(ba == 1u && bb != 1u && bd == 1u);
+    if (!dual_ok) r |= kRejBlendEq;
+  }
   if (abe && (s.pabe || !s.colclamp)) r |= kRejBlendEq;  // CPU pula
   if (atest && afail != 0) r |= kRejAtestFail;
   if (s.fbmsk != 0) r |= kRejFbmsk;
@@ -279,46 +300,42 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
     shape = (!tme && !abe && !fge && !atest) ? 1 : 3;
   else if (is_sprite)
     shape = 2;
-  d.tier = (shape > 0 && r == kRejNone) ? shape : 0;
+  // Feedback de tri nao e recusa dura: sink confere footprint
+  // amostrado x dirty do RT/bbox do batch e recusa contado
+  // (replay apos materializar) so se cruza de verdade.
+  d.feedback = is_tri && (r & kRejFeedback) != 0;
+  const uint32_t r_hard = d.feedback ? (r & ~kRejFeedback) : r;
+  d.tier = (shape > 0 && r_hard == kRejNone) ? shape : 0;
   d.eligible = d.tier > 0;
   d.ztest = s.zte;
   d.zwrite = !s.zmsk;
   d.zfunc = s.zte ? s.ztst : 1u;  // so escreve = ALWAYS
 
-  // Chave de estado p/ batch/run: so campos que mudam o draw GPU.
-  // Flat x IIP e tipo 3/4/5 nao quebram batch sem TME (cor por
-  // vertice ja expandida); com TME o IIP muda a modulacao (paleta
-  // crua x modulada) e entra. FOGCOL/TEX1 entram quando vivos p/
-  // o sink futuro nao herdar estado velho (hoje fog/filtro off
-  // por contrato, ver cabecalho).
+  // Chave de batch: so o que o sink nao troca por segmento.
+  // Log qhgu (rt4): flush_state=514235 p/ 701284 divertidos --
+  // clamp_reg (regiao do atlas por objeto) e afins mudavam quase
+  // toda prim, batch ~1,3 prim caia no refuse_small e replayava
+  // na CPU (672297 prims), e cada replay/barreira matava epoch+
+  // cache de textura (tex_hit=0, upload 4MB x255). Campos por
+  // prim viram GpuSegState (uniform/estado por draw no sink,
+  // restaurado por prim no replay): clamp, alpha identidade,
+  // test/atest, zte/zmsk/ztst, scissor, tfx/tcc, abe/fge,
+  // fogcol, tex1 (fog/filtro ignorados dos dois lados). Batch
+  // quebra so em tier, tme/iip, FB, Z (zbp/zpsm = chave do
+  // epoch residente), textura/CLUT/texa (decode/upload unico).
   uint64_t h = 0x243F6A8885A308D3ull;
   h = mix(h, uint64_t(d.tier));
-  h = mix(h, s.prim & ((1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) |
-                        (1u << 10)));  // tme/fge/abe/aa1/fix
+  h = mix(h, s.prim & (1u << 4));  // tme
   if (tme && is_tri) h = mix(h, iip ? 1u : 0u);
   h = mix(h, uint64_t(s.fbp) | (uint64_t(s.fbw) << 16) |
                  (uint64_t(s.frame_psm) << 24) | (uint64_t(s.fbmsk) << 32));
-  h = mix(h, uint64_t(s.zbp) | (uint64_t(s.zpsm) << 16) |
-                 (uint64_t(s.ztst) << 24) | (s.zte ? 1ull << 28 : 0) |
-                 (s.zmsk ? 1ull << 29 : 0));
-  // TEST: so bits vivos (atest desligado ignora atst/aref/afail).
-  h = mix(h, atest ? (s.test_reg & 0x7FFFFull)
-                   : (s.test_reg & ((1ull << 14) | (1ull << 16) |
-                                    (3ull << 17))));
-  if (abe) h = mix(h, s.alpha_reg);
-  if (fge) h = mix(h, uint64_t(s.fogcol));
-  h = mix(h, uint64_t(uint32_t(s.sc_x0)) | (uint64_t(uint32_t(s.sc_y0)) << 16) |
-                 (uint64_t(uint32_t(s.sc_x1)) << 32) |
-                 (uint64_t(uint32_t(s.sc_y1)) << 48));
+  h = mix(h, uint64_t(s.zbp) | (uint64_t(s.zpsm) << 16));
   if (tme) {
     h = mix(h, uint64_t(s.tex_tbp0) | (uint64_t(s.tex_tbw) << 16) |
                    (uint64_t(s.tex_psm) << 24) | (uint64_t(s.tex_tw) << 32) |
-                   (uint64_t(s.tex_th) << 40) | (uint64_t(s.tex_tfx) << 48) |
-                   (s.tex_tcc ? 1ull << 52 : 0));
+                   (uint64_t(s.tex_th) << 40));
     h = mix(h, uint64_t(s.tex_cbp) | (uint64_t(s.tex_cpsm) << 16) |
                    (uint64_t(s.tex_csa) << 24) | (s.tex_csm ? 1ull << 32 : 0));
-    h = mix(h, s.clamp_reg);
-    h = mix(h, s.tex1_reg);
     h = mix(h, s.clut_gen);  // CLUT recarregada = outro batch
     h = mix(h, uint64_t(s.texa_ta0) | (uint64_t(s.texa_ta1) << 8) |
                    (s.texa_aem ? 1ull << 16 : 0));
