@@ -1056,7 +1056,7 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu "
       "rt23=%llu/%llu/%llu/%llu/%llu "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt27=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt27b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu/%llu hotpin%llu victimhot%llu/%llu "
       "resetdefrag%llu refusethrash%llu variantevict%llu/%llu "
       "hudredraw%llu/%llu cpuskip%llu bounds%llu epochmis%llu "
@@ -1431,7 +1431,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt27 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt27b win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1453,7 +1453,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "refuse_win=%s errors=%s state ready=%d dead=%d "
       "bringup=%d last_err=%s "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt27=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt27b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu hotpin%llu victimhot%llu resetdefrag%llu "
       "refusethrash%llu variantevict%llu hudredraw%llu/%llu "
       "cpuskip%llu bounds%llu epochmis%llu "
@@ -3053,7 +3053,7 @@ bool Deko3dSink::Impl::materialize_slot(
     rects_c = rt.dirty_rects;
     rects_z = rt.dirty_z_rects;
   } else {
-    // rt27 clip: so celulas de pagina tocadas mergeiam agora
+    // rt27b clip: so celulas de pagina tocadas mergeiam agora
     // (rb/merge eram o maior custo: 71MB/252ms por janela);
     // resto do dirty segue residente p/ a barreira real.
     // Particao exata clip+resto=rect (sem gap, sem overlap).
@@ -4563,7 +4563,7 @@ bool Deko3dSink::direct_present_prepare5(
                             DkInvalidateFlags_Descriptors |
                             DkInvalidateFlags_Zcull);
       };
-      // rt27 duas fases: RT->staging, fence, amostra nz na
+      // rt27b duas fases: RT->staging, fence, amostra nz na
       // CPU, so entao staging->held. Snapshot preto/parcial
       // (seed de VRAM preta, cenario preto que volta) e
       // rejeitado ANTES de sobrescrever o held bom.
@@ -4611,7 +4611,7 @@ bool Deko3dSink::direct_present_prepare5(
                 dkMemBlockGetCpuAddr(im.staging[slot])) +
             kOffColor);
         const uint64_t total = uint64_t(w) * uint64_t(h);
-        for (uint64_t i = 0; i < total; i += 64) {  // rt27 amostra
+        for (uint64_t i = 0; i < total; i += 64) {  // rt27b amostra
           ++snap_sampled;
           if (px[i] & 0x00FFFFFFu) ++snap_nz;
         }

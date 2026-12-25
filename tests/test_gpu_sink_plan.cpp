@@ -3245,6 +3245,133 @@ static void test_rt27_pure() {
   std::printf("rt27_pure: HUD/cena/preto/clip/watchdog OK\n");
 }
 
+// rt27b (bloqueios GPT rt27): stall com fila vazia era
+// invisivel e try_to_lock falhava em silencio. Tres stalls
+// separados; espera legitima (present vivo) nunca declara.
+static void test_rt27b_pure() {
+  using namespace ur::gs;
+  auto base = [] {
+    GpuStallInput in;
+    in.armed = true;
+    return in;
+  };
+  // Ocioso legitimo: fila vazia, produtor/present avancando
+  // (idades ~0), worker sem Execute aberto: nada.
+  {
+    auto in = base();
+    in.worker_no_progress_ms = 60000;  // completed parado
+    const auto d = gpu_stall_decision(in);
+    CHECK(!d.worker_warn && !d.worker_dead);
+    CHECK(!d.producer_warn && !d.producer_dead);
+    CHECK(!d.queue_lock_warn && !d.queue_lock_dead);
+  }
+  // Worker: pendente sem progresso warn 1s/dead 5s.
+  {
+    auto in = base();
+    in.pending_chunks = 3;
+    in.worker_no_progress_ms = 999;
+    CHECK(!gpu_stall_decision(in).worker_warn);
+    in.worker_no_progress_ms = 1000;
+    auto d = gpu_stall_decision(in);
+    CHECK(d.worker_warn && !d.worker_dead);
+    in.worker_no_progress_ms = 5000;
+    d = gpu_stall_decision(in);
+    CHECK(d.worker_warn && d.worker_dead);
+  }
+  // Worker: Execute unico preso com fila VAZIA declara.
+  {
+    auto in = base();
+    in.worker_exec_age_ms = 5000;
+    const auto d = gpu_stall_decision(in);
+    CHECK(d.worker_dead && !d.producer_dead);
+  }
+  // Produtor w1g6: fila vazia, produtor+present congelados.
+  {
+    auto in = base();
+    in.producer_no_progress_ms = 1000;
+    in.present_no_progress_ms = 1000;
+    auto d = gpu_stall_decision(in);
+    CHECK(d.producer_warn && !d.producer_dead);
+    in.producer_no_progress_ms = 60000;
+    in.present_no_progress_ms = 5000;
+    d = gpu_stall_decision(in);
+    CHECK(d.producer_dead && !d.worker_dead);
+  }
+  // Espera legitima: produtor congelado, present VIVO
+  // (loading/menu/filme): warn tardio, NUNCA dead.
+  {
+    auto in = base();
+    in.producer_no_progress_ms = 60000;
+    in.present_no_progress_ms = 16;
+    const auto d = gpu_stall_decision(in);
+    CHECK(d.producer_warn && !d.producer_dead);
+    in.producer_no_progress_ms = 5000;
+    CHECK(!gpu_stall_decision(in).producer_warn);
+  }
+  // Present congelado mas produtor avancando: sem producer.
+  {
+    auto in = base();
+    in.present_no_progress_ms = 60000;
+    const auto d = gpu_stall_decision(in);
+    CHECK(!d.producer_warn && !d.producer_dead);
+  }
+  // Boot nao armado: produtor+present parados nao declara.
+  {
+    auto in = base();
+    in.armed = false;
+    in.producer_no_progress_ms = 60000;
+    in.present_no_progress_ms = 60000;
+    const auto d = gpu_stall_decision(in);
+    CHECK(!d.producer_warn && !d.producer_dead);
+  }
+  // Queue lock: contencao continua warn/dead nomeados,
+  // independente de fila/produtor.
+  {
+    auto in = base();
+    in.queue_lock_held_ms = 999;
+    CHECK(!gpu_stall_decision(in).queue_lock_warn);
+    in.queue_lock_held_ms = 1000;
+    auto d = gpu_stall_decision(in);
+    CHECK(d.queue_lock_warn && !d.queue_lock_dead);
+    in.queue_lock_held_ms = 5000;
+    d = gpu_stall_decision(in);
+    CHECK(d.queue_lock_dead);
+  }
+  // Suspend/clock jump: gap de tick reseta, nao declara
+  // mesmo com todas as idades estouradas.
+  {
+    auto in = base();
+    in.tick_gap_ms = 60000;
+    in.pending_chunks = 8;
+    in.worker_no_progress_ms = 60000;
+    in.producer_no_progress_ms = 60000;
+    in.present_no_progress_ms = 60000;
+    in.queue_lock_held_ms = 60000;
+    const auto d = gpu_stall_decision(in);
+    CHECK(d.reset_baseline && !d.worker_dead &&
+          !d.producer_dead && !d.queue_lock_dead);
+  }
+  // Ja morto: decisao vazia (sem re-declarar).
+  {
+    auto in = base();
+    in.stream_dead = true;
+    in.pending_chunks = 8;
+    in.worker_no_progress_ms = 60000;
+    in.producer_no_progress_ms = 60000;
+    in.present_no_progress_ms = 60000;
+    in.queue_lock_held_ms = 60000;
+    const auto d = gpu_stall_decision(in);
+    CHECK(!d.worker_dead && !d.producer_dead &&
+          !d.queue_lock_dead);
+  }
+  // Quarentena: reuso so vivo + mesma epoch.
+  CHECK(gpu_chunk_reuse_ok(false, 7, 7));
+  CHECK(!gpu_chunk_reuse_ok(true, 7, 7));
+  CHECK(!gpu_chunk_reuse_ok(false, 7, 8));
+  std::printf("rt27b_pure: worker/producer/queue_lock/"
+              "quarentena OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -3296,6 +3423,7 @@ int main() {
   test_rt25_pure();
   test_rt26_pure();
   test_rt27_pure();
+  test_rt27b_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

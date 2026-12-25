@@ -2731,6 +2731,86 @@ inline constexpr bool gpu_watchdog_stall_declare(
   return !stream_dead && pending_chunks > 0 &&
          dead_ms > 0 && no_progress_ms >= dead_ms;
 }
+// rt27b (bloqueios GPT rt27): o stall rt27 so declarava com
+// pending>0 -- EE travado ANTES de publicar (fila vazia) era
+// invisivel, e try_to_lock falhando pulava o ciclo em
+// silencio. Tres stalls SEPARADOS, decisao pura:
+// - worker_stall: pendente>0 sem completed avancar OU um
+//   unico Execute aberto alem do teto (chunk preso mesmo com
+//   fila vazia). Warn 1s, dead no teto (5s).
+// - producer_stall: heartbeat do produtor (seq de Enqueue de
+//   trabalho GS, sem Present) congelado. Espera legitima
+//   (loading/menu/filme) mantem o latch de present chamando
+//   Present/Sync: produtor congelado com present vivo so
+//   AVISA (warn tardio 10s), nunca declara morto. Dead so
+//   com produtor E present congelados alem do teto --
+//   assinatura w1g6 (present/heartbeat param, EE gira).
+//   So armado depois de produtor+present+publish reais
+//   (boot nao declara). Tick do watchdog com gap grande
+//   (suspend/clock jump) reseta baselines: nao e stall.
+// - queue_lock_stall: try_to_lock do mutex da fila falhando
+//   continuo. Warn 1s, dead no teto; no dead o stream e
+//   marcado morto por atomico SEM tocar a fila (quem segura
+//   o mutex pode estar dentro dela) -- quarentena, nunca
+//   reuso de chunk/buffer acessivel por thread antiga.
+// Reuso de buffer (spare) so com stream vivo E mesma epoch
+// de quando o chunk saiu da fila; pos-morte = quarentena.
+inline constexpr uint64_t kGpuProducerWarnSlowMs = 10000;
+inline constexpr uint64_t kGpuWatchdogTickGapResetMs = 2000;
+struct GpuStallInput {
+  bool stream_dead = false;
+  bool armed = false;  // produtor+present+publish ja reais
+  uint64_t pending_chunks = 0;
+  uint64_t worker_no_progress_ms = 0;  // completed congelado
+  uint64_t worker_exec_age_ms = 0;     // Execute aberto
+  uint64_t producer_no_progress_ms = 0;
+  uint64_t present_no_progress_ms = 0;
+  uint64_t queue_lock_held_ms = 0;  // try_to_lock falhando
+  uint64_t tick_gap_ms = 0;         // gap entre ticks
+  uint64_t dead_ms = kGpuWatchdogDeadMs;
+};
+struct GpuStallDecision {
+  bool reset_baseline = false;
+  bool worker_warn = false, worker_dead = false;
+  bool producer_warn = false, producer_dead = false;
+  bool queue_lock_warn = false, queue_lock_dead = false;
+};
+inline constexpr GpuStallDecision gpu_stall_decision(
+    const GpuStallInput& in) {
+  GpuStallDecision d;
+  if (in.tick_gap_ms > kGpuWatchdogTickGapResetMs) {
+    d.reset_baseline = true;
+    return d;
+  }
+  if (in.stream_dead || in.dead_ms == 0) return d;
+  const uint64_t worker_ms =
+      in.pending_chunks > 0
+          ? (in.worker_no_progress_ms > in.worker_exec_age_ms
+                 ? in.worker_no_progress_ms
+                 : in.worker_exec_age_ms)
+          : in.worker_exec_age_ms;
+  d.worker_warn = worker_ms >= 1000;
+  d.worker_dead = worker_ms >= in.dead_ms;
+  if (in.armed) {
+    d.producer_warn =
+        (in.producer_no_progress_ms >= 1000 &&
+         in.present_no_progress_ms >= 1000) ||
+        in.producer_no_progress_ms >= kGpuProducerWarnSlowMs;
+    d.producer_dead =
+        in.producer_no_progress_ms >= in.dead_ms &&
+        in.present_no_progress_ms >= in.dead_ms;
+  }
+  d.queue_lock_warn = in.queue_lock_held_ms >= 1000;
+  d.queue_lock_dead = in.queue_lock_held_ms >= in.dead_ms;
+  return d;
+}
+// Buffer so volta ao pool de reuso com stream vivo e epoch
+// intacta; qualquer morte no meio = quarentena contada.
+inline constexpr bool gpu_chunk_reuse_ok(bool stream_dead,
+                                         uint64_t chunk_epoch,
+                                         uint64_t stream_epoch) {
+  return !stream_dead && chunk_epoch == stream_epoch;
+}
 // Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
 // dims divergentes = kill contado/fallback, nunca copy fora
 // do slot/atlas (GPU fault sem nome no log).

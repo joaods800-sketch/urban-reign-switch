@@ -2756,3 +2756,84 @@ pacing sem cauda, sem stall_dead/stream_dead; tela: HUD
 vida100%/especial segmentada sem meio piscar, cenario sem
 preto, combate minutos sem crash -- se travar, stall_warn/
 dead nomeia o stage (silencio sem stall = outro caminho).
+
+## rt27b (25/12/2026, bloqueios GPT rt27: stall fila vazia + try_to_lock mudo)
+GPT BLOQUEOU rt27 p/ teste controlado: (a) stall so
+declarava com pending_chunks>0 -- EE travado antes de
+publicar (fila vazia) invisivel, assinatura plausivel do
+crash silencioso w1g6 (EE 94% spin, present/heartbeat
+param, zero excecao); (b) try_to_lock em m_queueMutex
+falhando pulava o ciclo sem registrar contencao -- mutex
+preso = watchdog mudo e, pior, declare adquirindo o mutex
+bloquearia em silencio. Provado: furos no codigo rt27.
+Hipotese segue: causa do crash w1g6 nao declarada.
+Correcao rt27b (decisao pura gpu_stall_decision em
+gpu_sink_plan.hpp, 3 stalls separados no log/gate):
+(1) heartbeat independente: producer_seq atomico no
+Enqueue de trabalho GS (Present e Sync de apresentacao
+fora -- latch tem present_seq proprio, present stale nao
+mascara EE girando); producer_stall_dead so com produtor
+E present congelados >=5s e watchdog armado (produtor+
+present+publish reais, linha heartbeat_armed prova
+cobertura; boot nao declara). Present vivo + produtor
+parado = espera legitima (loading/menu/filme): warn
+tardio 10s, nunca dead. Gap de tick >2s (suspend/clock
+jump) reseta baselines. (2) queue_lock_stall: try_to_lock
+falhando continuo conta episodio/total/max, warn 1s,
+dead 5s nomeado; episodio >=250ms loga
+queue_lock_contention ao acabar (rate-limit 5s +
+suppressed contado). Dead sem adquirir o mutex:
+DeclareStreamDeadNoLock marca morto por atomico, acorda
+cvs antes do log, fila intocada em quarentena.
+(3) worker_stall separado: pendente sem progresso OU
+Execute unico aberto >= teto (fila vazia nao esconde
+chunk preso); sem mutex, worker nao declara por dado
+velho (have_queue=0 na linha). (4) quarentena/epoch:
+morte sobe epoch, pendentes+spare movidos p/ m_quarantine
+(nunca reusados/liberados antes do destrutor), worker
+pos-morte quarentena em vez de spare, publish recheca
+morto sob o lock e spare so com stream vivo+mesma epoch
+(gpu_chunk_reuse_ok). Correcoes rt27 intactas (HUD rect
+pequeno+skip nomeado, snapshot anti-preto, clip parcial);
+labels GS-PRESENT/GS-LOGFULL/GS-WATCHDOG/rt27b=hudgpu.
+Auto-revisao adversarial documentada: Sync(Presentation)
+enfileirando mascarava producer_seq (excluido); declare
+NoLock acorda cvs antes de noteQueueDead/log; quarentena
+limitada (pendente<=limit, spare<=64); producer_dead nao
+cura EE girando -- nomeia + fallback, causa segue aberta;
+pre-arm/boot sem cobertura producer (heartbeat_armed
+denuncia). Provas: test_rt27b_pure (ocioso legitimo,
+worker pendente/Execute, producer w1g6, espera legitima
+nunca dead, boot nao armado, queue_lock, suspend reset,
+ja morto, quarentena) + sink_plan ASan/UBSan rc0, golden
+D1195719, check_rt27b_log.py falha no w1g6 (sem labels
+rt27b/heartbeat_armed) e em sintetico relabelado
+(pacing/stale reais), sync+check OK, manifest 36
+regenerado sha256sum -c OK, 5 TUs Switch -Wformat
+-Werror=format rc0 (threaded -O3 sink -O2 present/
+frontend/main -Og; truncacao historica declarada
+-Wno-error=format-truncation), ar fresco 74 build/switch
+(NUNCA gsnull), relink libdeko3d nao-debug, elf2nro
+--nacp, strings v30.1=2 GS-GPU=20 GS-PRESENT rt27b=1
+GS-LOGFULL rt27b=1 GS-WATCHDOG rt27b=21 rt27b=hudgpu=2
+worker_stall=1 producer_stall=1 queue_lock_stall=2
+queue_lock_contention=1 heartbeat_armed=1
+quarantined=2 hudrefresh_win=1 snapblack_win=2
+matclip_savedkb_win=1 v13=0 rt27 antigo fronteira=0
+HOMEBREW=1 NRO0=1. NRO entrega-jogo/urban-gpu-rt27b.nro
+sha256 652bfe92087b485991604f6104000a5acb20964f772d9dc37c755b1dea1c2963
+(90882104 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/stall). Ressalvas:
+EE girando com latch vivo so avisa (nunca dead -- matar
+stream em loading/filme legitimo seria pior); stall
+nomeia onde parou, nao a causa; destrutor join com worker
+preso segue aberto. Gate hardware
+tools/check_rt27b_log.py: heartbeat_armed presente,
+nenhum worker/producer/queue_lock_stall_dead nem
+stream_dead, direct>=24/30 stale/snapinv0,
+hudrefresh_win>0 com hudredraw>0, matclip_savedkb_win>0,
+pacing sem cauda; warns contados/reportados; tela: HUD
+vida100%/especial segmentada sem meio piscar, cenario
+sem preto, combate minutos sem crash -- se travar, o
+stall nomeado diz qual dos tres (silencio sem stall =
+outro caminho).

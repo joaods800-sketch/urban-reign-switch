@@ -327,7 +327,7 @@ class GsNovoBackend final : public GSRasterBackend {
         if (pmode23 != GpuDirectPresentMode::Held)
           core_.flush_gpu_batch(GpuFlushReason::StateChange);
         alignas(16) unsigned char view_buf[256];
-        int snap_state27 = 0;  // rt27 0/1 copiado/2 preto
+        int snap_state27 = 0;  // rt27b 0/1 copiado/2 preto
         const bool prepared =
             core_.gpu_sink()->direct_present_prepare5(
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
@@ -366,7 +366,7 @@ class GsNovoBackend final : public GSRasterBackend {
                                        choice.psm, int(w), int(h));
               ++stats_.rt23_snapshots;
             } else if (snap_state27 == 2) {
-              // rt27 preto rejeitado: held velho segue, idade
+              // rt27b preto rejeitado: held velho segue, idade
               // nao renova (teto 3 limita o congelamento).
               ++stats_.rt27_snap_black;
             } else {
@@ -1303,7 +1303,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt27 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt27b win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "

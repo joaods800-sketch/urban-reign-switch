@@ -183,6 +183,11 @@ private:
     mutable std::deque<uint64_t> m_pendingSinceUs; // v27 idade do chunk
     mutable uint64_t m_queueDepthMax = 0; // v27 (sob m_queueMutex)
     std::vector<std::vector<uint8_t>> m_spare;
+    // rt27b quarentena (sob m_queueMutex): chunks/buffers que
+    // estavam na fila/spare quando o stream foi declarado
+    // morto. Nunca reusados nem liberados antes do destrutor:
+    // thread antiga pode ainda ter ponteiro p/ dentro deles.
+    std::deque<std::vector<uint8_t>> m_quarantine;
     uint64_t m_published = 0u;
     uint64_t m_completed = 0u;
     bool m_stop = false;
@@ -215,6 +220,28 @@ private:
     mutable std::atomic<bool> m_streamDead{false};
     mutable std::atomic<uint64_t> m_watchdogDroppedChunks{0u};
     mutable std::atomic<uint64_t> m_watchdogDroppedBytes{0u};
-    // Sob m_queueMutex: declara morto e descarta pendentes.
+    // rt27b heartbeat independente: seq do produtor (Enqueue
+    // de trabalho GS, sem Present; store sob m_producerMutex)
+    // e seq do latch de present (Present/Sync apresentacao).
+    // Watchdog le os atomicos sem o mutex da fila: progresso
+    // detectavel mesmo com fila vazia ou mutex contendido.
+    mutable std::atomic<uint64_t> m_producerSeq{0u};
+    uint64_t m_producerSeqLocal = 0u; // sob m_producerMutex
+    mutable std::atomic<uint64_t> m_presentCallSeq{0u};
+    // rt27b epoch do stream: sobe na declaracao de morte;
+    // chunk que saiu da fila em epoch velha nunca volta ao
+    // spare (quarentena contada).
+    mutable std::atomic<uint64_t> m_streamEpoch{0u};
+    mutable std::atomic<uint64_t> m_quarantinedChunks{0u};
+    mutable std::atomic<uint64_t> m_quarantinedBytes{0u};
+    // rt27b contencao do mutex da fila vista pelo watchdog
+    // (try_to_lock falhando): episodios/total/max, nomeados.
+    mutable std::atomic<uint64_t> m_queueLockContentionEpisodes{0u};
+    mutable std::atomic<uint64_t> m_queueLockContentionMs{0u};
+    mutable std::atomic<uint64_t> m_queueLockContentionMaxMs{0u};
+    // Sob m_queueMutex: declara morto, quarentena pendentes.
     void DeclareStreamDeadLocked(const char *where) const;
+    // Sem m_queueMutex (mutex preso e o proprio stall):
+    // marca morto por atomico, fila intocada em quarentena.
+    void DeclareStreamDeadNoLock(const char *where) const;
 };

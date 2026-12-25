@@ -330,7 +330,7 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     m_open.reserve(m_publishBytes + 4096u);
     m_worker = std::thread([this]
                            { WorkerLoop(); });
-    // rt27 watchdog independente (crash silencioso w1g6: EE
+    // rt27b watchdog independente (crash silencioso w1g6: EE
     // girando sem publish nunca avaliava o watchdog rt24b).
     m_watchdog = std::thread([this]
                              { WatchdogLoop(); });
@@ -586,6 +586,20 @@ void GSThreadedBackend::SetGpuByDefault(bool enabled)
 void GSThreadedBackend::Enqueue(Op op, const void *payload, uint32_t size)
 {
     std::lock_guard<std::mutex> lock(m_producerMutex);
+    // rt27b heartbeat do produtor: trabalho GS entrando
+    // (Present e Sync de apresentacao fora -- latch tem seq
+    // proprio, senao present stale mascararia EE girando
+    // sem produzir). Store sob o mutex do produtor, sem
+    // RMW no caminho quente.
+    const bool latchOnly =
+        op == Op::Present ||
+        (op == Op::Sync && payload &&
+         readAt<GSSyncReason>(
+             static_cast<const uint8_t *>(payload)) ==
+             GSSyncReason::Presentation);
+    if (!latchOnly)
+        m_producerSeq.store(++m_producerSeqLocal,
+                            std::memory_order_relaxed);
     const uint32_t csr = _mm_getcsr();
     if (csr != m_lastMxcsr)
     {
@@ -640,11 +654,15 @@ void GSThreadedBackend::Enqueue(Op op, const void *payload, uint32_t size)
 // m_queueMutex. Descarta pendentes contados, completa o
 // publicado (drain destrava), present pendente limpo e
 // fila de present declarada morta (nunca readquire).
+// rt27b: pendentes+spare vao p/ QUARENTENA (nunca reusados
+// nem liberados antes do destrutor) e a epoch sobe --
+// chunk em execucao numa thread antiga nao volta ao pool.
 void GSThreadedBackend::DeclareStreamDeadLocked(const char *where) const
 {
     auto *self = const_cast<GSThreadedBackend *>(this);
     if (m_streamDead.exchange(true))
         return;
+    m_streamEpoch.fetch_add(1u, std::memory_order_relaxed);
     uint64_t droppedBytes = 0;
     for (const auto &chunk : m_pending)
         droppedBytes += chunk.size();
@@ -652,27 +670,87 @@ void GSThreadedBackend::DeclareStreamDeadLocked(const char *where) const
                                       std::memory_order_relaxed);
     m_watchdogDroppedBytes.fetch_add(droppedBytes,
                                      std::memory_order_relaxed);
+    uint64_t quarantinedBytes = droppedBytes;
+    for (auto &chunk : self->m_pending)
+        self->m_quarantine.push_back(std::move(chunk));
+    for (auto &chunk : self->m_spare)
+    {
+        quarantinedBytes += chunk.capacity();
+        self->m_quarantine.push_back(std::move(chunk));
+    }
+    m_quarantinedChunks.fetch_add(self->m_quarantine.size(),
+                                  std::memory_order_relaxed);
+    m_quarantinedBytes.fetch_add(quarantinedBytes,
+                                 std::memory_order_relaxed);
     self->m_pending.clear();
     self->m_pendingSinceUs.clear();
+    self->m_spare.clear();
     self->m_completed = self->m_published;
     m_presentPending.store(false, std::memory_order_release);
     m_lastPresentGpu.store(false, std::memory_order_release);
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
     ps2_switch_present::noteQueueDead(where);
-    char wbuf[256];
+    char wbuf[384];
     std::snprintf(wbuf, sizeof(wbuf),
-                  "GS-WATCHDOG rt27 stream_dead where=%s dropped_chunks=%llu "
-                  "dropped_bytes=%llu worker_stage=%u present_stage=%u: "
-                  "publish/drain liberados, chunks novos descartados",
+                  "GS-WATCHDOG rt27b stream_dead where=%s dropped_chunks=%llu "
+                  "dropped_bytes=%llu quarantined_chunks=%llu "
+                  "quarantined_bytes=%llu epoch=%llu worker_stage=%u "
+                  "present_stage=%u: publish/drain liberados, "
+                  "chunks novos descartados, buffers em quarentena",
                   where,
                   (unsigned long long)m_watchdogDroppedChunks.load(
                       std::memory_order_relaxed),
                   (unsigned long long)m_watchdogDroppedBytes.load(
                       std::memory_order_relaxed),
+                  (unsigned long long)m_quarantinedChunks.load(
+                      std::memory_order_relaxed),
+                  (unsigned long long)m_quarantinedBytes.load(
+                      std::memory_order_relaxed),
+                  (unsigned long long)m_streamEpoch.load(
+                      std::memory_order_relaxed),
                   m_workerStage.load(std::memory_order_relaxed),
                   ps2_switch_present::presentStage());
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Error, wbuf);
+#endif
+    m_doneCv.notify_all();
+    m_workCv.notify_all();
+}
+
+// rt27b queue_lock_stall_dead: quem segura m_queueMutex
+// esta preso; adquirir p/ declarar bloquearia o watchdog
+// em silencio (furo rt27). Marca morto SO por atomico:
+// fila/spare intocados em quarentena implicita (publish e
+// worker checam m_streamDead antes de qualquer reuso),
+// cvs acordadas sem o mutex. Pendentes nao sao limpos --
+// nao da p/ tocar a fila sem o mutex, e nao se finge que deu.
+void GSThreadedBackend::DeclareStreamDeadNoLock(const char *where) const
+{
+    if (m_streamDead.exchange(true))
+        return;
+    m_streamEpoch.fetch_add(1u, std::memory_order_relaxed);
+    m_presentPending.store(false, std::memory_order_release);
+    m_lastPresentGpu.store(false, std::memory_order_release);
+    // Acorda quem espera ANTES de log/noteQueueDead: se o
+    // caminho de log prender, a recuperacao ja andou.
+    m_doneCv.notify_all();
+    m_workCv.notify_all();
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+    ps2_switch_present::noteQueueDead(where);
+    char wbuf[384];
+    std::snprintf(wbuf, sizeof(wbuf),
+                  "GS-WATCHDOG rt27b stream_dead where=%s "
+                  "queue_lock_held=1 epoch=%llu worker_stage=%u "
+                  "present_stage=%u: morto por atomico, fila "
+                  "intocada em quarentena, publish descarta",
+                  where,
+                  (unsigned long long)m_streamEpoch.load(
+                      std::memory_order_relaxed),
+                  m_workerStage.load(std::memory_order_relaxed),
+                  ps2_switch_present::presentStage());
+    urban::log::write(urban::log::Category::Gs,
+                      urban::log::Level::Error, wbuf);
+    urban::log::appendCrashLine(wbuf);
 #endif
     m_doneCv.notify_all();
     m_workCv.notify_all();
@@ -693,9 +771,23 @@ void GSThreadedBackend::PublishLocked()
         return;
     }
     ps2x::asyncvif::traceNoteGsPublish(); // v18.8: saida pacing -> 1o publish GS
+    const uint64_t publishEpoch =
+        m_streamEpoch.load(std::memory_order_relaxed); // rt27b
     std::vector<uint8_t> next;
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
+        // rt27b: morte declarada enquanto esperava o mutex --
+        // recheca sob o lock, nunca enfileira pos-morte nem
+        // pega buffer do spare quarentenado.
+        if (m_streamDead.load(std::memory_order_relaxed))
+        {
+            m_watchdogDroppedChunks.fetch_add(1, std::memory_order_relaxed);
+            m_watchdogDroppedBytes.fetch_add(m_open.size(),
+                                             std::memory_order_relaxed);
+            m_open.clear();
+            m_presentPending.store(false, std::memory_order_release);
+            return;
+        }
         // v20.00 A: espera do produtor por vaga na fila (idade do
         // backlog); so cronometra quando a fila esta cheia.
         if (!m_stop && m_pending.size() >= m_queueChunkLimit)
@@ -729,7 +821,7 @@ void GSThreadedBackend::PublishLocked()
                 {
                     char ebuf[320];
                     std::snprintf(ebuf, sizeof(ebuf),
-                                  "GS-WATCHDOG rt27 publish_wait_exception what=%s: "
+                                  "GS-WATCHDOG rt27b publish_wait_exception what=%s: "
                                   "stream GS declarado morto, pendentes descartados "
                                   "contados, produtor liberado",
                                   e.what());
@@ -744,7 +836,7 @@ void GSThreadedBackend::PublishLocked()
                     if (ur::gs::gpu_fault_recovery(
                             false, m_streamDead.load(std::memory_order_relaxed)) ==
                         ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                        DeclareStreamDeadLocked("watchdog publish exception rt27");
+                        DeclareStreamDeadLocked("watchdog publish exception rt27b");
                     break;
                 }
                 catch (...)
@@ -753,7 +845,7 @@ void GSThreadedBackend::PublishLocked()
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Error,
-                                      "GS-WATCHDOG rt27 publish_wait_exception "
+                                      "GS-WATCHDOG rt27b publish_wait_exception "
                                       "what=unknown: stream GS declarado morto, "
                                       "pendentes descartados contados, produtor liberado");
 #endif
@@ -761,7 +853,7 @@ void GSThreadedBackend::PublishLocked()
                     if (ur::gs::gpu_fault_recovery(
                             false, m_streamDead.load(std::memory_order_relaxed)) ==
                         ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                        DeclareStreamDeadLocked("watchdog publish exception rt27");
+                        DeclareStreamDeadLocked("watchdog publish exception rt27b");
                     break;
                 }
                 if (waitDone)
@@ -779,7 +871,7 @@ void GSThreadedBackend::PublishLocked()
                         noProgressMs, ur::gs::kGpuWatchdogDeadMs) ==
                     ur::gs::GpuWatchdogDecision::DeclareDeadDrop)
                 {
-                    DeclareStreamDeadLocked("watchdog publish rt27");
+                    DeclareStreamDeadLocked("watchdog publish rt27b");
                     break;
                 }
                 // Log FORA do mutex (fflush SD nao pode segurar
@@ -788,7 +880,7 @@ void GSThreadedBackend::PublishLocked()
                 const uint64_t nowUs = queueNowUs();
                 const uint64_t execStart = m_workerExecStartUs.load(std::memory_order_relaxed);
                 std::snprintf(wbuf, sizeof(wbuf),
-                              "GS-WATCHDOG rt27 publish_wait pending=%zu/%zu completed=%llu published=%llu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu present_pending=%d",
+                              "GS-WATCHDOG rt27b publish_wait pending=%zu/%zu completed=%llu published=%llu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu present_pending=%d",
                               m_pending.size(), m_queueChunkLimit,
                               (unsigned long long)m_completed,
                               (unsigned long long)m_published,
@@ -829,7 +921,13 @@ void GSThreadedBackend::PublishLocked()
         if (m_pending.size() > m_queueDepthMax)
             m_queueDepthMax = m_pending.size();
         ++m_published;
-        if (!m_spare.empty())
+        // rt27b: spare so com stream vivo (morte durante a
+        // espera ja retornou acima; reuso pos-morte nunca).
+        if (!m_spare.empty() &&
+            ur::gs::gpu_chunk_reuse_ok(
+                m_streamDead.load(std::memory_order_relaxed),
+                publishEpoch,
+                m_streamEpoch.load(std::memory_order_relaxed)))
         {
             next = std::move(m_spare.back());
             m_spare.pop_back();
@@ -874,7 +972,7 @@ void GSThreadedBackend::Drain() const
         {
             char ebuf[320];
             std::snprintf(ebuf, sizeof(ebuf),
-                          "GS-WATCHDOG rt27 drain_wait_exception what=%s: "
+                          "GS-WATCHDOG rt27b drain_wait_exception what=%s: "
                           "stream GS declarado morto, pendentes descartados "
                           "contados, drain liberado",
                           e.what());
@@ -889,7 +987,7 @@ void GSThreadedBackend::Drain() const
             if (ur::gs::gpu_fault_recovery(
                     false, m_streamDead.load(std::memory_order_relaxed)) ==
                 ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                DeclareStreamDeadLocked("watchdog drain exception rt27");
+                DeclareStreamDeadLocked("watchdog drain exception rt27b");
             break;
         }
         catch (...)
@@ -898,7 +996,7 @@ void GSThreadedBackend::Drain() const
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
             urban::log::write(urban::log::Category::Gs,
                               urban::log::Level::Error,
-                              "GS-WATCHDOG rt27 drain_wait_exception "
+                              "GS-WATCHDOG rt27b drain_wait_exception "
                               "what=unknown: stream GS declarado morto, "
                               "pendentes descartados contados, drain liberado");
 #endif
@@ -906,7 +1004,7 @@ void GSThreadedBackend::Drain() const
             if (ur::gs::gpu_fault_recovery(
                     false, m_streamDead.load(std::memory_order_relaxed)) ==
                 ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                DeclareStreamDeadLocked("watchdog drain exception rt27");
+                DeclareStreamDeadLocked("watchdog drain exception rt27b");
             break;
         }
         if (waitDone)
@@ -924,14 +1022,14 @@ void GSThreadedBackend::Drain() const
                 noProgressMs, ur::gs::kGpuWatchdogDeadMs) ==
             ur::gs::GpuWatchdogDecision::DeclareDeadDrop)
         {
-            DeclareStreamDeadLocked("watchdog drain rt27");
+            DeclareStreamDeadLocked("watchdog drain rt27b");
             break;
         }
         char wbuf[320];
         const uint64_t nowUs = queueNowUs();
         const uint64_t execStart = m_workerExecStartUs.load(std::memory_order_relaxed);
         std::snprintf(wbuf, sizeof(wbuf),
-                      "GS-WATCHDOG rt27 drain_wait completed=%llu target=%llu pending=%zu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu",
+                      "GS-WATCHDOG rt27b drain_wait completed=%llu target=%llu pending=%zu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu",
                       (unsigned long long)m_completed,
                       (unsigned long long)target, m_pending.size(),
                       m_workerStage.load(std::memory_order_relaxed),
@@ -949,98 +1047,299 @@ void GSThreadedBackend::Drain() const
     }
 }
 
-// rt27 watchdog independente (log w1g6: present para
+// rt27b watchdog independente (log w1g6: present para
 // 1140/66,96s, heartbeat para 67,82s, EE gira 94% ate
-// 73,32s, zero excecao/watchdog/stream -- silencioso). O
-// watchdog rt24b so avaliava dentro de publish/drain do EE;
-// EE girando sem publicar = nunca avaliava. Esta thread
-// avalia sozinha: pendente>0 sem progresso do worker =
-// stall nomeado a cada 1s (stage/present_stage/chunk/
-// exec_age persistidos no log com flush por linha) e, no
-// teto kGpuWatchdogDeadMs, stream morto declarado com a
-// MESMA recuperacao rt24b (sem enfraquecer watchdog/
-// fallback). Sem pendente = ocioso legitimo, nunca declara.
-// Causa nao e declarada: stall nomeia onde parou, nao por que.
+// 73,32s, zero excecao/watchdog/stream -- silencioso).
+// Bloqueios GPT rt27 fechados: stall rt27 so declarava com
+// pending>0 (EE travado antes de publicar = invisivel) e
+// try_to_lock falhando pulava o ciclo em silencio. Agora
+// tres stalls SEPARADOS (decisao pura gpu_stall_decision):
+// worker_stall (pendente sem progresso ou Execute preso),
+// producer_stall (heartbeat do produtor + latch de present
+// congelados; present vivo = espera legitima, so warn),
+// queue_lock_stall (mutex da fila preso continuo, contado
+// e nomeado; dead marca morto por atomico sem tocar a
+// fila). Mesma recuperacao rt24b, sem enfraquecer watchdog/
+// fallback/held. Causa nao e declarada: stall nomeia onde
+// parou, nao por que.
 void GSThreadedBackend::WatchdogLoop()
 {
-    uint64_t lastCompleted = 0;
-    auto lastProgress = std::chrono::steady_clock::now();
-    auto lastWarn = lastProgress;
-    bool haveBase = false;
+    using Clock = std::chrono::steady_clock;
+    auto msSince = [](Clock::time_point from, Clock::time_point to) {
+        return uint64_t(std::chrono::duration_cast<
+                        std::chrono::milliseconds>(to - from)
+                            .count());
+    };
+    auto lastTick = Clock::now();
+    uint64_t lastCompleted = 0, lastProducerSeq = 0;
+    uint64_t lastPresentSeq = 0;
+    auto lastWorkerProgress = lastTick;
+    auto lastProducerProgress = lastTick;
+    auto lastPresentProgress = lastTick;
+    auto lastWorkerWarn = lastTick - std::chrono::seconds(10);
+    auto lastProducerWarn = lastWorkerWarn;
+    auto lastQueueWarn = lastWorkerWarn;
+    auto lastContentionLog = lastWorkerWarn;
+    bool haveBase = false, armed = false, armedLogged = false;
+    bool lockHeld = false;
+    auto lockHeldSince = lastTick;
+    uint64_t contentionSuppressed = 0;
     while (!m_watchdogStop.load(std::memory_order_relaxed))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const auto now = Clock::now();
+        const uint64_t tickGapMs = msSince(lastTick, now);
+        lastTick = now;
         if (m_streamDead.load(std::memory_order_relaxed))
             continue;
-        uint64_t completed = 0, published = 0;
+        // Heartbeats atomicos: legiveis mesmo com fila vazia
+        // ou mutex da fila contendido.
+        const uint64_t producerSeq =
+            m_producerSeq.load(std::memory_order_relaxed);
+        const uint64_t presentSeq =
+            m_presentCallSeq.load(std::memory_order_relaxed);
+        uint64_t completed = lastCompleted, published = 0;
         size_t pending = 0;
+        bool haveQueue = false, stop = false;
         {
             std::unique_lock<std::mutex> lock(m_queueMutex,
                                               std::try_to_lock);
-            if (!lock.owns_lock())
-                continue;  // mutex ocupado: proximo tick
-            completed = m_completed;
-            published = m_published;
-            pending = m_pending.size();
-            if (m_stop)
-                return;
+            if (lock.owns_lock())
+            {
+                haveQueue = true;
+                completed = m_completed;
+                published = m_published;
+                pending = m_pending.size();
+                stop = m_stop;
+                if (lockHeld)
+                {
+                    // Episodio de contencao acabou: conta e,
+                    // se foi longo, nomeia (nunca silencio).
+                    const uint64_t heldMs =
+                        msSince(lockHeldSince, now);
+                    lockHeld = false;
+                    m_queueLockContentionEpisodes.fetch_add(
+                        1, std::memory_order_relaxed);
+                    m_queueLockContentionMs.fetch_add(
+                        heldMs, std::memory_order_relaxed);
+                    queueStoreMax(m_queueLockContentionMaxMs,
+                                  heldMs);
+                    if (heldMs >= 250 &&
+                        msSince(lastContentionLog, now) >= 5000)
+                    {
+                        lastContentionLog = now;
+                        char cbuf[320];
+                        std::snprintf(
+                            cbuf, sizeof(cbuf),
+                            "GS-WATCHDOG rt27b queue_lock_contention "
+                            "held_ms=%llu episodes=%llu total_ms=%llu "
+                            "max_ms=%llu suppressed=%llu",
+                            (unsigned long long)heldMs,
+                            (unsigned long long)
+                                m_queueLockContentionEpisodes.load(
+                                    std::memory_order_relaxed),
+                            (unsigned long long)
+                                m_queueLockContentionMs.load(
+                                    std::memory_order_relaxed),
+                            (unsigned long long)
+                                m_queueLockContentionMaxMs.load(
+                                    std::memory_order_relaxed),
+                            (unsigned long long)contentionSuppressed);
+                        contentionSuppressed = 0;
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+                        urban::log::write(urban::log::Category::Gs,
+                                          urban::log::Level::Error,
+                                          cbuf);
+#else
+                        std::fprintf(stderr, "%s\n", cbuf);
+#endif
+                    }
+                    else if (heldMs >= 250)
+                        ++contentionSuppressed;
+                }
+            }
+            else if (!lockHeld)
+            {
+                lockHeld = true;
+                lockHeldSince = now;
+            }
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (!haveBase || completed != lastCompleted || pending == 0)
+        if (stop)
+            return;
+        if (!haveBase ||
+            tickGapMs > ur::gs::kGpuWatchdogTickGapResetMs)
         {
+            // Baseline (boot) ou suspend/clock jump: reseta
+            // relogios, nunca declara por gap do proprio tick.
             lastCompleted = completed;
-            lastProgress = now;
+            lastProducerSeq = producerSeq;
+            lastPresentSeq = presentSeq;
+            lastWorkerProgress = now;
+            lastProducerProgress = now;
+            lastPresentProgress = now;
+            if (lockHeld)
+                lockHeldSince = now;
             haveBase = true;
             continue;
         }
-        const uint64_t noProgressMs = uint64_t(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                now - lastProgress).count());
-        if (noProgressMs < 1000)
-            continue;
-        const bool declare = ur::gs::gpu_watchdog_stall_declare(
-            false, pending, noProgressMs,
-            ur::gs::kGpuWatchdogDeadMs);
-        if (!declare &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                now - lastWarn).count() < 1000)
-            continue;
-        lastWarn = now;
+        if (haveQueue && completed != lastCompleted)
+        {
+            lastCompleted = completed;
+            lastWorkerProgress = now;
+        }
+        if (producerSeq != lastProducerSeq)
+        {
+            lastProducerSeq = producerSeq;
+            lastProducerProgress = now;
+        }
+        if (presentSeq != lastPresentSeq)
+        {
+            lastPresentSeq = presentSeq;
+            lastPresentProgress = now;
+        }
+        if (!armed && producerSeq > 0 && presentSeq > 0 &&
+            published > 0 &&
+            m_workerStarted.load(std::memory_order_relaxed))
+        {
+            armed = true;
+            if (!armedLogged)
+            {
+                armedLogged = true;
+                char abuf[256];
+                std::snprintf(
+                    abuf, sizeof(abuf),
+                    "GS-WATCHDOG rt27b heartbeat_armed "
+                    "producer_seq=%llu present_seq=%llu "
+                    "published=%llu completed=%llu",
+                    (unsigned long long)producerSeq,
+                    (unsigned long long)presentSeq,
+                    (unsigned long long)published,
+                    (unsigned long long)completed);
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+                urban::log::write(urban::log::Category::Gs,
+                                  urban::log::Level::Info, abuf);
+#else
+                std::fprintf(stderr, "%s\n", abuf);
+#endif
+            }
+        }
         const uint64_t nowUs = queueNowUs();
         const uint64_t execStart =
             m_workerExecStartUs.load(std::memory_order_relaxed);
-        char wbuf[384];
-        std::snprintf(wbuf, sizeof(wbuf),
-                      "GS-WATCHDOG rt27 stall_%s pending=%zu completed=%llu published=%llu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu present_pending=%d",
-                      declare ? "dead" : "warn", pending,
-                      (unsigned long long)completed,
-                      (unsigned long long)published,
-                      m_workerStage.load(std::memory_order_relaxed),
-#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
-                      ps2_switch_present::presentStage(),
-#else
-                      0u,
-#endif
-                      (unsigned long long)m_workerChunkSeq.load(
-                          std::memory_order_relaxed),
-                      (unsigned long long)(execStart && nowUs > execStart
-                                               ? (nowUs - execStart) / 1000u
-                                               : 0u),
-                      (unsigned long long)noProgressMs,
-                      m_presentPending.load(std::memory_order_relaxed)
-                          ? 1 : 0);
-#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
-        urban::log::write(urban::log::Category::Gs,
-                          urban::log::Level::Error, wbuf);
-        if (declare)
-            urban::log::appendCrashLine(wbuf);  // sobrevive crash
-#else
-        std::fprintf(stderr, "%s\n", wbuf);
-#endif
-        if (declare)
+        const uint64_t execAgeMs =
+            execStart && nowUs > execStart
+                ? (nowUs - execStart) / 1000u
+                : 0u;
+        ur::gs::GpuStallInput in;
+        in.stream_dead = false;
+        in.armed = armed;
+        // Sem o mutex, pending/completed sao desconhecidos:
+        // worker nao declara por dado velho; queue_lock e
+        // producer (atomicos) seguem avaliados.
+        in.pending_chunks = haveQueue ? pending : 0;
+        in.worker_no_progress_ms =
+            haveQueue ? msSince(lastWorkerProgress, now) : 0;
+        in.worker_exec_age_ms = execAgeMs;
+        in.producer_no_progress_ms =
+            msSince(lastProducerProgress, now);
+        in.present_no_progress_ms =
+            msSince(lastPresentProgress, now);
+        in.queue_lock_held_ms =
+            lockHeld ? msSince(lockHeldSince, now) : 0;
+        in.tick_gap_ms = tickGapMs;
+        in.dead_ms = ur::gs::kGpuWatchdogDeadMs;
+        const ur::gs::GpuStallDecision d =
+            ur::gs::gpu_stall_decision(in);
+        struct StallLine
         {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            DeclareStreamDeadLocked("watchdog stall rt27");
+            const char *name;
+            bool warn, dead;
+            uint64_t warnIntervalMs;
+            Clock::time_point *lastWarn;
+        };
+        StallLine lines[] = {
+            {"worker_stall", d.worker_warn, d.worker_dead, 1000,
+             &lastWorkerWarn},
+            {"producer_stall", d.producer_warn, d.producer_dead,
+             5000, &lastProducerWarn},
+            {"queue_lock_stall", d.queue_lock_warn,
+             d.queue_lock_dead, 1000, &lastQueueWarn},
+        };
+        for (auto &line : lines)
+        {
+            if (!line.warn && !line.dead)
+                continue;
+            if (!line.dead &&
+                msSince(*line.lastWarn, now) < line.warnIntervalMs)
+                continue;
+            *line.lastWarn = now;
+            char wbuf[512];
+            std::snprintf(
+                wbuf, sizeof(wbuf),
+                "GS-WATCHDOG rt27b %s_%s pending=%zu have_queue=%d "
+                "completed=%llu published=%llu producer_seq=%llu "
+                "present_seq=%llu producer_age_ms=%llu "
+                "present_age_ms=%llu queue_lock_held_ms=%llu "
+                "contention_episodes=%llu contention_max_ms=%llu "
+                "worker_stage=%u present_stage=%u worker_chunk=%llu "
+                "exec_age_ms=%llu worker_no_progress_ms=%llu "
+                "present_pending=%d",
+                line.name, line.dead ? "dead" : "warn", pending,
+                haveQueue ? 1 : 0,
+                (unsigned long long)completed,
+                (unsigned long long)published,
+                (unsigned long long)producerSeq,
+                (unsigned long long)presentSeq,
+                (unsigned long long)in.producer_no_progress_ms,
+                (unsigned long long)in.present_no_progress_ms,
+                (unsigned long long)in.queue_lock_held_ms,
+                (unsigned long long)
+                    m_queueLockContentionEpisodes.load(
+                        std::memory_order_relaxed),
+                (unsigned long long)
+                    m_queueLockContentionMaxMs.load(
+                        std::memory_order_relaxed),
+                m_workerStage.load(std::memory_order_relaxed),
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+                ps2_switch_present::presentStage(),
+#else
+                0u,
+#endif
+                (unsigned long long)m_workerChunkSeq.load(
+                    std::memory_order_relaxed),
+                (unsigned long long)execAgeMs,
+                (unsigned long long)in.worker_no_progress_ms,
+                m_presentPending.load(std::memory_order_relaxed)
+                    ? 1 : 0);
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+            urban::log::write(urban::log::Category::Gs,
+                              urban::log::Level::Error, wbuf);
+            if (line.dead)
+                urban::log::appendCrashLine(wbuf);
+#else
+            std::fprintf(stderr, "%s\n", wbuf);
+#endif
+        }
+        if (d.queue_lock_dead)
+        {
+            // Mutex preso e o stall: declarar adquirindo o
+            // mutex bloquearia em silencio. Morto por atomico.
+            DeclareStreamDeadNoLock("watchdog queue_lock_stall rt27b");
+        }
+        else if (d.worker_dead || d.producer_dead)
+        {
+            char where[96];
+            std::snprintf(where, sizeof(where),
+                          "watchdog %s rt27b",
+                          d.worker_dead ? "worker_stall"
+                                        : "producer_stall");
+            // try_to_lock com teto curto: se o mutex prender
+            // entre a avaliacao e aqui, nao bloqueia eterno;
+            // proximo tick vira queue_lock_stall nomeado.
+            std::unique_lock<std::mutex> lock(m_queueMutex,
+                                              std::try_to_lock);
+            if (lock.owns_lock())
+                DeclareStreamDeadLocked(where);
         }
     }
 }
@@ -1068,11 +1367,14 @@ void GSThreadedBackend::WorkerLoop()
     for (;;)
     {
         std::vector<uint8_t> chunk;
+        uint64_t chunkEpoch = 0; // rt27b epoch ao sair da fila
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             const uint64_t idleStartUs = queueNowUs(); // v27
             m_workCv.wait(lock, [&]
                           { return m_stop || !m_pending.empty(); });
+            chunkEpoch =
+                m_streamEpoch.load(std::memory_order_relaxed);
             m_workerIdleUs.fetch_add(queueNowUs() - idleStartUs, std::memory_order_relaxed);
             if (m_stop)
             {
@@ -1094,14 +1396,18 @@ void GSThreadedBackend::WorkerLoop()
         {
             // rt24b: worker destravou depois do watchdog;
             // estado com gap nunca volta a desenhar.
+            // rt27b: buffer em quarentena, nunca volta ao
+            // spare p/ reuso pos-morte.
             m_watchdogDroppedChunks.fetch_add(1, std::memory_order_relaxed);
             m_watchdogDroppedBytes.fetch_add(chunk.size(),
                                              std::memory_order_relaxed);
+            m_quarantinedChunks.fetch_add(1, std::memory_order_relaxed);
+            m_quarantinedBytes.fetch_add(chunk.capacity(),
+                                         std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lock(m_queueMutex);
                 ++m_completed;
-                if (m_spare.size() < 64u)
-                    m_spare.push_back(std::move(chunk));
+                m_quarantine.push_back(std::move(chunk));
             }
             m_doneCv.notify_all();
             continue;
@@ -1151,8 +1457,24 @@ void GSThreadedBackend::WorkerLoop()
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
             ++m_completed;
-            if (m_spare.size() < 64u)
-                m_spare.push_back(std::move(chunk));
+            // rt27b: morte/epoch nova durante o Execute =
+            // quarentena; spare so com stream vivo+epoch.
+            if (ur::gs::gpu_chunk_reuse_ok(
+                    m_streamDead.load(std::memory_order_relaxed),
+                    chunkEpoch,
+                    m_streamEpoch.load(std::memory_order_relaxed)))
+            {
+                if (m_spare.size() < 64u)
+                    m_spare.push_back(std::move(chunk));
+            }
+            else
+            {
+                m_quarantinedChunks.fetch_add(
+                    1, std::memory_order_relaxed);
+                m_quarantinedBytes.fetch_add(
+                    chunk.capacity(), std::memory_order_relaxed);
+                m_quarantine.push_back(std::move(chunk));
+            }
         }
         m_doneCv.notify_all();
     }
@@ -1424,6 +1746,9 @@ void GSThreadedBackend::TextureFlush()
 
 void GSThreadedBackend::Sync(GSSyncReason reason)
 {
+    // rt27b: Sync de apresentacao e latch vivo (idem Present).
+    if (reason == GSSyncReason::Presentation)
+        m_presentCallSeq.fetch_add(1u, std::memory_order_relaxed);
     if (reason == GSSyncReason::Presentation && GSSharedPresent::Active())
         return;
     // v20.00 A: Sync de apresentacao assincrono em ordem na fila GS
@@ -1451,6 +1776,9 @@ void GSThreadedBackend::Sync(GSSyncReason reason)
 
 PresentationFrame GSThreadedBackend::Present(const GSPresentationRequest &request)
 {
+    // rt27b heartbeat do latch (inclui coalescido): present
+    // vivo + produtor parado = espera legitima, nao morte.
+    m_presentCallSeq.fetch_add(1u, std::memory_order_relaxed);
     if (GSSharedPresent::Active())
     {
         Enqueue(Op::Present, &request, sizeof(request));
