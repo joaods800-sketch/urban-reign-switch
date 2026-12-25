@@ -296,6 +296,17 @@ struct Deko3dSinkStats {
   uint64_t rt28_mat_clip_px = 0, rt28_mat_total_px = 0;
   uint64_t rt28_snap_partial_reject = 0;
   uint64_t rt28_snap_cell_min_pct = 100;
+  // rt28b (bloqueio GPT rt28): skip do refresh descartava
+  // hud_deferred no clear. Acumulador so consumido apos
+  // aplicacao confirmada; skip/falha/fallback retem contado,
+  // descarte legitimo (epochmis/sink morto) nomeado.
+  uint64_t rt28b_hud_retained_skip = 0;
+  uint64_t rt28b_hud_retained_fail = 0;
+  uint64_t rt28b_hud_restored = 0;
+  uint64_t rt28b_hud_consumed_refresh = 0;
+  uint64_t rt28b_hud_consumed_snapshot = 0;
+  uint64_t rt28b_hud_discard_epochmis = 0;
+  uint64_t rt28b_hud_discard_kill = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

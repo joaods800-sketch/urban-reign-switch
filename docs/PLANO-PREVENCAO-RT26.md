@@ -95,3 +95,31 @@ possível, (4) contador nomeado + contenção que não mascara,
 (5) gate objetivo no próximo log, (6) revisão separada,
 (7) registro append-only em `docs/LICOES.md`. Sem isso, a
 build não sai — mesmo que “pareça” corrigida.
+
+## rt28b (bloqueio GPT rt28: adiado descartado no skip)
+
+Defeito provado por leitura: em `direct_present_prepare5()`
+o caminho `skip_reason != None` executava
+`held_redraw.clear()` sem recolocar `hud_deferred` (o
+sucesso recolocava). Refresh recusado descartava a
+atualização HUD adiada → parte velha no held (pisca
+residual). Auditoria dos demais clears: epoch mismatch
+(descartava silencioso), snapshot aceito (consumo legítimo
+sem contador), `held_clear_tracking`/kill (descarte sem
+nome); early-returns de flush/fence/snapshot-preto/fallback
+não limpavam, mas sem prova nem contador.
+
+Prevenção implementada: `gpu_hud_accum_settle()` puro é o
+único ponto de clear do acumulador. Só consome após
+aplicação confirmada (refresh com fence OK ou snapshot
+aceito); skip/falha/fallback retêm tudo e recolocam o
+adiado explicitamente; descarte legítimo (epoch mismatch,
+sink morto) devolve contagem p/ contador nomeado
+(`hudretain_win`, `hudfailretain_win`, `hudrestore_win`,
+`huddiscard_epochmis_win`, `hudsnapconsume_win`,
+`hudkilldiscard_win`, `hudpend`). Teste puro
+`test_rt28b_pure` força skip com adiados e prova pendência,
+falha snapshot/fallback sem perda, aplicado/snapshot
+consome, descarte nomeado. Gate `tools/check_rt28b_log.py`:
+`huddefer_win>0` sem retain/failretain/restore = falha
+(perda silenciosa); `hudkilldiscard_win>0` = falha.

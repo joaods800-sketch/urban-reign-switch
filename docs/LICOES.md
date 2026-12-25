@@ -2908,3 +2908,59 @@ key/inv0, stale0, pacing sem cauda, truncado sem nome
 exige GS-STAGE; tela: HUD sem piscar, cenario sem preto,
 combate minutos sem crash -- se crashar, stage.txt diz
 onde estava e stall/excecao nomeia o tipo.
+
+## rt28b (25/12/2026, bloqueio GPT rt28)
+Defeito provado por leitura (nao hipotese): em
+direct_present_prepare5 o caminho skip_reason != None
+executava held_redraw.clear() sem recolocar hud_deferred
+(sucesso recolocava nas linhas seguintes) -- refresh
+recusado descartava a atualizacao HUD adiada e a parte
+velha ficava no held (pisca residual). Auditoria dos
+outros clears: epoch mismatch descartava silencioso,
+snapshot aceito consumia sem contador, held_clear_tracking
+(kill/account_lost) descartava sem nome; flush/fence/
+snapshot-preto/fallback nao limpavam, mas sem prova nem
+contador. Correcao rt28b: gpu_hud_accum_settle() puro e o
+unico ponto de clear do acumulador; so consome apos
+aplicacao confirmada (refresh fence OK ou snapshot
+aceito), skip/falha/fallback retem tudo e recolocam o
+adiado explicitamente (fatia vazia com adiado tambem),
+descarte legitimo epochmis/sink-morto devolve contagem p/
+contador nomeado. Contadores janela hudretain_win/
+hudfailretain_win/hudrestore_win/huddiscard_epochmis_win/
+hudsnapconsume_win/hudkilldiscard_win/hudpend + rt28b=
+cumulativo no format_stats. Watchdog stall, quarentena
+epoch, anti-thrash, held anti-preto/celula, clip readback,
+fallback e HUD vida/especial intactos; nada GPL novo.
+Provas: test_rt28b_pure (skip PxGate forcado com adiados
+provando pendencia vida+especial, skip repetido sem
+duplicar, aplicado consome+recoloca, falha snapshot/
+fallback sem perda, snapshot consome, epochmis/sink-morto
+descarte nomeado) + test_gpu_sink_plan ASan/UBSan rc0,
+golden CRC D1195719, gate tools/check_rt28b_log.py OK em
+sintetico bom e FALHA em defer sem retain/restore e sem
+labels, sync_recomp+check OK, manifest 38 sha256sum -c
+OK, 3 TUs Switch -Wformat -Werror=format rc0 (threaded
+-O3 sink -O2 present -Og; truncacao historica declarada),
+ar fresco 74 objs build/switch (NUNCA gsnull), relink
+libdeko3d nao-debug, elf2nro --nacp, strings v30.1=2
+v13=0 GS-GPU=20 GS-PRESENT rt28b=1 GS-LOGFULL rt28b=1
+GS-WATCHDOG rt28b=24 GS-STAGE rt28b=1 rt28b=hudgpu=2
+heartbeat_armed=1 hudretain/failretain/restore/discard/
+snapconsume/killdiscard=1 hudpend=2 rt28 antigo fronteira=0
+HOMEBREW=1. NRO entrega-jogo/urban-gpu-rt28b.nro sha256
+291338793e4cdd22dc0c0c41311677fcfa10ea953789b154ada71a556f479418
+(90935352 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/held). Ressalvas:
+skip repetido reconta retidos por present (hudpend e a
+pendencia real, teto cap128 com despejo priorizado
+contado); sink morto descarta pendente nomeado
+(hudkilldiscard_win>0 falha no gate); causa do crash/
+preto do 390v segue nao declarada. Gate hardware
+tools/check_rt28b_log.py + stage.txt: heartbeat, sem
+stall_dead/stream_dead/excecao, direct>=24/30,
+hudrefresh_win>0 com hudredraw>0, huddefer_win>0 exige
+retain/failretain/restore>0, hudkilldiscard_win=0,
+epochmis_win seq<=1 key/inv0, stale0, pacing sem cauda;
+tela: HUD vida100%/especial segmentada sem piscar,
+cenario sem preto, combate minutos sem crash.

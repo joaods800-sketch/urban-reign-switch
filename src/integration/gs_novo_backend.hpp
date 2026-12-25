@@ -74,7 +74,7 @@ struct GsNovoBackendStats {
   // snapshot); HUD de dano velho = idade alta na janela.
   uint64_t rt24_held_age_sum = 0, rt24_held_age_max = 0;
   uint64_t rt27_snap_black = 0;  // snapshot preto rejeitado
-  // rt28 stale por motivo (390v stale1-13 sem motivo).
+  // rt28b stale por motivo (390v stale1-13 sem motivo).
   uint64_t rt28_stale_expired = 0, rt28_stale_nosnap = 0;
   uint64_t rt28_stale_key = 0;
 };
@@ -1324,7 +1324,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt28 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt28b win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "

@@ -3481,6 +3481,99 @@ static void test_rt28_pure() {
               "stale/clip/morte OK\n");
 }
 
+// rt28b (bloqueio GPT rt28): skip_reason != None com adiados
+// NAO descarta pendencia; falha snapshot/fallback sem perda;
+// so aplicado/snapshot consome; descarte legitimo nomeado.
+static void test_rt28b_pure() {
+  using namespace ur::gs;
+  const int64_t frame = 640 * 448;
+  auto has = [](const GpuHudRedrawAccum& a, GpuRect r) {
+    for (const GpuRect& e : a.rects) if (e == r) return true;
+    return false;
+  };
+  // Reproducao do defeito: lote > fatia gera adiados e o
+  // gate forca skip (px acima de 1/8 na fatia bruta).
+  {
+    GpuHudRedrawAccum acc;
+    acc.add({20, 20, 320, 40});       // barra de vida
+    for (int s = 0; s < 8; ++s)      // especial segmentada
+      acc.add({20 + s * 28, 420, 44 + s * 28, 432});
+    for (int i = 0; i < 40; ++i)
+      acc.add({(i * 13) % 500, 60 + (i * 7) % 300,
+               (i * 13) % 500 + 60, 60 + (i * 7) % 300 + 40});
+    const GpuHudRefreshSlice sl =
+        gpu_hud_refresh_slice(acc.rects, frame);
+    CHECK(sl.deferred_rects > 0);
+    const GpuHudSkipReason skip = gpu_hud_skip_reason(
+        false, frame / 4, 0, frame, sl.rects.size());
+    CHECK(skip == GpuHudSkipReason::PxGate);
+    CHECK(skip != GpuHudSkipReason::None);
+    const size_t before = acc.rects.size();
+    const GpuHudAccumSettle st = gpu_hud_accum_settle(
+        acc, GpuHudRefreshOutcome::Skipped, sl.deferred);
+    // Pendencia provada: nada consumido/descartado, vida e
+    // especial seguem, adiados presentes no acumulador.
+    CHECK(st.consumed == 0 && st.discarded == 0);
+    CHECK(st.retained == acc.rects.size());
+    CHECK(acc.rects.size() >= before);
+    CHECK(has(acc, {20, 20, 320, 40}));
+    for (const GpuRect& r : sl.deferred) CHECK(has(acc, r));
+    // Skip repetido nao duplica nem perde (contido).
+    const size_t n1 = acc.rects.size();
+    gpu_hud_accum_settle(acc, GpuHudRefreshOutcome::Skipped,
+                         sl.deferred);
+    CHECK(acc.rects.size() == n1);
+    // Depois o refresh aplica: consome e recoloca adiado.
+    const GpuHudAccumSettle ap = gpu_hud_accum_settle(
+        acc, GpuHudRefreshOutcome::Applied, sl.deferred);
+    CHECK(ap.consumed == n1 && ap.restored ==
+          sl.deferred.size());
+    CHECK(acc.rects.size() == sl.deferred.size());
+    for (const GpuRect& r : sl.deferred) CHECK(has(acc, r));
+  }
+  // Falha de snapshot (preto rejeitado/fence) e fallback:
+  // sem perda, adiado de valid-diff entra explicito.
+  for (GpuHudRefreshOutcome o :
+       {GpuHudRefreshOutcome::Failed,
+        GpuHudRefreshOutcome::Fallback}) {
+    GpuHudRedrawAccum acc;
+    acc.add({20, 20, 320, 40});
+    const std::vector<GpuRect> deferred = {{400, 420, 500, 436}};
+    const GpuHudAccumSettle st =
+        gpu_hud_accum_settle(acc, o, deferred);
+    CHECK(st.consumed == 0 && st.discarded == 0);
+    CHECK(has(acc, {20, 20, 320, 40}));
+    CHECK(has(acc, {400, 420, 500, 436}));
+    CHECK(st.retained == 2);
+  }
+  // Snapshot aceito consome nomeado; epochmis/sink morto
+  // descartam nomeado (contagem devolvida, nunca silencio).
+  {
+    GpuHudRedrawAccum acc;
+    acc.add({20, 20, 320, 40});
+    acc.add({20, 420, 220, 432});
+    const GpuHudAccumSettle st = gpu_hud_accum_settle(
+        acc, GpuHudRefreshOutcome::SnapshotApplied, {});
+    CHECK(st.consumed == 2 && st.discarded == 0);
+    CHECK(acc.rects.empty());
+  }
+  for (GpuHudRefreshOutcome o :
+       {GpuHudRefreshOutcome::EpochMismatch,
+        GpuHudRefreshOutcome::SinkDead}) {
+    GpuHudRedrawAccum acc;
+    acc.add({20, 20, 320, 40});
+    const GpuHudAccumSettle st =
+        gpu_hud_accum_settle(acc, o, {{400, 420, 500, 436}});
+    CHECK(st.discarded == 1 && st.consumed == 0);
+    CHECK(acc.rects.empty());
+  }
+  // SceneOnly tambem e skip: cena pendente nao some.
+  CHECK(gpu_hud_skip_reason(false, 0, 1000, frame, 0) ==
+        GpuHudSkipReason::SceneOnly);
+  std::printf("rt28b_pure: skip/falha/fallback retem, "
+              "aplicado/snapshot consome, descarte nomeado OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -3534,6 +3627,7 @@ int main() {
   test_rt27_pure();
   test_rt27b_pure();
   test_rt28_pure();
+  test_rt28b_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

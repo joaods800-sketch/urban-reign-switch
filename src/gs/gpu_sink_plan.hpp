@@ -2904,6 +2904,64 @@ inline GpuHudRefreshSlice gpu_hud_refresh_slice(
   }
   return out;
 }
+// rt28b (bloqueio GPT rt28, defeito provado por leitura):
+// o caminho skip_reason != None do refresh HUD executava
+// held_redraw.clear() SEM recolocar hud_deferred -- refresh
+// recusado descartava a atualizacao adiada e a parte velha
+// ficava no held (pisca residual). Regra: o acumulador so e
+// consumido apos aplicacao efetiva confirmada (refresh
+// aplicado ou snapshot novo aceito). Skip/falha/fallback
+// RETEM tudo e recolocam o adiado explicitamente (origem
+// valid-diff nao depende de recomputar). Descarte legitimo
+// (epoch mismatch, sink morto) so via outcome nomeado, com
+// a contagem devolvida p/ o contador do chamador -- nunca
+// perda silenciosa. Unico ponto de clear do acumulador HUD.
+enum class GpuHudRefreshOutcome : int {
+  Applied = 0,         // refresh copiado e fence confirmada
+  Skipped = 1,         // skip_reason != None: retem tudo
+  Failed = 2,          // flush/fence/snapshot falhou: retem
+  Fallback = 3,        // present caiu p/ fallback: retem
+  EpochMismatch = 4,   // epoch reciclado/errado: descarte nomeado
+  SnapshotApplied = 5, // snapshot novo aceito: consumido
+  SinkDead = 6         // kill/account_lost: descarte nomeado
+};
+struct GpuHudAccumSettle {
+  uint64_t retained = 0;   // rects que seguem pendentes
+  uint64_t restored = 0;   // adiados recolocados no acumulador
+  uint64_t consumed = 0;   // consumidos por aplicacao confirmada
+  uint64_t discarded = 0;  // descarte legitimo nomeado
+};
+inline GpuHudAccumSettle gpu_hud_accum_settle(
+    GpuHudRedrawAccum& acc, GpuHudRefreshOutcome outcome,
+    const std::vector<GpuRect>& deferred) {
+  GpuHudAccumSettle out;
+  switch (outcome) {
+    case GpuHudRefreshOutcome::Applied:
+      out.consumed = acc.rects.size();
+      acc.clear();
+      for (const GpuRect& r : deferred) acc.add(r);
+      out.restored = deferred.size();
+      out.retained = acc.rects.size();
+      break;
+    case GpuHudRefreshOutcome::Skipped:
+    case GpuHudRefreshOutcome::Failed:
+    case GpuHudRefreshOutcome::Fallback:
+      for (const GpuRect& r : deferred) acc.add(r);
+      out.restored = deferred.size();
+      out.retained = acc.rects.size();
+      break;
+    case GpuHudRefreshOutcome::SnapshotApplied:
+      out.consumed = acc.rects.size();
+      acc.clear();
+      break;
+    case GpuHudRefreshOutcome::EpochMismatch:
+    case GpuHudRefreshOutcome::SinkDead:
+      out.discarded = acc.rects.size();
+      acc.clear();
+      break;
+  }
+  return out;
+}
 // rt28 epochmis (390v: epochmis=2 CUMULATIVO, 1 evento na
 // transicao p/ combate e outro, depois estavel): motivo
 // nomeado distingue epoch reciclado (last_draw_seq zera no
