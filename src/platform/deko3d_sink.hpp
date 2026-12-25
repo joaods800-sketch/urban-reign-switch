@@ -269,6 +269,22 @@ struct Deko3dSinkStats {
   uint64_t rt26_hud_redraw_seen = 0, rt26_hud_redraw_skip = 0;
   uint64_t rt26_hud_cpu_skip_no_write = 0;
   uint64_t rt26_bounds_kill = 0, rt26_held_epoch_mismatch = 0;
+  // rt27 (log w1g6 direct30/30 stale0 mas HUD meio piscando,
+  // cenario preto volta, hudgpu0/skip119, pacing 83-88ms,
+  // crash silencioso 73,3s): refresh HUD so rect pequeno
+  // (cena contada fora do lote), skip com motivo nomeado,
+  // snapshot preto rejeitado por amostra nz do staging,
+  // readback parcial clipado as paginas tocadas (rb/merge).
+  // Gates: hudgpu refresh>0 e skip motivos somam o skip;
+  // snap_black_reject nomeia preto; mat_clip_saved_kb>0 e
+  // rb_kb/janela cai vs rt26 mesmo clock/cena.
+  uint64_t rt27_hud_scene_px = 0, rt27_hud_scene_rects = 0;
+  uint64_t rt27_hud_skip_overflow = 0, rt27_hud_skip_px = 0;
+  uint64_t rt27_hud_skip_rects = 0, rt27_hud_skip_scene = 0;
+  uint64_t rt27_snap_black_reject = 0, rt27_snap_nz_last = 0;
+  uint64_t rt27_snap_sampled_last = 0;
+  uint64_t rt27_mat_clip_saved_px = 0, rt27_mat_clip_rects = 0;
+  uint64_t rt27_mat_partial_calls = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -352,6 +368,11 @@ class Deko3dSink final : public gs::GpuDrawSink {
                                void* view_out,
                                gs::GpuDirectPresentMode mode,
                                bool* snapshot_valid_out) override;
+  bool direct_present_prepare5(uint32_t fbp, uint32_t fbw,
+                               uint32_t psm, int w, int h,
+                               void* view_out,
+                               gs::GpuDirectPresentMode mode,
+                               int* snap_state_out) override;
   bool resident_dirty() const override;
   bool resident_valid() const override;
   bool resident_overlaps(uint32_t lo, uint32_t hi) const override;

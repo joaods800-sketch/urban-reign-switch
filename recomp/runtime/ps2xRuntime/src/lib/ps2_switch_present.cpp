@@ -535,7 +535,7 @@ namespace ps2_switch_present
             {
                 char buf[384];
                 std::snprintf(buf, sizeof(buf),
-                              "GS-WATCHDOG rt26 present_exception where=%s "
+                              "GS-WATCHDOG rt27 present_exception where=%s "
                               "what=%s count=%llu: fila morta, fallback "
                               "framebuffer, boot/jogo segue",
                               where, what ? what : "unknown",
@@ -684,7 +684,7 @@ namespace ps2_switch_present
                     g_acquire.cv.notify_all();
                     urban::log::write(
                         urban::log::Category::Gs, urban::log::Level::Error,
-                        "GS-WATCHDOG rt26 acquire_tls_failed: TPIDR_EL0=0 "
+                        "GS-WATCHDOG rt27 acquire_tls_failed: TPIDR_EL0=0 "
                         "apos initWorkerThreadTls (aligned_alloc null?), "
                         "thread de acquire encerrada sem tocar deko3d, "
                         "fila morta, fallback framebuffer");
@@ -802,7 +802,7 @@ namespace ps2_switch_present
                         lock.unlock();
                         char buf[256];
                         std::snprintf(buf, sizeof(buf),
-                                      "GS-WATCHDOG rt26 acquire_thread_create_failed rc=%d: "
+                                      "GS-WATCHDOG rt27 acquire_thread_create_failed rc=%d: "
                                       "fila morta, fallback framebuffer, boot/jogo segue",
                                       rc);
                         urban::log::write(urban::log::Category::Gs,
@@ -813,7 +813,7 @@ namespace ps2_switch_present
                     g_acquire.started = true;
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Info,
-                                      "GS-WATCHDOG rt26 acquire_thread_started pthread_create sem detach");
+                                      "GS-WATCHDOG rt27 acquire_thread_started pthread_create sem detach");
                 }
                 g_acquire.done = false;
                 g_acquire.slot = -1;
@@ -847,7 +847,7 @@ namespace ps2_switch_present
                     markQueueDead(where);
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Error,
-                                      "GS-WATCHDOG rt26 acquire_timeout: fila morta, "
+                                      "GS-WATCHDOG rt27 acquire_timeout: fila morta, "
                                       "thread de acquire vazada, slot tardio descartado, "
                                       "fallback framebuffer");
                     return -1;
@@ -864,7 +864,7 @@ namespace ps2_switch_present
                     markQueueDead(where);
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Error,
-                                      "GS-WATCHDOG rt26 acquire_fence_timeout: fila "
+                                      "GS-WATCHDOG rt27 acquire_fence_timeout: fila "
                                       "morta, slot descartado, fallback framebuffer");
                     return -1;
                 }
@@ -1011,11 +1011,11 @@ namespace ps2_switch_present
                 g_acquire.cv.notify_all();
                 dkSwapchainDestroy(doomed);
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                  "GS-WATCHDOG rt26 fallback_swapchain_destroyed: swapchain destruida p/ framebuffer assumir o NWindow, tentando de novo");
+                                  "GS-WATCHDOG rt27 fallback_swapchain_destroyed: swapchain destruida p/ framebuffer assumir o NWindow, tentando de novo");
                 if (initFramebuffer())
                 {
                     urban::log::write(urban::log::Category::Gs, urban::log::Level::Info,
-                                      "present backend: framebuffer (fallback rt26 apos destruir swapchain)");
+                                      "present backend: framebuffer (fallback rt27 apos destruir swapchain)");
                     return true;
                 }
             }
@@ -1029,7 +1029,7 @@ namespace ps2_switch_present
                 {
                     g_fbFallbackBlockedLogged = true;
                     urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                      "GS-WATCHDOG rt26 fallback_blocked_acquire_inflight: thread presa no dkSwapchainAcquireImage, swapchain NAO destruida, presents pulados ate o acquire voltar");
+                                      "GS-WATCHDOG rt27 fallback_blocked_acquire_inflight: thread presa no dkSwapchainAcquireImage, swapchain NAO destruida, presents pulados ate o acquire voltar");
                 }
                 return false;
             }
@@ -1378,7 +1378,7 @@ namespace ps2_switch_present
             // serializado com os submits do card (a fila deko3d não é
             // thread-safe; segurar o mutex não para a GPU).
             g_presentStage.store(2, std::memory_order_relaxed);
-            const int slot = acquireImageTimeout("acquire timeout rt26 staging");
+            const int slot = acquireImageTimeout("acquire timeout rt27 staging");
             g_presentStage.store(3, std::memory_order_relaxed);
             if (slot < 0)
                 return false;
@@ -1573,7 +1573,7 @@ namespace ps2_switch_present
         if (srcX != 0u || srcY != 0u)
             ++g_artifactStats.srcOffsetPresents;
         g_presentStage.store(2, std::memory_order_relaxed);
-        const int slot = acquireImageTimeout("acquire timeout rt26 direct");
+        const int slot = acquireImageTimeout("acquire timeout rt27 direct");
         g_presentStage.store(3, std::memory_order_relaxed);
         if (slot < 0)
             return false;
@@ -1820,7 +1820,7 @@ namespace ps2_switch_present
                     {
                         g_fbFallbackPresentedLogged = true;
                         urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                          "GS-WATCHDOG rt26 fallback_presented: primeiro frame via framebuffer apos fila morta (imagem de volta)");
+                                          "GS-WATCHDOG rt27 fallback_presented: primeiro frame via framebuffer apos fila morta (imagem de volta)");
                     }
                 }
             }
@@ -1913,7 +1913,7 @@ namespace ps2_switch_present
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, "test frame presented");
             else
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                  "GS-WATCHDOG rt26 test_frame_failed: boot segue "
+                                  "GS-WATCHDOG rt27 test_frame_failed: boot segue "
                                   "sem test frame (ver present_exception/acquire acima)");
         }
         catch (const std::exception &e)

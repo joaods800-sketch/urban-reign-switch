@@ -73,6 +73,7 @@ struct GsNovoBackendStats {
   // rt24: idade do held GPU ao mostrar (presents desde o
   // snapshot); HUD de dano velho = idade alta na janela.
   uint64_t rt24_held_age_sum = 0, rt24_held_age_max = 0;
+  uint64_t rt27_snap_black = 0;  // snapshot preto rejeitado
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -326,11 +327,11 @@ class GsNovoBackend final : public GSRasterBackend {
         if (pmode23 != GpuDirectPresentMode::Held)
           core_.flush_gpu_batch(GpuFlushReason::StateChange);
         alignas(16) unsigned char view_buf[256];
-        bool snap_valid23 = false;  // rt23b
+        int snap_state27 = 0;  // rt27 0/1 copiado/2 preto
         const bool prepared =
-            core_.gpu_sink()->direct_present_prepare4(
+            core_.gpu_sink()->direct_present_prepare5(
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
-                view_buf, pmode23, &snap_valid23);
+                view_buf, pmode23, &snap_state27);
         if (!prepared) {
           ++stats_.rt11_direct_prepare_fail;
           direct_hyst_.note_prepare_fail();  // rt21
@@ -359,11 +360,15 @@ class GsNovoBackend final : public GSRasterBackend {
           if (pmode23 == GpuDirectPresentMode::SnapshotLive) {
             // rt23b (bloqueio GPT): so arma held se o sink
             // confirmou a copia; skip invalida gate antigo.
-            if (snap_valid23) {
+            if (snap_state27 == 1) {
               held_gate_.note_snapshot(stats_.present_count,
                                        choice.fbp, choice.fbw,
                                        choice.psm, int(w), int(h));
               ++stats_.rt23_snapshots;
+            } else if (snap_state27 == 2) {
+              // rt27 preto rejeitado: held velho segue, idade
+              // nao renova (teto 3 limita o congelamento).
+              ++stats_.rt27_snap_black;
             } else {
               held_gate_.invalidate();
               ++stats_.rt23_snap_invalid;
@@ -1280,6 +1285,7 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt23_prev_draw_ = 0, rt23_prev_complete_ = 0;
   uint64_t rt23_prev_held_ = 0, rt23_prev_snap_ = 0;
   uint64_t rt23_prev_stale_ = 0, rt23_prev_snapinv_ = 0;
+  uint64_t rt27_prev_snapblack_ = 0;
   void rt22_note_present_pacing() {
     const auto now = std::chrono::steady_clock::now();
     if (rt22_has_last_) {
@@ -1297,7 +1303,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt26 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt27 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1307,7 +1313,7 @@ class GsNovoBackend final : public GSRasterBackend {
       "%llu/%llu/%llu/%llu/%llu/%llu disp=%u/%u frame=%u/%u,%u/%u "
       "zbp=%u/%u held_age=%u "
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
-      "rt24_held_age=%llu/%llu\n",
+      "rt24_held_age=%llu/%llu snapblack_win=%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1358,7 +1364,9 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(stats_.rt23_snap_invalid -
                            rt23_prev_snapinv_),
       (unsigned long long)stats_.rt24_held_age_sum,
-      (unsigned long long)stats_.rt24_held_age_max);
+      (unsigned long long)stats_.rt24_held_age_max,
+      (unsigned long long)(stats_.rt27_snap_black -
+                           rt27_prev_snapblack_));
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1391,6 +1399,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt23_prev_snap_ = stats_.rt23_snapshots;
     rt23_prev_stale_ = stats_.rt23_stale_live;
     rt23_prev_snapinv_ = stats_.rt23_snap_invalid;
+    rt27_prev_snapblack_ = stats_.rt27_snap_black;
     rt22_prev_suspect_ = stats_.rt21_suspect_not_adopted;
     rt22_prev_guard_ = stats_.rt21_held_guard_shown;
     for (int i = 0; i < 6; ++i) rt22_hist_[i] = 0;

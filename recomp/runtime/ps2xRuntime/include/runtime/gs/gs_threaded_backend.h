@@ -141,6 +141,7 @@ private:
     void Drain() const;
     void RunOnWorker(const std::function<void()> &function) const;
     void WorkerLoop();
+    void WatchdogLoop();  // rt27 independente
     void Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBatch &draw);
 
     std::unique_ptr<GSRasterBackend> m_inner;
@@ -188,6 +189,8 @@ private:
 
     mutable std::mutex m_execMutex;
     std::thread m_worker;
+    std::thread m_watchdog;  // rt27: avalia stall sem EE
+    std::atomic<bool> m_watchdogStop{false};
     std::atomic<bool> m_workerStarted{false}; // v6: set on WorkerLoop entry
     std::atomic<uint64_t> m_workerBusyUs{0u};     // v10: Execute() wall time
     std::atomic<uint64_t> m_workerBusyChunks{0u}; // v10: Execute() calls

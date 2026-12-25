@@ -2692,3 +2692,67 @@ do pin cai em reset/recusa contados; redraw cena parcial
 minutos sem crash, pisca zero/quase, HUD dano/vida/especial
 corretos, cenario sem partes, hudgpu refresh>0 se HUD GPU,
 check_rt26_log.py OK, mesmo clock/cena p/ ms.
+
+## rt27 (25/12/2026, log w1g6 direct30/30 mas HUD/cenario/crash)
+Joao testou rt26: boot ok sem crash nomeado, direct_win
+30/30, anti-thrash funcionou (unprot0 victimhot0 reupload0,
+atlas 54-61%), mas HUD meio piscando, cenario preto que
+volta, pacing avg 83-88ms present 33/150/250, hudgpu
+refresh0 skip119 seen3,55Mpx, seed ~50MB+rb 65-71MB/janela
+30 clocks 1581/460, e crash silencioso no combate: present
+para 1140/66,96s, heartbeat para 67,82s, EE gira 94% ate
+73,32s sem excecao/watchdog/stream/bounds/epochmis. Tela
+manda: flicker/preto NAO zerou apesar de stale0.
+Provado no log: held/snap ~15/15 por janela (alternancia
+de fase), hudredraw 16-17/janela com refresh0 (redraw
+coleta cena inteira, gate <=1/8+<=32 reprovava o lote todo
+e/ou overflow cap128; HUD novo nunca chegava ao held),
+seed_full ~13/janela (snapshot semeado de VRAM), mat
+449/janela rb 71MB merge 252ms (parcial lia dirty rect
+inteiro por cruzar pagina tocada), feedback recusado
+1266/408800 cum. Hipoteses (nao provadas): snapshot preto/
+parcial alternando com live = cenario preto; stall sem
+nome = worker preso sem EE publicar (watchdog rt24b so
+avaliava em publish/drain).
+Correcao rt27: (1) HUD refresh so rect pequeno <=1/16 do
+frame (coleta e filtro; cena contada hudscene fora do
+lote), teto total <=1/8 intacto, skip com motivo nomeado
+ovf/px/rect/scene; (2) snapshot 2 fases RT->staging->
+amostra nz->held, preto colapsado com held bom rejeitado
+contado snapblack sem renovar idade (prepare5 estado
+0/1/2); (3) readback parcial clipado as celulas de pagina
+tocadas, resto segue dirty (particao exata), contador
+matclip_savedkb_win/matpartial_win; (4) watchdog
+independente em thread propria (pthread via std::thread
+sem detach): pendente>0 sem progresso = stall_warn 1s com
+stage/present_stage/chunk/exec_age no log flush por linha,
+teto 5s = stall_dead + appendCrashLine + stream morto
+mesma recuperacao rt24b; sem pendente nunca declara.
+Causa do crash segue NAO declarada. Revisao adversarial
+auto documentada: cap rect 1/32->1/16 (barra vida larga),
+amostra snapshot stride64 (staging uncached), rejeicao nao
+renova idade, clip nao toca valid/ordem, watchdog nao
+enfraquece fallback. Provas: test_rt27_pure + sink_plan
+ASan/UBSan rc0, golden D1195719, sync+check OK, manifest
+regenerado, 3 TUs Switch -Wformat -Werror=format rc0
+(threaded -O3 sink -O2 present -Og; formato pegou args a
+mais na 1a tentativa, corrigido), ar fresco 74
+build/switch (NUNCA gsnull), relink libdeko3d nao-debug,
+elf2nro --nacp, strings v30.1=2 GS-GPU=20 GS-PRESENT
+rt27=1 GS-LOGFULL rt27=1 GS-WATCHDOG rt27=18 rt27=hudgpu=2
+hudrefresh_win=1 snapblack_win=2 matclip_savedkb_win=1
+v13=0 rt26 labels=0 HOMEBREWNRO0=1. NRO
+entrega-jogo/urban-gpu-rt27.nro sha256
+452a37124d2a6f01882e71f1195a76098fbd3c9a722cbb1b38be589514356591
+(90878008 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/held). Ressalvas:
+HUD com bbox >1/16 segue fora (hudscene denuncia); fade
+preto legitimo pode rejeitar snapshot ate teto idade 3;
+clip reduz rb so se touch << bbox (matclip prova); stall
+nomeia onde parou, nao a causa. Gate hardware
+tools/check_rt27_log.py: direct>=24/30 stale/snapinv0,
+hudrefresh_win>0 com hudredraw>0, matclip_savedkb_win>0,
+pacing sem cauda, sem stall_dead/stream_dead; tela: HUD
+vida100%/especial segmentada sem meio piscar, cenario sem
+preto, combate minutos sem crash -- se travar, stall_warn/
+dead nomeia o stage (silencio sem stall = outro caminho).

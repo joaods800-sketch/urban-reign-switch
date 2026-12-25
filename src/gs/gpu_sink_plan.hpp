@@ -2612,6 +2612,125 @@ inline constexpr bool gpu_held_hud_refresh_ok_rt26(
   return px > 0 && frame_px > 0 && rect_count > 0 &&
          rect_count <= 32 && px * 8 <= frame_px;
 }
+// rt27 (log w1g6: direct 30/30, stale0, mas HUD meio
+// piscando, cenario preto que volta, hudgpu refresh=0
+// skip=119 seen=3,55Mpx): o redraw desde o snapshot coleta
+// TODOS os subrects de cor do flush -- cena inteira, nao so
+// HUD. O gate <=1/8 + <=32 rects reprovava o lote todo em
+// todo present held, entao o HUD novo nunca chegava ao held
+// e a tela alternava live (HUD novo) x held (HUD velho).
+// Correcao: rect grande de cena nao envenena o lote; so
+// rect pequeno (<=1/16 do frame: barra de vida larga/
+// segmentada cabem, bbox de cenario nao) entra no refresh,
+// com o mesmo teto total <=1/8. Rect de cena e contado
+// nomeado (scene_px), nunca copiado sobre o held.
+inline constexpr int64_t kGpuHeldHudRectMaxFracDen = 16;
+struct GpuHeldHudFresh {
+  std::vector<GpuRect> rects;  // pequenos, coalescidos
+  int64_t px = 0;              // soma dos pequenos
+  int64_t scene_px = 0;        // soma dos grandes (cena)
+  uint64_t scene_rects = 0;
+};
+inline GpuHeldHudFresh gpu_held_hud_fresh_filter(
+    const std::vector<GpuRect>& fresh, int64_t frame_px) {
+  GpuHeldHudFresh out;
+  const int64_t rect_cap =
+      frame_px > 0 ? frame_px / kGpuHeldHudRectMaxFracDen : 0;
+  for (const GpuRect& r : fresh) {
+    if (r.empty()) continue;
+    if (rect_cap > 0 && r.area() <= rect_cap)
+      out.rects.push_back(r);
+    else {
+      out.scene_px += r.area();
+      ++out.scene_rects;
+    }
+  }
+  out.rects = gpu_rects_coalesce(out.rects);
+  for (const GpuRect& r : out.rects) out.px += r.area();
+  return out;
+}
+// Motivo nomeado do skip do refresh HUD (gate do proximo
+// log distingue overflow/px/rects/so-cena; skip sem motivo
+// era o furo do w1g6).
+enum class GpuHudSkipReason : int {
+  None = 0, Overflow = 1, PxGate = 2, RectGate = 3,
+  SceneOnly = 4
+};
+inline constexpr GpuHudSkipReason gpu_hud_skip_reason(
+    bool overflow, int64_t small_px, int64_t scene_px,
+    int64_t frame_px, size_t rect_count) {
+  if (overflow) return GpuHudSkipReason::Overflow;
+  if (small_px <= 0)
+    return scene_px > 0 ? GpuHudSkipReason::SceneOnly
+                        : GpuHudSkipReason::None;
+  if (rect_count > 32) return GpuHudSkipReason::RectGate;
+  if (frame_px <= 0 || small_px * 8 > frame_px)
+    return GpuHudSkipReason::PxGate;
+  return GpuHudSkipReason::None;
+}
+// Snapshot anti-preto (cenario preto que volta com direct
+// 30/30 e stale0): snapshot tirado na fase "completa" pode
+// copiar RT semeado de VRAM ainda preta/parcial (seed_full
+// ~13/janela no w1g6) e o held alterna preto x cena. A copia
+// RT->staging->held passa pela CPU: amostra nz do staging
+// (RGB!=0) decide. Snapshot colapsado (<1/16 nz) com held
+// anterior com conteudo (>1/4 nz) e REJEITADO contado --
+// held velho segue (idade teto 3 ja limita), nunca preto
+// novo sobre cena boa. Fade/cena preta legitima: sem held
+// com conteudo, aceita; com held, rejeita no maximo ate o
+// teto de idade cair p/ Live.
+inline constexpr bool gpu_snapshot_black_reject(
+    uint64_t nz, uint64_t sampled, uint64_t prev_nz,
+    uint64_t prev_sampled) {
+  if (sampled == 0 || prev_sampled == 0) return false;
+  return nz * 16 < sampled && prev_nz * 4 > prev_sampled;
+}
+// Clip do readback parcial as paginas tocadas (vai-e-volta
+// CPU<->GPU, maior custo do w1g6: mat 449/janela, rb
+// 65-71MB, merge 231-252ms, seed ~52MB): materialize
+// parcial lia o dirty rect INTEIRO se ele cruzasse uma
+// pagina tocada. So as celulas de pagina tocadas precisam
+// mergear agora; o resto segue dirty residente (autoridade
+// RT) p/ a barreira real. Particao exata: clip U resto =
+// rect, disjuntos (resto via gpu_rect_minus_list no sink).
+inline std::vector<GpuRect> gpu_rect_clip_to_pages(
+    GpuRect r, uint32_t base, uint32_t fbw, uint32_t psm,
+    const bool page_hit[512]) {
+  std::vector<GpuRect> out;
+  if (r.empty()) return out;
+  const int ph = gpu_page_h(psm);
+  const uint32_t w = std::max<uint32_t>(1, fbw);
+  const int x0 = std::max(0, r.x0), y0 = std::max(0, r.y0);
+  const int c0 = x0 >> 6, c1 = (std::max(x0 + 1, r.x1) - 1) >> 6;
+  const int r0 = y0 / ph, r1 = (std::max(y0 + 1, r.y1) - 1) / ph;
+  for (int row = r0; row <= r1; ++row)
+    for (int col = c0; col <= c1; ++col) {
+      const uint32_t pg =
+          (base + uint32_t(row) * w + uint32_t(col)) & 511u;
+      if (!page_hit[pg]) continue;
+      const GpuRect cell{std::max(r.x0, col << 6),
+                         std::max(r.y0, row * ph),
+                         std::min(r.x1, (col + 1) << 6),
+                         std::min(r.y1, (row + 1) * ph)};
+      if (!cell.empty()) out.push_back(cell);
+    }
+  return gpu_rects_coalesce(out);
+}
+// Watchdog independente rt27 (crash silencioso w1g6:
+// present para em 1140/66,96s, heartbeat para 67,82s, EE
+// gira 94% ate 73,32s sem excecao/watchdog/stream): o
+// watchdog rt24b so avaliava em publish/drain do EE -- EE
+// girando sem publicar nunca avaliava. Thread propria
+// avalia progresso do worker com pendente: sem progresso
+// pelo teto = stall nomeado + stream morto (mesma
+// recuperacao, sem enfraquecer). Sem pendente = ocioso
+// legitimo (menu/cutscene), nunca declara.
+inline constexpr bool gpu_watchdog_stall_declare(
+    bool stream_dead, uint64_t pending_chunks,
+    uint64_t no_progress_ms, uint64_t dead_ms) {
+  return !stream_dead && pending_chunks > 0 &&
+         dead_ms > 0 && no_progress_ms >= dead_ms;
+}
 // Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
 // dims divergentes = kill contado/fallback, nunca copy fora
 // do slot/atlas (GPU fault sem nome no log).

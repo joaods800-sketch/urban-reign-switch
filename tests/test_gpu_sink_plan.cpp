@@ -3155,6 +3155,96 @@ static void test_rt26_pure() {
   std::printf("rt26_pure: atlas/HUD/contencao/bounds OK\n");
 }
 
+// rt27 (log w1g6: direct30/30 stale0, HUD meio piscando,
+// cenario preto volta, hudgpu0/skip119, mat449/rb71MB,
+// crash silencioso 73,3s): HUD pequeno nao envenenado por
+// cena, skip nomeado, snapshot preto rejeitado, clip de
+// readback exato, watchdog stall so com pendente.
+static void test_rt27_pure() {
+  using namespace ur::gs;
+  const int64_t frame = 640 * 448;
+  // Cena (bbox grande) + HUD vida (200x20) + especial
+  // segmentada (8 segmentos 24x12): so HUD entra.
+  {
+    std::vector<GpuRect> fresh = {{0, 0, 640, 400},
+                                  {20, 20, 220, 40}};
+    for (int i = 0; i < 8; ++i)
+      fresh.push_back({20 + i * 28, 420, 44 + i * 28, 432});
+    const GpuHeldHudFresh hf =
+        gpu_held_hud_fresh_filter(fresh, frame);
+    CHECK(hf.scene_rects == 1);
+    CHECK(hf.scene_px == 640 * 400);
+    CHECK(hf.px == 200 * 20 + 8 * 24 * 12);
+    CHECK(gpu_hud_skip_reason(false, hf.px, hf.scene_px,
+                              frame, hf.rects.size()) ==
+          GpuHudSkipReason::None);
+    CHECK(gpu_held_hud_refresh_ok_rt26(hf.px, frame,
+                                       hf.rects.size()));
+  }
+  // So cena: skip nomeado scene, nao px/rect generico.
+  {
+    const GpuHeldHudFresh hf = gpu_held_hud_fresh_filter(
+        {{0, 0, 640, 448}}, frame);
+    CHECK(hf.px == 0 && hf.scene_px == frame);
+    CHECK(gpu_hud_skip_reason(false, hf.px, hf.scene_px,
+                              frame, 0) ==
+          GpuHudSkipReason::SceneOnly);
+  }
+  // Motivos: overflow > rects > px.
+  CHECK(gpu_hud_skip_reason(true, 100, 0, frame, 1) ==
+        GpuHudSkipReason::Overflow);
+  CHECK(gpu_hud_skip_reason(false, 100, 0, frame, 33) ==
+        GpuHudSkipReason::RectGate);
+  CHECK(gpu_hud_skip_reason(false, frame / 4, 0, frame, 1) ==
+        GpuHudSkipReason::PxGate);
+  CHECK(gpu_hud_skip_reason(false, 0, 0, frame, 0) ==
+        GpuHudSkipReason::None);
+  // Snapshot preto: rejeita so com held com conteudo.
+  CHECK(gpu_snapshot_black_reject(10, 17920, 12000, 17920));
+  CHECK(!gpu_snapshot_black_reject(10, 17920, 100, 17920));
+  CHECK(!gpu_snapshot_black_reject(9000, 17920, 12000, 17920));
+  CHECK(!gpu_snapshot_black_reject(0, 0, 12000, 17920));
+  // Clip readback: rect 640x448, paginas tocadas = 2 celulas
+  // 64x32; clip exato, resto disjunto, soma = rect.
+  {
+    bool hit[512] = {};
+    // fbp=0 fbw=10 CT32: celula (col,row) pagina row*10+col.
+    hit[0] = true;    // x0-64 y0-32
+    hit[25] = true;   // row2 col5: x320-384 y64-96
+    const GpuRect r{0, 0, 640, 448};
+    const auto clip = gpu_rect_clip_to_pages(r, 0, 10, 0, hit);
+    int64_t clip_px = 0;
+    for (const GpuRect& c : clip) clip_px += c.area();
+    CHECK(clip_px == 2 * 64 * 32);
+    const auto rest = gpu_rect_minus_list(r, clip);
+    int64_t rest_px = 0;
+    for (const GpuRect& c : rest) rest_px += c.area();
+    CHECK(clip_px + rest_px == r.area());
+    // Sem pagina tocada: clip vazio (resto = rect inteiro).
+    bool none[512] = {};
+    CHECK(gpu_rect_clip_to_pages(r, 0, 10, 0, none).empty());
+    // Todas tocadas: clip = rect.
+    bool all[512];
+    for (bool& b : all) b = true;
+    const auto full = gpu_rect_clip_to_pages(r, 0, 10, 0, all);
+    int64_t full_px = 0;
+    for (const GpuRect& c : full) full_px += c.area();
+    CHECK(full_px == r.area());
+    // Rect parcial cruzando celula: clip interseccao exata.
+    const GpuRect p{32, 16, 96, 48};
+    const auto pc = gpu_rect_clip_to_pages(p, 0, 10, 0, hit);
+    int64_t pc_px = 0;
+    for (const GpuRect& c : pc) pc_px += c.area();
+    CHECK(pc_px == 32 * 16);  // so x32-64 y16-32 na pagina 0
+  }
+  // Watchdog stall: so pendente + teto, nunca ocioso/morto.
+  CHECK(gpu_watchdog_stall_declare(false, 3, 5000, 5000));
+  CHECK(!gpu_watchdog_stall_declare(false, 0, 60000, 5000));
+  CHECK(!gpu_watchdog_stall_declare(false, 3, 4999, 5000));
+  CHECK(!gpu_watchdog_stall_declare(true, 3, 60000, 5000));
+  std::printf("rt27_pure: HUD/cena/preto/clip/watchdog OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -3205,6 +3295,7 @@ int main() {
   test_rt24c_pure();
   test_rt25_pure();
   test_rt26_pure();
+  test_rt27_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

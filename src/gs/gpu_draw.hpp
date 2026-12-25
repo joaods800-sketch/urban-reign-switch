@@ -998,6 +998,19 @@ struct GpuDrawSink {
     return direct_present_prepare3(fbp, fbw, psm, w, h, view_out,
                                    mode);
   }
+  // rt27 (append-only): snap_state 0=sem snapshot, 1=copiado,
+  // 2=rejeitado preto (held velho segue, idade NAO renova --
+  // backend mantem o gate como esta, teto de idade limita).
+  virtual bool direct_present_prepare5(
+      uint32_t fbp, uint32_t fbw, uint32_t psm, int w, int h,
+      void* view_out, GpuDirectPresentMode mode,
+      int* snap_state_out) {
+    bool valid = false;
+    const bool ok = direct_present_prepare4(
+        fbp, fbw, psm, w, h, view_out, mode, &valid);
+    if (snap_state_out) *snap_state_out = valid ? 1 : 0;
+    return ok;
+  }
 };
 
 }  // namespace ur::gs
