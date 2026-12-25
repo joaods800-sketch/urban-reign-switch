@@ -1843,9 +1843,16 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     }
     if (run_subs.empty()) { i0 = i1; continue; }  // fora do scissor
     const GpuRect run_region{ubx0, uby0, ubx1, uby1};
-    if (gpu_rects_area(run_subs) >= run_region.area()) {
+    // rt20 auditoria: colapso p/ regiao envolvente marca gaps
+    // nao desenhados como valid/dirty; sem seed o direct/
+    // materialize devolve lixo do RT nos gaps (cenario some
+    // entre sprites). Colapsou = seed cor (+depth se usa Z).
+    bool run_collapsed = false;
+    if (gpu_rects_area(run_subs) >= run_region.area() &&
+        run_subs.size() > 1) {
       run_subs.clear();
       run_subs.push_back(run_region);
+      run_collapsed = true;
     }
     // Blend identidade desenha Src (gate provou); blend real so
     // chega pelo plano legado. Atest Keep = discard no shader.
@@ -1889,14 +1896,17 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         (full_cover || plan.sprite_quads))
       ++stats.rt11_seed_ztest;
     seg.seed_color = draw_abe || g.atest || plan.fbmsk != 0 ||
-                     seed_z ||
+                     seed_z || run_collapsed ||
                      (!full_cover && !plan.sprite_quads);
     seg.seed_depth = (seg.use_z &&
                       ((g.ztest && g.zfunc != 1u) || g.atest ||
+                       run_collapsed ||
                        (!full_cover && !plan.sprite_quads))) ||
-                     (g.zwrite && !full_cover && !plan.sprite_quads);
+                     (g.zwrite && (run_collapsed ||
+                      (!full_cover && !plan.sprite_quads)));
     seg.depth_ensured = seg.seed_depth ||
-        (g.zwrite && (full_cover || plan.sprite_quads));
+        (g.zwrite && !run_collapsed &&
+         (full_cover || plan.sprite_quads));
     seg.blend = draw_abe ? gpu_blend_state(g.alpha_reg)
                          : GpuBlendState{};
     seg.dual = draw_abe &&
@@ -3281,6 +3291,45 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
   if (im.seq > 0 && !im.wait_fence(uint32_t((im.seq - 1) % 3))) {
     im.kill("deko3d sink fence timeout (direct present)");
     return fallback();
+  }
+  // rt20 auditoria: valid fullscreen = strips vazias = nenhum
+  // barrier apos os draws; fence prova termino, nao invalida
+  // cache p/ callback amostrar o RT (cenario some/volta por
+  // cache). Barrier final sempre, com fence/wait, antes de
+  // devolver a view.
+  {
+    const uint32_t slot = uint32_t(im.seq % 3);
+    if (im.seq >= 3 && !im.wait_fence(slot)) {
+      im.kill("deko3d sink fence timeout (direct barrier)");
+      return fallback();
+    }
+    DkCmdBuf cb = im.cmdbuf;
+    dkCmdBufClear(cb);
+    dkCmdBufAddMemory(cb, im.cmd_mem, slot * kCmdSlotBytes,
+                      kCmdSlotBytes);
+    dkCmdBufBarrier(cb, DkBarrier_Full,
+                    DkInvalidateFlags_L2Cache |
+                        DkInvalidateFlags_Shader |
+                        DkInvalidateFlags_Image |
+                        DkInvalidateFlags_Descriptors |
+                        DkInvalidateFlags_Zcull);
+    const DkCmdList list = dkCmdBufFinishList(cb);
+    {
+      std::unique_lock<std::mutex> lock;
+      if (!im.own_queue_created && im.submit_mutex)
+        lock = std::unique_lock<std::mutex>(*im.submit_mutex);
+      dkQueueSubmitCommands(im.queue, list);
+      dkQueueSignalFence(im.queue, &im.fences[slot], true);
+      im.fence_used[slot] = true;
+      im.fence_ts[slot] = Clock::now();
+      im.fence_ts_valid[slot] = true;
+      dkQueueFlush(im.queue);
+    }
+    ++im.seq;
+    if (!im.wait_fence(slot)) {
+      im.kill("deko3d sink fence timeout (direct barrier wait)");
+      return fallback();
+    }
   }
   DkImageView view;
   dkImageViewDefaults(&view, &im.rt_color_[slot_i]);

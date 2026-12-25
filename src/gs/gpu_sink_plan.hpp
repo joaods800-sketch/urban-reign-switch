@@ -562,11 +562,16 @@ inline GpuDirectEpochPick gpu_direct_epoch_pick(
       pick.z_blocked = true;
       continue;
     }
-    // Frescor rt11b: nao-ativo sem dirty novo e stale.
-    if (!c.active && c.dirty_batches == 0) {
-      pick.stale_blocked = true;
-      continue;
-    }
+    // rt20 (log 03b0: direct 48%, empty/stale +556): epoch
+    // nao-ativo sem dirty mas COM valid nao e stale -- o
+    // conteudo ja foi materializado na VRAM, escrita CPU
+    // posterior subtrai valid na barreira fina, e o seed do
+    // direct repoe os gaps da VRAM vigente. Bloquear esse
+    // epoch (filtro rt11b) derrubava metade dos presents p/
+    // fallback scanout no meio do desenho = cenario some/
+    // volta. Frescor continua ordenando por dirty_seq: epoch
+    // dirty mais novo no mesmo fbp vence este. So vazio
+    // (sem dirty e sem valid) continua fora.
     if (c.dirty_batches == 0 && c.color_valid_empty) {
       pick.stale_blocked = true;
       continue;
@@ -1842,19 +1847,29 @@ using GpuTexAtlas = GpuTexAtlasT<>;
 struct GpuPresentStaleGate {
   bool cached_valid = false;
   bool held_valid = false;
+  // rt20 (log 03b0 + video cenario some/volta): apagar o held
+  // no direct deixou o fallback sem guard -- scanout amostrado
+  // no meio do desenho (pos-clear, pre-cenario) ia pra tela.
+  // Held pos-direct vira guard de geracao stale: serve SO p/
+  // segurar frame incompleto (cinza/preto/conteudo caindo),
+  // nunca como frame normal nem cache. held_valid = held
+  // fresco de scanout CPU; held_guard = held stale utilizavel
+  // como guard. Renovar held no CPU limpa o stale.
+  bool held_guard = false;
   uint64_t held_invalidated = 0, cache_invalidated = 0;
   void note_cpu_cache() { cached_valid = true; }
-  void note_cpu_held() { held_valid = true; }
+  void note_cpu_held() { held_valid = true; held_guard = false; }
   void invalidate_cache() { cached_valid = false; }
   void reset() {
-    cached_valid = false; held_valid = false;
+    cached_valid = false; held_valid = false; held_guard = false;
     held_invalidated = cache_invalidated = 0;
   }
-  // Direct exibiu o frame atual na GPU: nada do scanout CPU
-  // anterior pode voltar a tela. Retorna true se algo caiu.
+  // Direct exibiu o frame atual na GPU: cache CPU anterior
+  // nunca volta; held vira guard stale (nao apaga). Retorna
+  // true se algo caiu/mudou de geracao.
   bool note_direct_success() {
     const bool dropped = cached_valid || held_valid;
-    if (held_valid) ++held_invalidated;
+    if (held_valid) { ++held_invalidated; held_guard = true; }
     if (cached_valid) ++cache_invalidated;
     cached_valid = false;
     held_valid = false;
@@ -1864,6 +1879,7 @@ struct GpuPresentStaleGate {
     return !dirty && cached_valid;
   }
   bool held_usable() const { return held_valid; }
+  bool held_guard_usable() const { return held_valid || held_guard; }
 };
 
 // Furo 2 ATLAS FRAME-SET: prev_texes era sobrescrito a cada
@@ -1872,7 +1888,12 @@ struct GpuPresentStaleGate {
 // (present A/B alternando) que re-subia no present seguinte.
 // prev vira uniao acumulada dos frames recentes com teto FIFO
 // (re-uso move p/ o fim: sai quem nao volta ha mais tempo).
-inline constexpr size_t kGpuTexProtectCap = 128;
+// rt20 (log 03b0): teto 128 saturava na 1a janela e 99,9%
+// dos retries caiam desprotegidos (proteger pend+128 fazia o
+// alloc falhar e o retry sem protecao evictava quente).
+// Working set ~38/present; prev recente de 32 + pend do frame
+// cabe no atlas sem auto-derrotar a protecao.
+inline constexpr size_t kGpuTexProtectCap = 32;
 inline void gpu_tex_protect_accumulate(
     std::vector<uint64_t>& set,
     const std::vector<uint64_t>& frame,

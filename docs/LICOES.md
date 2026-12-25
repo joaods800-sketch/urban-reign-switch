@@ -1993,3 +1993,36 @@ entrega-jogo/urban-gpu-rt19.nro sha256
 Gate proximo log (mesmo clock/cena, tela manda): flicker
 zero, direct>=78%, evict/p<2, retry desprotegido ~0,
 tex_up/p<3, HUD 100%, barra segmentada, zero artefato.
+
+rt20 (24/12/2026, log 03b0 present33/250/250 direct537/1110
+gameplay=48%, video: camadas somem independentes -- cenario
+sem HUD 55%, completo 31%, so personagens 9%, so chao 6%;
+personagens sempre, overlay sempre): rt19 removeu mascara
+sem reduzir fallback. Causas: (1) filtro frescor rt11b
+bloqueava epoch fbp0 nao-ativo materializado com valid
+(empty/stale +556) = metade fallback scanout meio-desenho;
+(2) direct apagava held (341 inv) e fallback sem guard
+renovava held/cache com frame incompleto; (3) prev128
+saturado, retry_unprot 2875/2878=99,9%. Correcao pilha:
+pick aceita nao-ativo com valid (seed repoe gaps VRAM,
+seq ordena, vazio fora); held pos-direct vira guard stale
+(nao apaga, nunca frame normal/cache) + guard
+content_collapsed (nz amostrado cai >50% vs held, teto
+12) nao renova; cap prev 128->32; auditoria: colapso
+run_subs forca seed cor/depth (gaps valid sem seed =
+lixo RT), barrier final direct sempre (valid fullscreen
+sem barrier pos-draw). Provas: sink_plan -O1 rc0 +
+ASan/UBSan rc0 (pick solo nao-ativo, gate guard); make
+host ASan completo travou VM, nao rodado classifier/gif
+frescos. Build: restart VM apagou devkitpro/ninja,
+restaurado backup; cmake regen invalidou 9921 objs --
+compile manual sink/threaded, gcc-ar 74, vu1 relink
+manual, elf2nro --nacp HOMEBREW. NRO
+entrega-jogo/urban-gpu-rt20.nro sha256
+195687b171e591418409a7ce95e4dfae0a9d04ef6b881456f056adabb24a96dd
+(73171000 B, menor que rt19 por relink/LTO -- conferir
+boot), NAO entregue. Eden nao rodado. Gate proximo log:
+direct>=78% (esperado ~100), cenario+HUD estaveis,
+retry_unprot caindo, evict/tex_up caindo, HUD100%,
+zero artefato, tela manda. Risco: epoch nao-ativo valid
+stale se touch CPU falhar; barrier final custo/present.

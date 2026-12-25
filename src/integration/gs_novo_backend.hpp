@@ -296,8 +296,11 @@ class GsNovoBackend final : public GSRasterBackend {
           if (present_gate_.note_direct_success()) {
             stats_.rt19_held_inv = present_gate_.held_invalidated;
             stats_.rt19_cache_inv = present_gate_.cache_invalidated;
-            held_frame_.clear(); held_age_ = 0;
-            held_w_ = held_h_ = 0;
+            // rt20: NAO apaga held_frame_ -- vira guard stale
+            // p/ fallback incompleto (log 03b0: apagar deixou
+            // scanout meio-desenho ir pra tela, cenario some).
+            // Cache continua invalidado; held stale nunca e
+            // frame normal, so guard (held_guard_usable).
           }
           if (choice.cand >= 0) ++stats_.direct_frame;
           stats_.last_presented_fbp = choice.fbp;
@@ -532,31 +535,44 @@ class GsNovoBackend final : public GSRasterBackend {
       // renova nem e exibido; teto de 12 presents p/ fade-to-black
       // legitimo nao congelar a tela (depois aceita o preto).
       bool gray_uniform=false, black_uniform=false, held_has_content=false;
+      bool content_collapsed=false;
       if (held_frame_.size()==rgba.size() && stats_.present_count>3u) {
-        size_t gray=0, black=0, held_nz=0, tot=0;
+        size_t gray=0, black=0, held_nz=0, rgba_nz=0, tot=0;
         for (size_t i=0;i<rgba.size();i+=16){ ++tot;
           if(rgba[i]==0xFF808080u) ++gray;
           if((rgba[i]&0x00FFFFFFu)==0) ++black;
+          else ++rgba_nz;
           if(held_frame_[i]&0x00FFFFFFu) ++held_nz; }
         gray_uniform = gray*2>tot;
         black_uniform = black*10>tot*9;
         held_has_content = held_nz*10>tot;
+        // rt20: cenario some sem ser cinza/preto uniforme --
+        // scanout pos-clear com HUD/personagem e sem cenario
+        // tem conteudo muito menor que o held completo.
+        // Queda >50% do nz amostrado = meio-desenho: segura
+        // held (guard, incl. stale pos-direct) e nao renova.
+        // Teto held_age<=12 p/ mudanca de cena legitima.
+        content_collapsed = held_has_content &&
+            rgba_nz*2 < held_nz && held_age_ <= 12u;
       }
-      // rt19: held so segura se nasceu de scanout CPU e nao foi
-      // invalidado por direct (held vazio pos-direct nao pode
-      // virar frame vazio no guard anti-cinza).
-      const bool held_ok = present_gate_.held_usable() &&
+      // rt20: guard aceita held fresco OU stale pos-direct;
+      // frame normal/renovacao seguem exigindo scanout novo.
+      const bool held_ok = present_gate_.held_guard_usable() &&
           held_frame_.size() == rgba.size();
-      if ((gray_uniform && held_ok) ||
+      if ((gray_uniform && held_ok && held_age_ <= 12u) ||
+          content_collapsed ||
           (black_uniform && held_has_content && held_age_<=12u))
         { out = &held_frame_; ++held_age_; }
       else if (copy_phase || stats_.present_count <= 3u || held_frame_.size() != rgba.size() || held_age_ > 6u)
         { held_frame_.swap(rgba); out = &held_frame_;
           held_w_ = w; held_h_ = h; held_age_ = 0;
           present_gate_.note_cpu_held(); }
-      else
+      else if (present_gate_.held_usable())
         { out = &held_frame_; ++held_age_; }
-    } else if (disp_nz <= 32u && present_gate_.held_usable() &&
+      // rt20: held stale pos-direct fora dos guards nao volta
+      // como frame normal -- exibe o scanout novo.
+      else { out = &rgba; }
+    } else if (disp_nz <= 32u && present_gate_.held_guard_usable() &&
                held_frame_.size() == rgba.size() && held_w_ == w && held_h_ == h) {
       out = &held_frame_;
       presented_fbp = 0u; presented_psm = sw::PSMCT32;

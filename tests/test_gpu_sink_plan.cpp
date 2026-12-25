@@ -1047,8 +1047,8 @@ static void test_rt12b_pure() {
         cand(sw::PSMCT32, false, 0, 3),
         cand(sw::PSMCT24, true, 2, 9)};
     auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
-    CHECK(pk.slot == 1 && pk.psmflex && pk.stale_blocked &&
-          pk.overrode_exact_first);
+    CHECK(pk.slot == 1 && pk.psmflex && !pk.stale_blocked &&
+          pk.overrode_exact_first); // rt20: nao-ativo com valid entra, seq ordena
   }
   // 1b exato velho mas dirty (passava no frescor rt11b e
   // apresentava pixel antigo) vs flex novo: flex vence.
@@ -1065,7 +1065,7 @@ static void test_rt12b_pure() {
         cand(sw::PSMCT24, false, 0, 3),
         cand(sw::PSMCT32, true, 1, 9)};
     auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
-    CHECK(pk.slot == 1 && !pk.psmflex && pk.stale_blocked);
+    CHECK(pk.slot == 1 && !pk.psmflex && !pk.stale_blocked); // rt20 idem
   }
   // 2b flex velho dirty vs exato novo (choice CT24: exato
   // CT24 novo vence flex CT32 velho).
@@ -1083,11 +1083,23 @@ static void test_rt12b_pure() {
         cand(sw::PSMCT32, false, 0, 3),
         cand(sw::PSMCT24, true, 0, 9, /*valid_empty=*/true)};
     auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
-    CHECK(pk.slot == -1 && pk.key_found && pk.stale_blocked);
+    // rt20: exato nao-ativo com valid apresenta; ativo vazio
+    // conta stale mas nao bloqueia.
+    CHECK(pk.slot == 0 && pk.key_found && pk.stale_blocked);
     cs[1].active = false;
     cs[1].color_valid_empty = false;
     pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
-    CHECK(pk.slot == -1 && pk.stale_blocked);
+    // rt20: nao-ativo com valid apresenta (seed repoe gaps);
+    // seq maior (9) vence o exato velho (3).
+    CHECK(pk.slot == 1 && pk.psmflex);
+    // rt20 log 03b0: epoch fbp0 nao-ativo materializado
+    // sozinho apresenta em vez de fallback meio-desenho.
+    GpuDirectEpochCand solo[1] = {cand(sw::PSMCT32, false, 0, 9)};
+    pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, solo, 1);
+    CHECK(pk.slot == 0 && !pk.stale_blocked);
+    solo[0].color_valid_empty = true;
+    pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, solo, 1);
+    CHECK(pk.slot == -1 && pk.stale_blocked);  // vazio fora
   }
   // 4 ativo materializado (dirty 0, valid cheio, seq da
   // ultima escrita preservado) vence dirty velho do outro:
@@ -1108,7 +1120,7 @@ static void test_rt12b_pure() {
         cand(sw::PSMCT16S, true, 1, 9),
         cand(sw::PSMCT32, false, 0, 3)};
     auto pk = gpu_direct_epoch_pick(0, 10, sw::PSMCT32, cs, 2);
-    CHECK(pk.slot == -1 && pk.stale_blocked);
+    CHECK(pk.slot == 1 && !pk.psmflex); // rt20: CT32 nao-ativo com valid
     GpuDirectEpochCand cs16[2] = {
         cand(sw::PSMCT16, true, 1, 9),
         cand(sw::PSMCT16S, false, 1, 3)};
@@ -2363,17 +2375,21 @@ static void test_rt19_pure() {
     CHECK(g.held_usable() && g.cache_hit(false));
     CHECK(!g.cache_hit(true));  // dirty nunca hit
     CHECK(g.note_direct_success());
-    CHECK(!g.held_usable() && !g.cache_hit(false));
+    // rt20: held vira guard stale, nao apaga; cache cai.
+    CHECK(!g.held_usable() && g.held_guard_usable() &&
+          !g.cache_hit(false));
     CHECK(g.held_invalidated == 1 && g.cache_invalidated == 1);
     CHECK(!g.note_direct_success());  // nada p/ invalidar
     CHECK(g.held_invalidated == 1);
     // Fallback CPU recomputa e volta a segurar (guards puros).
     g.note_cpu_held(); g.note_cpu_cache();
-    CHECK(g.held_usable() && g.cache_hit(false));
+    CHECK(g.held_usable() && g.held_guard_usable() &&
+          g.cache_hit(false));
     g.invalidate_cache();  // held nao vira cache
     CHECK(g.held_usable() && !g.cache_hit(false));
     g.reset();
-    CHECK(!g.held_usable() && g.held_invalidated == 0);
+    CHECK(!g.held_usable() && !g.held_guard_usable() &&
+          g.held_invalidated == 0);
   }
   // Furo 2 trace A/B: atlas 256 cheio A,B quentes (frame-set),
   // D no pend, C frio. Sem prev (so pend) o alloc single mata
