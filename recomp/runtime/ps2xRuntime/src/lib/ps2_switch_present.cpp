@@ -24,6 +24,9 @@
 #include "ur_novo/gs/gpu_sink_plan.hpp" // rt24 acquire gate puro
 #include "urban/log.h" // v7: diagnostics go through urban::log::write (the one
                         // persistent FILE* that reaches urban.log).
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+#include "ps2_switch_tls.h" // rt24c: TLS da thread de acquire (idem GS worker)
+#endif
 
 #include <switch.h>
 #include <deko3d.h>
@@ -34,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -506,6 +510,43 @@ namespace ps2_switch_present
                                   ") — deko present off, software framebuffer fallback");
         }
 
+        // rt24c (crash de boot rt24b, log urban__40): present e
+        // acessorio com fallback framebuffer; excecao aqui
+        // NUNCA pode derrubar o boot/EE (na rt24b ela subiu ate
+        // o try/catch do PS2Runtime::initialize, cuja mensagem
+        // ia so p/ std::cerr, invisivel no urban.log, e o boot
+        // morreu sem nomear a causa). Toda excecao de present
+        // e capturada, logada nomeada no arquivo (where +
+        // e.what() + contador), a fila e declarada morta
+        // (decisao pura gpu_fault_recovery) e o chamador segue
+        // no fallback. Log pode alocar (std::string): se ate o
+        // log lancar, engole -- nunca propagar daqui.
+        std::atomic<uint64_t> g_presentExceptions{0};
+        void logPresentException(const char *where, const char *what)
+        {
+            const uint64_t n =
+                g_presentExceptions.fetch_add(1, std::memory_order_relaxed) + 1;
+            g_presentStage.store(0, std::memory_order_relaxed);
+            try
+            {
+                char buf[384];
+                std::snprintf(buf, sizeof(buf),
+                              "GS-WATCHDOG rt24c present_exception where=%s "
+                              "what=%s count=%llu: fila morta, fallback "
+                              "framebuffer, boot/jogo segue",
+                              where, what ? what : "unknown",
+                              (unsigned long long)n);
+                urban::log::write(urban::log::Category::Gs,
+                                  urban::log::Level::Error, buf);
+            }
+            catch (...)
+            {
+            }
+            if (ur::gs::gpu_fault_recovery(true, g_queueDead.load()) ==
+                ur::gs::GpuFaultRecovery::MarkQueueDeadFallback)
+                markQueueDead(where);
+        }
+
         // Espera o fence do último submit do present com timeout.
         // True = fila viva (ou nada submetido ainda). False = timeout,
         // fila morta marcada; o chamador NÃO adquire imagem nem espera
@@ -584,93 +625,233 @@ namespace ps2_switch_present
             bool request = false;
             bool done = false;
             bool abandoned = false;
+            // rt24c: worker falhou (TLS sem bloco, excecao no
+            // acquire/wait) -- chamador declara fila morta e
+            // nunca mais pede acquire (sem retry em loop).
+            bool failed = false;
             int slot = -1;
             DkFence fence{};
         };
         AcquireWorker g_acquire;
         uint64_t g_acquireTimeouts = 0;
+        // rt24c: corpo da thread de acquire. PRIMEIRA linha e
+        // o init de TLS, igual a TODAS as outras threads
+        // worker do projeto (GS worker, VU/GIF, IOP, card,
+        // input): no libnx TPIDR_EL0 nasce 0 e o primeiro
+        // acesso thread_local e data abort silencioso
+        // (ps2_switch_tls.h). A rt24b nao inicializava aqui.
+        // Se o aligned_alloc do bloco falhar, TPIDR segue 0:
+        // detecta, marca failed/abandoned, loga nomeado e sai
+        // SEM tocar deko3d/libnx (que nao tem garantia
+        // documentada de nao usar TLS real nesta thread).
+        // Nenhuma excecao escapa daqui (escapar = terminate =
+        // processo morto sem log): catch-all marca failed,
+        // acorda o chamador e a thread termina.
+        void acquireWorkerMain()
+        {
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+            ps2x::switch_tls::initWorkerThreadTls();
+#if defined(__SWITCH__)
+            {
+                uintptr_t tpidr = 0;
+                asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+                if (tpidr == 0)
+                {
+                    {
+                        std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                        g_acquire.failed = true;
+                        g_acquire.abandoned = true;
+                        g_acquire.done = true;
+                        g_acquire.request = false;
+                    }
+                    g_acquire.cv.notify_all();
+                    urban::log::write(
+                        urban::log::Category::Gs, urban::log::Level::Error,
+                        "GS-WATCHDOG rt24c acquire_tls_failed: TPIDR_EL0=0 "
+                        "apos initWorkerThreadTls (aligned_alloc null?), "
+                        "thread de acquire encerrada sem tocar deko3d, "
+                        "fila morta, fallback framebuffer");
+                    return;
+                }
+            }
+#endif
+#endif
+            try
+            {
+                for (;;)
+                {
+                    DkSwapchain swapchain = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(g_acquire.mutex);
+                        g_acquire.cv.wait(lk, [] {
+                            return g_acquire.request || g_acquire.abandoned;
+                        });
+                        if (g_acquire.abandoned)
+                            return;
+                        swapchain = g_swapchain;
+                    }
+                    int slot = -1;
+                    DkFence fence{};
+                    dkSwapchainAcquireImage(swapchain, &slot, &fence);
+                    {
+                        std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                        g_acquire.slot = slot;
+                        g_acquire.fence = fence;
+                        g_acquire.done = true;
+                        g_acquire.request = false;
+                    }
+                    g_acquire.cv.notify_all();
+                }
+            }
+            catch (const std::exception &e)
+            {
+                {
+                    std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                    g_acquire.failed = true;
+                    g_acquire.abandoned = true;
+                    g_acquire.done = true;
+                    g_acquire.request = false;
+                    g_acquire.slot = -1;
+                }
+                g_acquire.cv.notify_all();
+                logPresentException("acquire worker thread rt24c", e.what());
+            }
+            catch (...)
+            {
+                {
+                    std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                    g_acquire.failed = true;
+                    g_acquire.abandoned = true;
+                    g_acquire.done = true;
+                    g_acquire.request = false;
+                    g_acquire.slot = -1;
+                }
+                g_acquire.cv.notify_all();
+                logPresentException("acquire worker thread rt24c",
+                                    "unknown exception");
+            }
+        }
         int acquireImageTimeout(const char *where)
         {
             if (g_queueDead.load() || !g_swapchain)
                 return -1;
-            std::unique_lock<std::mutex> lock(g_acquire.mutex);
-            if (g_acquire.abandoned)
-                return -1;
-            if (!g_acquire.started)
+            // rt24c: std::thread ctor, cv.wait_for, steady_clock
+            // e lock podem lancar (system_error/bad_alloc). Na
+            // rt24b isso subia ate o boot e matava a
+            // inicializacao sem log no arquivo. Aqui: captura,
+            // abandona a thread de acquire (nunca retry em
+            // loop), fila morta nomeada, retorna -1 e o
+            // chamador cai no fallback framebuffer.
+            try
             {
-                g_acquire.started = true;
-                g_acquire.thread = std::thread([] {
-                    for (;;)
-                    {
-                        DkSwapchain swapchain = nullptr;
-                        {
-                            std::unique_lock<std::mutex> lk(g_acquire.mutex);
-                            g_acquire.cv.wait(lk, [] {
-                                return g_acquire.request || g_acquire.abandoned;
-                            });
-                            if (g_acquire.abandoned)
-                                return;
-                            swapchain = g_swapchain;
-                        }
-                        int slot = -1;
-                        DkFence fence{};
-                        dkSwapchainAcquireImage(swapchain, &slot, &fence);
-                        {
-                            std::lock_guard<std::mutex> lk(g_acquire.mutex);
-                            g_acquire.slot = slot;
-                            g_acquire.fence = fence;
-                            g_acquire.done = true;
-                            g_acquire.request = false;
-                        }
-                        g_acquire.cv.notify_all();
-                    }
-                });
-                g_acquire.thread.detach();
-            }
-            g_acquire.done = false;
-            g_acquire.slot = -1;
-            g_acquire.request = true;
-            const auto t0 = std::chrono::steady_clock::now();
-            g_acquire.cv.notify_all();
-            const bool finished = g_acquire.cv.wait_for(
-                lock, std::chrono::milliseconds(ur::gs::kGpuAcquireTimeoutMs),
-                [] { return g_acquire.done; });
-            const uint64_t elapsedMs = uint64_t(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - t0).count());
-            if (!finished ||
-                ur::gs::gpu_acquire_result(false, finished, elapsedMs,
-                                           ur::gs::kGpuAcquireTimeoutMs) !=
-                    ur::gs::GpuAcquireResult::Ok)
-            {
-                g_acquire.abandoned = true;
-                ++g_acquireTimeouts;
+                std::unique_lock<std::mutex> lock(g_acquire.mutex);
+                if (g_acquire.abandoned || g_acquire.failed)
+                    return -1;
+                if (!g_acquire.started)
+                {
+                    // started so apos o ctor ter sucesso: se o
+                    // ctor lancar, o catch marca abandoned e
+                    // nenhum estado meio-nascido e reusado.
+                    g_acquire.thread = std::thread(acquireWorkerMain);
+                    g_acquire.started = true;
+                    g_acquire.thread.detach();
+                }
+                g_acquire.done = false;
+                g_acquire.slot = -1;
+                g_acquire.request = true;
+                const auto t0 = std::chrono::steady_clock::now();
+                g_acquire.cv.notify_all();
+                const bool finished = g_acquire.cv.wait_for(
+                    lock, std::chrono::milliseconds(ur::gs::kGpuAcquireTimeoutMs),
+                    [] { return g_acquire.done; });
+                const uint64_t elapsedMs = uint64_t(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                if (g_acquire.failed)
+                {
+                    g_acquire.abandoned = true;
+                    lock.unlock();
+                    logPresentException(where,
+                                        "acquire worker failed (ver log rt24c)");
+                    return -1;
+                }
+                if (!finished ||
+                    ur::gs::gpu_acquire_result(false, finished, elapsedMs,
+                                               ur::gs::kGpuAcquireTimeoutMs) !=
+                        ur::gs::GpuAcquireResult::Ok)
+                {
+                    g_acquire.abandoned = true;
+                    ++g_acquireTimeouts;
+                    lock.unlock();
+                    markQueueDead(where);
+                    urban::log::write(urban::log::Category::Gs,
+                                      urban::log::Level::Error,
+                                      "GS-WATCHDOG rt24c acquire_timeout: fila morta, "
+                                      "thread de acquire vazada, slot tardio descartado, "
+                                      "fallback framebuffer");
+                    return -1;
+                }
+                const int slot = g_acquire.slot;
+                DkFence fence = g_acquire.fence;
                 lock.unlock();
-                markQueueDead(where);
-                urban::log::write(urban::log::Category::Gs,
-                                  urban::log::Level::Error,
-                                  "GS-WATCHDOG rt24b acquire_timeout: fila morta, "
-                                  "thread de acquire vazada, slot tardio descartado, "
-                                  "fallback framebuffer");
-                return -1;
+                if (slot < 0)
+                    return -1;
+                if (dkFenceWait(&fence, int64_t(ur::gs::kGpuAcquireTimeoutMs) * 1000000ll) !=
+                    DkResult_Success)
+                {
+                    ++g_acquireTimeouts;
+                    markQueueDead(where);
+                    urban::log::write(urban::log::Category::Gs,
+                                      urban::log::Level::Error,
+                                      "GS-WATCHDOG rt24c acquire_fence_timeout: fila "
+                                      "morta, slot descartado, fallback framebuffer");
+                    return -1;
+                }
+                return slot;
             }
-            const int slot = g_acquire.slot;
-            DkFence fence = g_acquire.fence;
-            lock.unlock();
-            if (slot < 0)
-                return -1;
-            if (dkFenceWait(&fence, int64_t(ur::gs::kGpuAcquireTimeoutMs) * 1000000ll) !=
-                DkResult_Success)
+            catch (const std::exception &e)
             {
-                ++g_acquireTimeouts;
-                markQueueDead(where);
-                urban::log::write(urban::log::Category::Gs,
-                                  urban::log::Level::Error,
-                                  "GS-WATCHDOG rt24b acquire_fence_timeout: fila "
-                                  "morta, slot descartado, fallback framebuffer");
+                // Mutex ja desenrolado pelo unique_lock. Abandona
+                // p/ nunca reusar estado parcial nem tentar
+                // nascer a thread de novo a cada present.
+                try
+                {
+                    std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                    g_acquire.abandoned = true;
+                    g_acquire.request = false;
+                    // Se o ctor criou a thread mas detach()
+                    // lancou, ela segue joinable: destrutor de
+                    // thread joinable = terminate no exit.
+                    if (g_acquire.thread.joinable())
+                        g_acquire.thread.detach();
+                }
+                catch (...)
+                {
+                }
+                g_acquire.cv.notify_all();
+                logPresentException(where, e.what());
                 return -1;
             }
-            return slot;
+            catch (...)
+            {
+                try
+                {
+                    std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                    g_acquire.abandoned = true;
+                    g_acquire.request = false;
+                    // Se o ctor criou a thread mas detach()
+                    // lancou, ela segue joinable: destrutor de
+                    // thread joinable = terminate no exit.
+                    if (g_acquire.thread.joinable())
+                        g_acquire.thread.detach();
+                }
+                catch (...)
+                {
+                }
+                g_acquire.cv.notify_all();
+                logPresentException(where, "unknown exception");
+                return -1;
+            }
         }
 
         // v18.4: aloca (1x, so com gs_present_hash) o buffer CPU do
@@ -1027,7 +1208,7 @@ namespace ps2_switch_present
             return true;
         }
 
-        bool presentDeko3d(const uint8_t *rgba, uint32_t width, uint32_t height)
+        bool presentDeko3dInner(const uint8_t *rgba, uint32_t width, uint32_t height)
         {
             if (!g_dekoReady || !rgba || width == 0u || height == 0u)
                 return false;
@@ -1081,7 +1262,7 @@ namespace ps2_switch_present
             // serializado com os submits do card (a fila deko3d não é
             // thread-safe; segurar o mutex não para a GPU).
             g_presentStage.store(2, std::memory_order_relaxed);
-            const int slot = acquireImageTimeout("acquire timeout rt24b staging");
+            const int slot = acquireImageTimeout("acquire timeout rt24c staging");
             g_presentStage.store(3, std::memory_order_relaxed);
             if (slot < 0)
                 return false;
@@ -1229,8 +1410,8 @@ namespace ps2_switch_present
     bool queueDead() { return g_queueDead.load(); }
     uint32_t presentStage() { return g_presentStage.load(std::memory_order_relaxed); }
 
-    bool presentImageView(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
-                          uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight)
+    bool presentImageViewInner(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
+                               uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight)
     {
         // Serializa com o present staging da main (mesmo cmdbuf).
         std::lock_guard<std::mutex> presentLock(g_presentMutex);
@@ -1276,7 +1457,7 @@ namespace ps2_switch_present
         if (srcX != 0u || srcY != 0u)
             ++g_artifactStats.srcOffsetPresents;
         g_presentStage.store(2, std::memory_order_relaxed);
-        const int slot = acquireImageTimeout("acquire timeout rt24b direct");
+        const int slot = acquireImageTimeout("acquire timeout rt24c direct");
         g_presentStage.store(3, std::memory_order_relaxed);
         if (slot < 0)
             return false;
@@ -1358,6 +1539,53 @@ namespace ps2_switch_present
                               "first frame presented (GPU direct)");
         }
         return true;
+    }
+
+    namespace
+    {
+        // rt24c: nenhum caminho de present propaga excecao
+        // (boot rt24b morreu assim, sem log no arquivo).
+        // Excecao = fila morta nomeada + false; chamador cai
+        // no fallback framebuffer / present software. Os
+        // lock_guard internos (g_presentMutex, queueSubmit)
+        // desenrolam no unwind: nenhum mutex fica preso.
+        bool presentDeko3d(const uint8_t *rgba, uint32_t width, uint32_t height)
+        {
+            try
+            {
+                return presentDeko3dInner(rgba, width, height);
+            }
+            catch (const std::exception &e)
+            {
+                logPresentException("presentDeko3d rt24c", e.what());
+                return false;
+            }
+            catch (...)
+            {
+                logPresentException("presentDeko3d rt24c", "unknown exception");
+                return false;
+            }
+        }
+    }
+
+    bool presentImageView(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
+                          uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight)
+    {
+        try
+        {
+            return presentImageViewInner(srcView, srcX, srcY, srcWidth, srcHeight,
+                                         displayWidth, displayHeight);
+        }
+        catch (const std::exception &e)
+        {
+            logPresentException("presentImageView rt24c", e.what());
+            return false;
+        }
+        catch (...)
+        {
+            logPresentException("presentImageView rt24c", "unknown exception");
+            return false;
+        }
     }
 
     // Fase 2 D3c (§8.90): acessores do DkDevice/DkQueue para o card.
@@ -1446,6 +1674,8 @@ namespace ps2_switch_present
 
     void present(const uint8_t *rgba, uint32_t width, uint32_t height)
     {
+      try
+      {
         // Serializa com o present direto do GS worker (mesmo cmdbuf).
         std::lock_guard<std::mutex> presentLock(g_presentMutex);
         // v18.4: hash por regiao do frame software ANTES do overlay
@@ -1485,6 +1715,17 @@ namespace ps2_switch_present
             g_firstFrameLogged = true;
             urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, "first frame presented");
         }
+      }
+      catch (const std::exception &e)
+      {
+          // rt24c: present software tambem nao propaga (hash/
+          // overlay/blit alocam); log nomeado, frame pulado.
+          logPresentException("present rt24c", e.what());
+      }
+      catch (...)
+      {
+          logPresentException("present rt24c", "unknown exception");
+      }
     }
 
     void setVsyncRate(uint32_t tenthsPerSecond)
@@ -1513,25 +1754,48 @@ namespace ps2_switch_present
 
     void presentTestFrame()
     {
-        // v6: solid frame, full screen (1280x720 matches the framebuffer).
-        // v17.1: preto, não magenta — o magenta residual aparecia nas
-        // bordas fora do blit aspect-fit (Victor, v17.0). O log continua
-        // provando o caminho de present.
-        static std::vector<uint8_t> black;
-        if (black.empty())
+        // rt24c: test frame e acessorio de boot; excecao aqui
+        // (alloc do vetor preto, acquire, submit) NUNCA derruba
+        // a inicializacao (log urban__40: boot morreu entre o
+        // diag flags e o "test frame presented", sem causa no
+        // arquivo). Captura, loga nomeado, tenta o fallback
+        // framebuffer e retorna: syncCore/boot segue.
+        try
         {
-            black.assign(static_cast<size_t>(kScreenWidth) * kScreenHeight * 4u, 0u);
-            for (size_t i = 3u; i < black.size(); i += 4u)
-                black[i] = 0xFFu; // A
+            // v6: solid frame, full screen (1280x720 matches the framebuffer).
+            // v17.1: preto, não magenta — o magenta residual aparecia nas
+            // bordas fora do blit aspect-fit (Victor, v17.0). O log continua
+            // provando o caminho de present.
+            static std::vector<uint8_t> black;
+            if (black.empty())
+            {
+                black.assign(static_cast<size_t>(kScreenWidth) * kScreenHeight * 4u, 0u);
+                for (size_t i = 3u; i < black.size(); i += 4u)
+                    black[i] = 0xFFu; // A
+            }
+            bool ok = false;
+            std::lock_guard<std::mutex> presentLock(g_presentMutex);
+            if (g_dekoReady && !g_queueDead.load())
+                ok = presentDeko3d(black.data(), kScreenWidth, kScreenHeight);
+            if (!ok && g_queueDead.load() && tryFramebufferFallback())
+                ok = blitFrame(black.data(), kScreenWidth, kScreenHeight);
+            else if (!ok && !g_dekoReady && g_fbReady)
+                ok = blitFrame(black.data(), kScreenWidth, kScreenHeight);
+            if (ok)
+                urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, "test frame presented");
+            else
+                urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
+                                  "GS-WATCHDOG rt24c test_frame_failed: boot segue "
+                                  "sem test frame (ver present_exception/acquire acima)");
         }
-        bool ok = false;
-        std::lock_guard<std::mutex> presentLock(g_presentMutex);
-        if (g_dekoReady)
-            ok = presentDeko3d(black.data(), kScreenWidth, kScreenHeight);
-        else if (g_fbReady)
-            ok = blitFrame(black.data(), kScreenWidth, kScreenHeight);
-        if (ok)
-            urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, "test frame presented");
+        catch (const std::exception &e)
+        {
+            logPresentException("presentTestFrame rt24c", e.what());
+        }
+        catch (...)
+        {
+            logPresentException("presentTestFrame rt24c", "unknown exception");
+        }
     }
 
     bool shouldClose()

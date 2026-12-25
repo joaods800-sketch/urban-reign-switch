@@ -1016,7 +1016,7 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu "
       "rt23=%llu/%llu/%llu/%llu/%llu "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt24b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu",
+      "rt24c=hudgpu%llu/%llu/%llu/skip%llu/seen%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1346,7 +1346,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt24b win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt24c win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1368,7 +1368,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "refuse_win=%s errors=%s state ready=%d dead=%d "
       "bringup=%d last_err=%s "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt24b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu",
+      "rt24c=hudgpu%llu/%llu/%llu/skip%llu/seen%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,

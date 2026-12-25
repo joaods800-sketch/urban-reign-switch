@@ -2966,6 +2966,24 @@ static void test_rt24b_pure() {
   std::printf("rt24b_pure: acquire/watchdog/HUD GPU OK\n");
 }
 
+static void test_rt24c_pure() {
+  using namespace ur::gs;
+  // Excecao no present/acquire: fila morta + fallback,
+  // nunca boot derrubado.
+  CHECK(gpu_fault_recovery(true, false) ==
+        GpuFaultRecovery::MarkQueueDeadFallback);
+  // Excecao no wait_for do watchdog: stream morto com
+  // descarte contado (recuperacao rt24b), EE liberado.
+  CHECK(gpu_fault_recovery(false, false) ==
+        GpuFaultRecovery::DeclareStreamDeadDrop);
+  // Ja morto: noop nos dois caminhos (sem re-log/descartar).
+  CHECK(gpu_fault_recovery(true, true) ==
+        GpuFaultRecovery::AlreadyDeadNoop);
+  CHECK(gpu_fault_recovery(false, true) ==
+        GpuFaultRecovery::AlreadyDeadNoop);
+  std::printf("rt24c_pure: fault recovery OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -3013,6 +3031,7 @@ int main() {
   test_rt23_pure();
   test_rt24_pure();
   test_rt24b_pure();
+  test_rt24c_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

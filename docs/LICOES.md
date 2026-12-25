@@ -2488,3 +2488,77 @@ HUD dano correto (hudgpu refresh>0 se HUD GPU) + vida
 stale/snapinv~0, pacing sem cauda 250 recorrente; se
 travar, GS-WATCHDOG rt24b nomeia stage/present_stage e
 stream_dead/acquire_timeout dizem a recuperacao.
+
+rt24c (25/12/2026, crash de boot rt24b log urban__40, NAO
+entregue): log inteiro -- boot v30.1, bringup 3/3, sink ON,
+gs worker started, terceiro "present diag flags" 0,4923s e
+"[BOOT] ERROR runtime initialization failed" 0,5424s, SEM
+"test frame presented"/"runtime initialized" (rt23c boa:
+diag3 0,4813 -> test frame 0,4858 -> runtime 0,4936).
+Provado: processo vivo imprimiu o erro = initialize()
+retornou false; present::initialize ja retornara true
+(diag3 e early-return idempotente) e syncCore so retorna
+false com rdram/gsVram nulos (inalterado) -- logo excecao
+capturada pelo try/catch do PS2Runtime::initialize, cuja
+mensagem ia so p/ std::cerr, invisivel no urban.log. Janela
+de ~50ms: presentTestFrame->presentDeko3d->
+acquireImageTimeout (NOVO rt24b: thread dedicada de acquire
++ cv.wait_for 250ms) ou syncCore->m_gs.init->RunOnWorker/
+Drain (NOVO rt24/rt24b: watchdog cv.wait_for 1s). rt24
+nunca rodou no hardware: suspeitos sao da pilha rt24+rt24b.
+Hipotese (nao provada, excecao original nao vista): thread
+de acquire era a UNICA thread worker sem
+initWorkerThreadTls (GS/VU-GIF/IOP/card/input todas tem;
+TPIDR_EL0=0 no libnx, thread_local = data abort -- mas
+abort na thread mataria o processo sem a linha de erro,
+entao TLS sozinho nao explica; candidatos que explicam:
+std::thread ctor/cv.wait_for/steady_clock lancando
+system_error, ou bad_alloc, na thread principal).
+Correcao pilha: (1) thread de acquire inicializa TLS como
+as outras + confere TPIDR_EL0!=0 (aligned_alloc null =
+failed/abandoned, log acquire_tls_failed, sai sem tocar
+deko3d); catch-all no worker (excecao escapando = terminate
+sem log) marca failed e acorda o chamador. (2) Nenhuma
+excecao de present derruba boot/EE: acquireImageTimeout,
+presentDeko3d, presentImageView, present e
+presentTestFrame capturam std::exception/... , logam
+GS-WATCHDOG rt24c present_exception where/what/count no
+urban.log (nunca so cerr), fila morta nomeada (decisao pura
+gpu_fault_recovery), fallback framebuffer, retornam
+false/-1; test frame falho loga test_frame_failed e tenta
+fallback, boot segue p/ syncCore. started so apos ctor ok;
+abandoned no catch (sem retry em loop, sem estado parcial,
+detach de joinable protegido). (3) Watchdog
+PublishLocked/Drain: wait_for lancando nao propaga --
+log publish/drain_wait_exception fora do mutex + stream
+morto declarado com descarte contado (mesma recuperacao
+rt24b, sem enfraquecer o watchdog). Labels GS-PRESENT/
+GS-LOGFULL/GS-WATCHDOG/rt24c=hudgpu. HUD vida/especial,
+fallback/watchdog/held intactos. Provas: test_rt24c_pure
+(fault recovery) + sink_plan ASan+UBSan rc0, classifier/gif
+ASan+UBSan rc0, golden D1195719, sync+check OK, manifest
+36 regenerado, 5 TUs Switch -Wformat -Werror=format rc0
+(threaded -O3 sink -O2 present/frontend/main -Og; TMPDIR em
+disco: /tmp tmpfs 512M estoura no -O3 do threaded), ar
+fresco 74 build/switch (NUNCA gsnull), relink libdeko3d
+nao-debug (DEVKITPRO=/opt/devkitpro), elf2nro --nacp, gate
+strings v30.1=2 GS-GPU=20 GS-PRESENT rt24c=1 GS-LOGFULL
+rt24c=1 GS-WATCHDOG rt24c=12 rt24c=hudgpu=2
+acquire_timeout=1 stream_dead=1 present_exception=2
+acquire_tls_failed=1 test_frame_failed=1 rt24b labels=0
+v13=0 HOMEBREWNRO0=1 (idem rt24b). NRO
+entrega-jogo/urban-gpu-rt24c.nro sha256
+6711a9630f8632401e56de61af3220169c1e823c9c2b4debac191438689c487c
+(90857528 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/acquire). Ressalvas:
+causa exata nao provada -- se era outra excecao fora de
+present/watchdog (ex. syncCore), rt24c ainda pode falhar
+no boot, mas present/watchdog nao sao mais o caminho e o
+erro nomeado diz onde; destrutor threaded join no worker
+segue aberto (shutdown com stream morto). Gate proximo
+log: passar do diag3, "test frame presented", "runtime
+initialized", chegar ao combate sem fechar, pisca
+zero/quase, HUD dano correto + vida 100% + especial
+segmentada, direct janela >=78%, stale/snapinv~0, pacing
+sem cauda 250 recorrente; se falhar, present_exception/
+acquire_tls_failed/test_frame_failed nomeiam onde.

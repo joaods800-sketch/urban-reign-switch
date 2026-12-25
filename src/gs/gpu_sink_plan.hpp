@@ -2205,6 +2205,26 @@ inline constexpr GpuWatchdogDecision gpu_watchdog_decision(
   return no_progress_ms >= 1000 ? GpuWatchdogDecision::Log
                                  : GpuWatchdogDecision::Wait;
 }
+// rt24c (crash de boot rt24b, log urban__40): excecao em
+// caminho acessorio (present/acquire) ou na sincronizacao do
+// watchdog (cv.wait_for) NUNCA derruba boot/EE. Present e
+// acessorio com fallback framebuffer: fila morta nomeada e
+// segue. Watchdog sem cv confiavel nao pode esperar: stream
+// morto declarado, pendentes descartados contados (mesma
+// recuperacao do timeout rt24b). Ja morto = noop (sem
+// re-logar nem re-descartar).
+enum class GpuFaultRecovery : int {
+  MarkQueueDeadFallback = 0,
+  DeclareStreamDeadDrop = 1,
+  AlreadyDeadNoop = 2
+};
+inline constexpr GpuFaultRecovery gpu_fault_recovery(
+    bool present_path, bool already_dead) {
+  if (already_dead) return GpuFaultRecovery::AlreadyDeadNoop;
+  return present_path
+             ? GpuFaultRecovery::MarkQueueDeadFallback
+             : GpuFaultRecovery::DeclareStreamDeadDrop;
+}
 // HUD GPU no pend (rt24b): area valid NOVA desde o snapshot
 // (draws GPU aceitos depois, incl. HUD de dano desenhado na
 // GPU) refresca o held com o MESMO gate de tamanho das
