@@ -2690,6 +2690,95 @@ static void test_rt21c_pure() {
   std::printf("rt21c_pure: tracker churn/clear/teto OK\n");
 }
 
+static void test_rt22_pure() {
+  // Epoch vazio recuperavel: pick aceita e marca; sem a flag
+  // segue stale fora; dirty fresco vence o recuperado.
+  {
+    GpuDirectEpochCand c[2]{};
+    c[0].key_valid = true; c[0].fbp = 0; c[0].fbw = 10;
+    c[0].frame_psm = 0; c[0].dirty_batches = 0;
+    c[0].dirty_seq = 50; c[0].color_valid_empty = true;
+    c[0].recoverable_empty = true;
+    auto pick = gpu_direct_epoch_pick(0, 10, 0, c, 1);
+    CHECK(pick.slot == 0 && pick.empty_recovered);
+    c[0].recoverable_empty = false;
+    pick = gpu_direct_epoch_pick(0, 10, 0, c, 1);
+    CHECK(pick.slot == -1 && pick.stale_blocked);
+    c[0].recoverable_empty = true;
+    c[1] = c[0]; c[1].dirty_batches = 3;
+    c[1].color_valid_empty = false;
+    c[1].recoverable_empty = false; c[1].dirty_seq = 60;
+    pick = gpu_direct_epoch_pick(0, 10, 0, c, 2);
+    CHECK(pick.slot == 1 && !pick.empty_recovered);
+  }
+  // Seed gate: recuperavel promove mesmo gap integral e
+  // nao-ativo; sem flag gap integral segue fallback.
+  CHECK(gpu_direct_seed_gate(false, 0, 286720, 286720, true) ==
+        GpuDirectSeedGate::AllowPromote);
+  CHECK(gpu_direct_seed_gate(false, 0, 286720, 286720, false) ==
+        GpuDirectSeedGate::Fallback);
+  // Atlas runtime 4096x2048: cabe o que 2048x2048 nao cabia
+  // junto; ocupacao/fragmentacao coerentes; vitima registrada.
+  {
+    GpuTexAtlas at;
+    at.set_dims(kGpuAtlasBigW, kGpuAtlasBigH);
+    CHECK(at.alloc(1, 1024, 1024) != nullptr);
+    CHECK(at.alloc(2, 1024, 1024) != nullptr);
+    CHECK(at.alloc(3, 1024, 1024) != nullptr);
+    CHECK(at.alloc(4, 1024, 1024) != nullptr);
+    CHECK(at.alloc(5, 1024, 512) != nullptr);
+    const auto occ = at.occupancy();
+    CHECK(occ.live_slots == 5);
+    CHECK(occ.live_px + occ.free_px ==
+          uint64_t(kGpuAtlasBigW) * uint64_t(kGpuAtlasBigH));
+    CHECK(occ.unrepresented_px == 0);
+    CHECK(at.alloc_ok == 5);
+    // Evict registra vitima (chave/tamanho/idade).
+    GpuTexAtlas small;
+    small.set_dims(256, 256);
+    CHECK(small.alloc(7, 256, 256) != nullptr);
+    CHECK(small.alloc_evict_multi(8, 128, 128, {}) != nullptr);
+    CHECK(small.last_victim_key == 7);
+    CHECK(small.last_victim_w == 256);
+    CHECK(small.evict_px == 256u * 256u);
+    // Rollback nao deixa vitima/contador da tentativa.
+    GpuTexAtlas rb;
+    rb.set_dims(256, 256);
+    CHECK(rb.alloc(1, 256, 256) != nullptr);
+    const uint64_t ao = rb.alloc_ok;
+    CHECK(rb.alloc_evict_multi(2, 128, 128, {1}, 4) == nullptr);
+    CHECK(rb.alloc_ok == ao && rb.evictions == 0);
+    CHECK(rb.find_peek(1) != nullptr);
+  }
+  // Tracker quente: top por uploads/px.
+  {
+    GpuTexUploadTracker tr;
+    tr.note_upload(11, 100); tr.note_upload(22, 900);
+    tr.note_upload(11, 100); tr.note_upload(11, 100);
+    tr.note_upload(33, 50);
+    GpuTexUploadTracker::Hot hot[3];
+    CHECK(tr.top_hot(hot, 3) == 3);
+    CHECK(hot[0].key == 11 && hot[0].count == 3);
+    CHECK(hot[1].key == 22 && hot[1].px == 900);
+  }
+  // Helpers de janela + anel de erros.
+  CHECK(gpu_pct_of(1, 4) == 25);
+  CHECK(gpu_pct_of(9, 4) == 100);
+  CHECK(gpu_pct_of(1, 0) == 0);
+  CHECK(gpu_atlas_frag_pct(1000, 250) == 75);
+  CHECK(gpu_atlas_frag_pct(0, 0) == 0);
+  CHECK(gpu_working_set_px(100, 23) == 123);
+  {
+    GpuErrorRing ring;
+    ring.note(8002); ring.note(8002); ring.note(9001);
+    CHECK(ring.n == 2 && ring.entries[0].count == 2);
+    for (uint32_t c = 1; c <= 20; ++c) ring.note(c);
+    CHECK(ring.n == GpuErrorRing::kCap);
+  }
+  std::printf("rt22_pure: empty-recuperavel/atlas4096/"
+              "hot/janela/erros OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2733,6 +2822,7 @@ int main() {
   test_rt21_pure();
   test_rt21b_pure();
   test_rt21c_pure();
+  test_rt22_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

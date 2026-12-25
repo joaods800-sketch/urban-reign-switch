@@ -966,6 +966,9 @@ struct GpuDrawSink {
       const std::vector<GpuWriteRect>& /*write_rects*/) {
     set_barrier_touch2(write_ranges, read_ranges);
   }
+  // rt22 (append-only, fim da vtable): janela agregada de
+  // log completo (delta+cumulativo+estado+erros).
+  virtual int format_window(char*, int, uint64_t) { return 0; }
 };
 
 }  // namespace ur::gs

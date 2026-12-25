@@ -220,6 +220,17 @@ struct Deko3dSinkStats {
   uint64_t rt21c_alloc_fail = 0, rt21c_retry_fail = 0;
   uint64_t rt21c_reupload = 0, rt21c_reupload_kb = 0;
   uint64_t rt21c_tracker_resets = 0, rt21c_prev_max = 0;
+  // rt22 (log yx0g + ordem do Joao: log completo): epoch
+  // vazio recuperavel (direct seed integral da VRAM), atlas
+  // 4096x2048 tentado c/ fallback, protecao aplicada no alloc
+  // que falhou, hit/miss de textura, erros por codigo (anel).
+  uint64_t rt22_empty_recovered = 0, rt22_seed_full_kb = 0;
+  uint64_t rt22_atlas_big_ok = 0, rt22_atlas_big_fail = 0;
+  uint64_t rt22_atlas_w = 0, rt22_atlas_h = 0;
+  uint64_t rt22_protect_sum = 0, rt22_protect_max = 0;
+  uint64_t rt22_protect_calls = 0;
+  uint64_t rt22_pend_max = 0, rt22_tex_hit = 0, rt22_tex_miss = 0;
+  uint64_t rt22_alloc_ok = 0, rt22_evict_px = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -266,6 +277,11 @@ class Deko3dSink final : public gs::GpuDrawSink {
   const Deko3dSinkStats& stats() const;
   // Linha de log GS-GPU-SINK (telemetria separada submit/wait).
   int format_stats(char* buf, int size) const override;
+  // rt22: janela agregada legivel (delta vs chamada anterior
+  // + cumulativo + estado + ultimos erros). Chamado a cada 30
+  // presents pelo backend; muta so o snapshot da janela.
+  int format_window(char* buf, int size,
+                    uint64_t presents_total) override;
 
   // GpuDrawSink legado: sincrono, materializa e invalida epoch.
   bool submit(const gs::GpuTriBatch& batch) override;

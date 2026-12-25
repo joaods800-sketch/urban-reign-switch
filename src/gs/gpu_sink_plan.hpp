@@ -63,6 +63,17 @@ inline constexpr int kGpuTexMaxH = 1024;
 // Falha de alloc da imagem = init false contado, CPU intacto.
 inline constexpr int kGpuAtlasW = 2048;
 inline constexpr int kGpuAtlasH = 2048;
+// rt22 (log yx0g): WS ciclico > atlas 2048x2048 mesmo com a
+// politica pre-rt21b (alloc_fail475 retry_fail440 reupload1637
+// reupload_kb1048880, live 222 slots/4,08Mpx de 4,19M, maior
+// livre 49kpx): ~6 texturas grandes (~640KB) evictadas e
+// re-subidas por present na fase direct estavel. Atlas tenta
+// 4096x2048 (32MiB imagem, +16MiB) e cai p/ 2048x2048 se a
+// alocacao falhar (contado no log, nunca init morto por isso).
+// Staging tex segue 8MiB/slot chunkado; shader usa texelFetch
+// inteiro (coord do slot no uniform), tamanho nao entra nele.
+inline constexpr int kGpuAtlasBigW = 4096;
+inline constexpr int kGpuAtlasBigH = 2048;
 inline constexpr size_t kGpuPlanMaxTris = kGpuBatchMaxTris;
 
 // Vertice do plano estendido. x/y em pixels GS (12.4/16 exato em
@@ -523,6 +534,13 @@ struct GpuDirectEpochCand {
   uint64_t dirty_batches = 0;  // dirty nao materializado
   uint64_t dirty_seq = 0;      // seq da ultima escrita
   bool color_valid_empty = true;
+  // rt22 (log yx0g: empty=73 na fase de alternancia): epoch
+  // que JA desenhou, materializou keep (VRAM autoridade) e
+  // depois teve o valid esvaziado (subtract CPU/clear_valid)
+  // nao e stale: seed integral da VRAM repoe o frame exato
+  // que o scanout CPU mostraria. Epoch novo sem desenho ou
+  // invalidado NAO e recuperavel (stale segue fora).
+  bool recoverable_empty = false;
 };
 struct GpuDirectEpochPick {
   int slot = -1;          // -1 = fallback scanout CPU
@@ -534,6 +552,7 @@ struct GpuDirectEpochPick {
   // Escolha difere da busca antiga (exato-primeiro, ativo
   // primeiro dentro da passada): telemetria do conserto.
   bool overrode_exact_first = false;
+  bool empty_recovered = false;  // rt22: escolhido era vazio recuperavel
 };
 inline GpuDirectEpochPick gpu_direct_epoch_pick(
     uint32_t fbp, uint32_t fbw, uint32_t psm,
@@ -572,7 +591,8 @@ inline GpuDirectEpochPick gpu_direct_epoch_pick(
     // volta. Frescor continua ordenando por dirty_seq: epoch
     // dirty mais novo no mesmo fbp vence este. So vazio
     // (sem dirty e sem valid) continua fora.
-    if (c.dirty_batches == 0 && c.color_valid_empty) {
+    if (c.dirty_batches == 0 && c.color_valid_empty &&
+        !c.recoverable_empty) {
       pick.stale_blocked = true;
       continue;
     }
@@ -588,6 +608,9 @@ inline GpuDirectEpochPick gpu_direct_epoch_pick(
     }
     pick.slot = i;
     pick.psmflex = !exact;
+    pick.empty_recovered =
+        c.dirty_batches == 0 && c.color_valid_empty &&
+        c.recoverable_empty;
   }
   const int old_pick = old_exact >= 0 ? old_exact : old_flex;
   pick.overrode_exact_first =
@@ -1584,6 +1607,13 @@ inline size_t gpu_rect_chunk_end(const std::vector<GpuRect>& rects,
 template <int AW = kGpuAtlasW, int AH = kGpuAtlasH>
 struct GpuTexAtlasT {
   static constexpr int kW = AW, kH = AH;
+  // rt22: dimensao de runtime (4096x2048 tentado, 2048x2048
+  // fallback de alloc). Testes antigos usam o default.
+  int w_ = AW, h_ = AH;
+  void set_dims(int w, int h) {
+    w_ = w; h_ = h; slots.clear();
+    shelf_x = shelf_y = shelf_h = 0;
+  }
   struct Slot { uint64_t key = 0; int x = 0, y = 0, w = 0, h = 0;
                 uint64_t last_use = 0; bool uploaded = false; };
   std::vector<Slot> slots;
@@ -1599,6 +1629,18 @@ struct GpuTexAtlasT {
   uint64_t coalesces = 0, fail_protected = 0, fail_no_fit = 0;
   uint64_t multi_victims = 0, multi_max = 0, multi_calls = 0;
   uint64_t adj_victims = 0;  // rt18: vitima adjacente a free
+  // rt22 log completo do atlas: alloc ok, px evictados e a
+  // ultima vitima (chave curta/tamanho/idade em usos do LRU).
+  uint64_t alloc_ok = 0, evict_px = 0;
+  uint64_t last_victim_key = 0, last_victim_age = 0;
+  int last_victim_w = 0, last_victim_h = 0;
+  void note_victim(const Slot& sl) {
+    last_victim_key = sl.key;
+    last_victim_w = sl.w; last_victim_h = sl.h;
+    last_victim_age = clock >= sl.last_use
+        ? clock - sl.last_use : 0;
+    evict_px += uint64_t(sl.w) * uint64_t(sl.h);
+  }
   Slot* find(uint64_t key) {
     if (key == 0) return nullptr;
     for (Slot& sl : slots)
@@ -1665,9 +1707,9 @@ struct GpuTexAtlasT {
     slots.swap(out);
   }
   Slot* alloc(uint64_t key, int w, int h) {
-    if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
+    if (w <= 0 || h <= 0 || w > w_ || h > h_) return nullptr;
     if (slots.empty())
-      slots.push_back(Slot{0, 0, 0, kW, kH, 0, false});
+      slots.push_back(Slot{0, 0, 0, w_, h_, 0, false});
     // Best-fit: menor desperdicio; desempate encaixe exato de
     // dimensao (preserva retangulos grandes p/ crops grandes).
     size_t best = slots.size();
@@ -1688,11 +1730,12 @@ struct GpuTexAtlasT {
     Slot& sl = slots[best];
     (void)bx; (void)by;
     sl.key = key; sl.uploaded = false; sl.last_use = ++clock;
+    ++alloc_ok;
     return &sl;
   }
   Slot* alloc_evict(uint64_t key, int w, int h,
                     const std::vector<uint64_t>& protect) {
-    if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
+    if (w <= 0 || h <= 0 || w > w_ || h > h_) return nullptr;
     if (Slot* sl = alloc(key, w, h)) return sl;
     coalesce_free();
     if (Slot* sl = alloc(key, w, h)) return sl;
@@ -1714,6 +1757,7 @@ struct GpuTexAtlasT {
       if (any_fit) ++fail_protected; else ++fail_no_fit;
       return nullptr;
     }
+    note_victim(*best);
     best->key = 0; best->uploaded = false;
     ++evictions;
     coalesce_free();
@@ -1722,7 +1766,7 @@ struct GpuTexAtlasT {
   Slot* alloc_evict_multi(uint64_t key, int w, int h,
                           const std::vector<uint64_t>& protect,
                           uint64_t victim_budget = ~0ull) {
-    if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
+    if (w <= 0 || h <= 0 || w > w_ || h > h_) return nullptr;
     // rt18 transacional: falhar nao pode deixar vitimas mortas
     // (q7yw: 4,03 vitimas/retry queimadas, textura viva caia e
     // re-subia no present seguinte -- piscando). Snapshot
@@ -1738,6 +1782,10 @@ struct GpuTexAtlasT {
     const uint64_t snap_fp = fail_protected;
     const uint64_t snap_fn = fail_no_fit;
     const uint64_t snap_mm = multi_max;
+    const uint64_t snap_ao = alloc_ok, snap_ep = evict_px;
+    const uint64_t snap_vk = last_victim_key;
+    const uint64_t snap_va = last_victim_age;
+    const int snap_vw = last_victim_w, snap_vh = last_victim_h;
     const int snap_sx = shelf_x, snap_sy = shelf_y;
     const int snap_sh = shelf_h;
     if (Slot* sl = alloc_evict(key, w, h, protect)) return sl;
@@ -1792,6 +1840,7 @@ struct GpuTexAtlasT {
       // evicta rank0, como pre-rt21b.
       if (victim_budget != ~0ull && victim_rank > 0) break;
       if (victim_rank < 2) ++adj_victims;
+      note_victim(*victim);
       victim->key = 0; victim->uploaded = false;
       ++victims; ++multi_victims; ++evictions;
     }
@@ -1804,6 +1853,9 @@ struct GpuTexAtlasT {
     splits = snap_sp; clock = snap_clock;
     fail_protected = snap_fp; fail_no_fit = snap_fn;
     multi_max = snap_mm;
+    alloc_ok = snap_ao; evict_px = snap_ep;
+    last_victim_key = snap_vk; last_victim_age = snap_va;
+    last_victim_w = snap_vw; last_victim_h = snap_vh;
     shelf_x = snap_sx; shelf_y = snap_sy; shelf_h = snap_sh;
     bool any_live = false;
     for (const Slot& sl : slots) any_live = any_live || sl.key != 0;
@@ -1818,6 +1870,7 @@ struct GpuTexAtlasT {
   struct Occupancy {
     uint64_t live_slots = 0, live_px = 0, free_px = 0;
     uint64_t largest_free_px = 0, unrepresented_px = 0;
+    uint64_t free_slots = 0;  // rt22
   };
   Occupancy occupancy() const {
     Occupancy o;
@@ -1825,11 +1878,12 @@ struct GpuTexAtlasT {
       const uint64_t px = uint64_t(sl.w) * uint64_t(sl.h);
       if (sl.key != 0) { ++o.live_slots; o.live_px += px; }
       else {
+        ++o.free_slots;
         o.free_px += px;
         o.largest_free_px = std::max(o.largest_free_px, px);
       }
     }
-    const uint64_t total = uint64_t(kW) * uint64_t(kH);
+    const uint64_t total = uint64_t(w_) * uint64_t(h_);
     o.unrepresented_px =
         total > o.live_px + o.free_px
             ? total - o.live_px - o.free_px : 0;
@@ -2024,8 +2078,12 @@ enum class GpuDirectSeedGate : int {
 };
 inline GpuDirectSeedGate gpu_direct_seed_gate(
     bool epoch_active, uint64_t dirty_batches, int64_t gap_px,
-    int64_t frame_px) {
-  if (epoch_active || dirty_batches > 0 || gap_px <= 0)
+    int64_t frame_px, bool recoverable_empty = false) {
+  // rt22: vazio recuperavel semeia integral da VRAM autoridade
+  // e promove (valid fullscreen; subtract futuro volta a
+  // esvaziar e o ciclo se repete contado, sem fallback).
+  if (epoch_active || dirty_batches > 0 || gap_px <= 0 ||
+      recoverable_empty)
     return GpuDirectSeedGate::AllowPromote;
   if (frame_px > 0 && gap_px * 8 >= frame_px * 7)
     return GpuDirectSeedGate::Fallback;
@@ -2092,6 +2150,10 @@ inline bool gpu_tex_protect_contains(
 struct GpuTexUploadTracker {
   static constexpr size_t kCap = 8192;
   std::vector<uint64_t> keys;  // ordenado p/ busca binaria
+  // rt22: contagem/px por chave (paralelos a keys) p/ top
+  // texturas quentes da janela sem spam por upload.
+  std::vector<uint32_t> counts;
+  std::vector<uint64_t> pxs;
   uint64_t uploads = 0, reuploads = 0, reupload_px = 0;
   uint64_t resets = 0;
   // true se foi reupload.
@@ -2099,16 +2161,95 @@ struct GpuTexUploadTracker {
     ++uploads;
     const auto it = std::lower_bound(keys.begin(), keys.end(), key);
     if (it != keys.end() && *it == key) {
+      const size_t i = size_t(it - keys.begin());
+      ++counts[i]; pxs[i] += px;
       ++reuploads;
       reupload_px += px;
       return true;
     }
-    if (keys.size() >= kCap) { keys.clear(); ++resets; }
-    keys.insert(std::lower_bound(keys.begin(), keys.end(), key),
-                key);
+    if (keys.size() >= kCap) {
+      keys.clear(); counts.clear(); pxs.clear(); ++resets;
+    }
+    const size_t i = size_t(
+        std::lower_bound(keys.begin(), keys.end(), key) -
+        keys.begin());
+    keys.insert(keys.begin() + int(i), key);
+    counts.insert(counts.begin() + int(i), 1u);
+    pxs.insert(pxs.begin() + int(i), px);
     return false;
   }
-  void clear() { keys.clear(); }
+  void clear() { keys.clear(); counts.clear(); pxs.clear(); }
+  struct Hot { uint64_t key = 0; uint32_t count = 0;
+               uint64_t px = 0; };
+  // Top-N por uploads (desempate px). O(n) por janela de log.
+  int top_hot(Hot* out, int n) const {
+    int got = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      Hot h{keys[i], counts[i], pxs[i]};
+      int pos = got;
+      while (pos > 0 && (out[pos - 1].count < h.count ||
+             (out[pos - 1].count == h.count &&
+              out[pos - 1].px < h.px))) {
+        if (pos < n) out[pos] = out[pos - 1];
+        --pos;
+      }
+      if (pos < n) {
+        out[pos] = h;
+        if (got < n) ++got;
+      }
+    }
+    return got;
+  }
+};
+
+// --- rt22 log completo (Joao: mostrar TUDO, sem spam) -------
+// Helpers puros da janela agregada (30 presents): percentuais
+// inteiros, fragmentacao do atlas, proxy de ocupacao GPU e
+// anel dos ultimos erros. % GPU real nao e acessivel via
+// deko3d/libnx: o proxy e fence-busy estimado / janela de
+// parede, capado em 100, declarado como proxy no log.
+inline uint64_t gpu_pct_of(uint64_t part, uint64_t total) {
+  if (total == 0) return 0;
+  const uint64_t pct = part * 100u / total;
+  return pct > 100u ? 100u : pct;
+}
+inline uint64_t gpu_atlas_frag_pct(uint64_t free_px,
+                                   uint64_t largest_free_px) {
+  if (free_px == 0) return 0;
+  if (largest_free_px >= free_px) return 0;
+  return 100u - largest_free_px * 100u / free_px;
+}
+// Working set estimado da janela: residente agora + o que
+// precisou re-subir na janela (churn prova WS > atlas).
+inline uint64_t gpu_working_set_px(uint64_t live_px,
+                                   uint64_t reupload_px_window) {
+  return live_px + reupload_px_window;
+}
+struct GpuErrorRing {
+  static constexpr int kCap = 8;
+  struct Entry { uint32_t code = 0; uint64_t count = 0;
+                 uint64_t last_seq = 0; };
+  Entry entries[kCap]{};
+  int n = 0;
+  uint64_t seq = 0;
+  void note(uint32_t code) {
+    ++seq;
+    for (int i = 0; i < n; ++i)
+      if (entries[i].code == code) {
+        ++entries[i].count;
+        entries[i].last_seq = seq;
+        return;
+      }
+    if (n < kCap) {
+      entries[n++] = Entry{code, 1, seq};
+      return;
+    }
+    int oldest = 0;
+    for (int i = 1; i < kCap; ++i)
+      if (entries[i].last_seq < entries[oldest].last_seq)
+        oldest = i;
+    entries[oldest] = Entry{code, 1, seq};
+  }
 };
 
 // Furo 3 VALID STALE CROSS-EPOCH: draw GPU no epoch ativo nao

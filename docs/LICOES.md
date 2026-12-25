@@ -2193,3 +2193,80 @@ contando, HUD100%, zero artefato. Se pisca persistir com
 atlas pre-rt21b, causa nao e a politica nova -- olhar
 reupload/alloc_fail p/ decidir proxima variavel, sem
 empilhar otimizacao as cegas.
+
+rt22 (25/12/2026, log yx0g rt21c pisca persiste, NAO
+entregue): leitura do log inteiro -- pre-gameplay direct 0
+(noepoch 744 ate p840, menus/filme sem epoch GPU); fase
+estavel p840-930 direct 102/102 mesmo com churn maximo do
+atlas (alloc_fail142 reupload575 evict592); alternancia
+comeca pos-p930: empty epoch 73 + histerese gated 155 +
+switches 119 (to_direct/to_non 55/55), direct gameplay
+~214/360. Atlas: live 222 slots 4,08Mpx/4,19M, maior livre
+49kpx, alloc_fail475 retry_fail440 (92,6% do retry
+protegido falha) unprot440, reupload1637/1048880KB
+(~640KB/upload, ~6 grandes/present), tex_up2342 tex_dec754,
+mat_sub=0 cross=0 (epoch2 quase nao usado, ep2hit41).
+Diagnostico: churn nao muda pixel (upload antes do uso,
+fila ordenada) -- custa pacing (present 33/150/250,
+vsync 13-20/s, clocks 1581/460/1600); pisca = alternancia
+direct x fallback/held amplificada por epoch vazio
+(valid esvaziado por subtract/clear apos materializar:
+VRAM autoridade, mas pick bloqueava empty) + gate da
+histerese a cada reentrada. Correcao: (1) epoch vazio
+RECUPERAVEL (desenhou + materializou keep; limpa em
+begin_epoch/invalidate/kill) aceito no pick com seed
+integral da VRAM e promocao, contado empty_rec/seed_full;
+epoch novo/stale segue fora. (2) Atlas 4096x2048 tentado
+com fallback 2048x2048 contado (nunca init morto pelo
+grande; staging tex segue 8MiB chunkado). (3) LOG COMPLETO
+ordem do Joao: GS-PRESENT rt22 + GS-LOGFULL rt22 a cada 30
+presents (delta janela + cumulativo + estado + ultimos
+erros): pacing hist/avg/max, direct/fallback/gated/
+switches/held/cache/parity/suspect/guard, disp/frame/zbp,
+gpu_proxy_pct (fence-busy/janela; % real inacessivel via
+deko3d/libnx, declarado), busy/wait/submit/seed/rb/merge/
+texcopy ms, draws/segs/tris/verts/batches, seed/rb/tex KB,
+atlas dims/occ%/live/free slots/px/maior livre/frag%/
+alloc ok-fail/retry/unprot/evict+px/resets/hit-miss/
+reupload+KB/WS estimado/prev/pend_max/protect avg-max/
+ultima vitima chave:tam@idade/top3 quentes, epoch e0/e1
+fbp/psm/zbp/dirtyb/validr/dirtyr/rec, mat/inval/keychg/
+ep2hit, refuse_win por motivo count/prims, errors anel
+(codigo:count@seq; 1000+refusal, 8001 z, 8002 empty,
+8003 nokey, 9001 kill, 9002 atlas grande), ready/dead/
+bringup/last_err. Heartbeat recomp +mem_mb usado/total,
+temp_c SoC/PCB + Result, audio ready/sub_frames/
+dropped_nostream/play_calls (Switch sem audren: samples
+descartados contados, nao inventados). Boot/bringup, EE/
+IOP/GIF/VU/filas/clocks, INPUT, filme (movie-census) e
+watchdog ja estavam no log e ficam. HUD/fallback/watchdog
+intocados. Provas: test_rt22_pure (empty-recuperavel x
+stale, seed gate, atlas4096 ocupacao/vitima/rollback,
+top hot, janela/erros), sink_plan -O1 rc0 + ASan/UBSan
+rc0, classifier/gif rc0, golden D1195719. Revisao
+adversarial na mesma sessao (sem spawn, profundidade):
+ressalvas -- seed integral pode mostrar FRAME meio-desenho
+(mesmo risco do fallback paridade; histerese segue gateando
+reentrada), atlas grande +16MiB pode falhar e cair no
+2048 contado, contadores audio lidos sem lock no heartbeat
+(benigno, telemetria), janela de log emitida no inicio do
+present multiplo de 30 (stats ate o present anterior).
+Build: devkitpro restaurado backup, sync ur_novo 5
+arquivos diff vazio, threaded -O3 sink -O2 runtime/audio/
+iop -Og em build/switch (NUNCA switch-gsnull), ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp, gate strings
+v30.1=2 GS-GPU=20 rt21=3 rt21b=1 rt21c=1 rt22=1
+GS-LOGFULL=1 GS-PRESENT=1 gpu_proxy=1 temp_c=1 audio=1
+v13=0. NRO entrega-jogo/urban-gpu-rt22.nro sha256
+d37387dd240a1f12f94441eb888a55600cc8235e737549671a5256fe25653740
+(90837048 B), NAO entregue ao Joao (pai revisa GPT antes).
+Gate proximo log (mesmo clock/cena, tela manda): flicker
+zero, direct>=78% no gameplay, empty_rec>0 com
+prepare_fail/gated/switches caindo, atlas 4096x2048
+big_ok=1 occ<90% alloc_fail/reupload caindo, pacing hist
+sem cauda 250, HUD100%, zero artefato. Como ler: se
+switches cair e pisca ficar, causa e conteudo (seed/valid/
+replay) nao fonte; se alloc_fail seguir alto no 4096, WS
+>32MiB ou fragmentacao (frag%/maior livre decidem); se
+empty_rec=0 e empty seguir, recoverable nao armou
+(materialize keep nao passou) -- errors/refuse_win nomeiam.

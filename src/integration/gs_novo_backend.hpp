@@ -4,6 +4,7 @@
 // e MAGH/DW, coalescencia de estado recente, captura GIF opt-in.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -182,6 +183,7 @@ class GsNovoBackend final : public GSRasterBackend {
     // ser dropada pela do frame seguinte -- ganho falso. Flush apos
     // o batch (que pode criar a pendente), antes de qualquer leitura.
     ++stats_.present_count;
+    rt22_note_present_pacing();  // rt22 log completo janela
     if (stats_.present_count == 1) {  // marcador: prova qual binario rodou
       const char* marker = "GS-BUILD zplane+psm_sink skipped_by_reason nz_diag=1 presented_fbp_fallback=1 nz_buf=1 sprite_fast=1 diag_light=1 tfx_fix=1 tri_tex=1 prim_diag=1\n";
 #ifdef UR_NOVO_HAS_LOG
@@ -1213,6 +1215,113 @@ class GsNovoBackend final : public GSRasterBackend {
   GpuPresentStaleGate present_gate_;  // rt19 furo 1
   GpuPresentSourceTracker source_tracker_;  // rt21 alternancia
   GpuDirectHysteresis direct_hyst_;         // rt21 fase direct
+  // rt22 log completo: pacing do present (intervalo entre
+  // Present() no GS worker) em histograma por janela de 30,
+  // fontes direct/fallback/held/cache da janela e a linha
+  // GS-LOGFULL do sink. Sem spam por frame.
+  std::chrono::steady_clock::time_point rt22_last_present_{};
+  bool rt22_has_last_ = false;
+  uint64_t rt22_hist_[6] = {};  // <=16/33/50/100/250/>250 ms
+  uint64_t rt22_max_ms_ = 0, rt22_sum_ms_ = 0, rt22_n_ = 0;
+  uint64_t rt22_prev_direct_ = 0, rt22_prev_switches_ = 0;
+  uint64_t rt22_prev_gated_ = 0, rt22_prev_held_ = 0;
+  uint64_t rt22_prev_cache_ = 0, rt22_prev_suspect_ = 0;
+  uint64_t rt22_prev_guard_ = 0, rt22_prev_parity_ = 0;
+  uint64_t rt22_prev_prepare_fail_ = 0;
+  void rt22_note_present_pacing() {
+    const auto now = std::chrono::steady_clock::now();
+    if (rt22_has_last_) {
+      const uint64_t ms = uint64_t(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - rt22_last_present_).count());
+      rt22_sum_ms_ += ms; ++rt22_n_;
+      if (ms > rt22_max_ms_) rt22_max_ms_ = ms;
+      const int b = ms <= 16 ? 0 : ms <= 33 ? 1 : ms <= 50 ? 2
+                    : ms <= 100 ? 3 : ms <= 250 ? 4 : 5;
+      ++rt22_hist_[b];
+    }
+    rt22_last_present_ = now;
+    rt22_has_last_ = true;
+    if ((stats_.present_count % 30u) != 0) return;
+    char line[1024];
+    std::snprintf(line, sizeof(line),
+      "GS-PRESENT rt22 win presents=%llu direct_win=%llu "
+      "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
+      "held_win=%llu cache_win=%llu parity_win=%llu "
+      "suspect_win=%llu guard_win=%llu cum direct=%llu "
+      "attempt=%llu none=%llu prepare_fail=%llu cb_fail=%llu "
+      "no_cb=%llu skip_z=%llu skip_incomplete=%llu "
+      "pacing_ms avg=%llu max=%llu hist16/33/50/100/250/big="
+      "%llu/%llu/%llu/%llu/%llu/%llu disp=%u/%u frame=%u/%u,%u/%u "
+      "zbp=%u/%u held_age=%u\n",
+      (unsigned long long)stats_.present_count,
+      (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
+      (unsigned long long)(stats_.rt11_direct_prepare_fail -
+                           rt22_prev_prepare_fail_),
+      (unsigned long long)(direct_hyst_.gated - rt22_prev_gated_),
+      (unsigned long long)(source_tracker_.switches -
+                           rt22_prev_switches_),
+      (unsigned long long)(source_tracker_.held_shown -
+                           rt22_prev_held_),
+      (unsigned long long)(source_tracker_.cache_shown -
+                           rt22_prev_cache_),
+      (unsigned long long)(stats_.rt21_parity_frame -
+                           rt22_prev_parity_),
+      (unsigned long long)(stats_.rt21_suspect_not_adopted -
+                           rt22_prev_suspect_),
+      (unsigned long long)(stats_.rt21_held_guard_shown -
+                           rt22_prev_guard_),
+      (unsigned long long)stats_.direct_frame,
+      (unsigned long long)stats_.rt11_direct_attempt,
+      (unsigned long long)stats_.rt11_direct_none,
+      (unsigned long long)stats_.rt11_direct_prepare_fail,
+      (unsigned long long)stats_.rt11_direct_cb_fail,
+      (unsigned long long)stats_.rt11_direct_no_cb,
+      (unsigned long long)stats_.direct_skip_z,
+      (unsigned long long)stats_.direct_skip_incomplete,
+      (unsigned long long)(rt22_n_ ? rt22_sum_ms_ / rt22_n_ : 0),
+      (unsigned long long)rt22_max_ms_,
+      (unsigned long long)rt22_hist_[0],
+      (unsigned long long)rt22_hist_[1],
+      (unsigned long long)rt22_hist_[2],
+      (unsigned long long)rt22_hist_[3],
+      (unsigned long long)rt22_hist_[4],
+      (unsigned long long)rt22_hist_[5],
+      stats_.last_present_fbp, stats_.last_present_psm,
+      core_.active_fbp(0), core_.active_psm(0),
+      core_.active_fbp(1), core_.active_psm(1),
+      core_.active_zbp(0), core_.active_zbp(1), held_age_);
+#ifdef UR_NOVO_HAS_LOG
+    urban::log::write(urban::log::Category::Gs,
+                      urban::log::Level::Info, line);
+    if (gpu_sink_owned_) {
+      char wl[8192];
+      if (gpu_sink_owned_->format_window(
+              wl, sizeof(wl), stats_.present_count) > 0)
+        urban::log::write(urban::log::Category::Gs,
+                          urban::log::Level::Info, wl);
+    }
+#else
+    std::fprintf(stderr, "%s", line);
+    if (gpu_sink_owned_) {
+      char wl[8192];
+      if (gpu_sink_owned_->format_window(
+              wl, sizeof(wl), stats_.present_count) > 0)
+        std::fprintf(stderr, "%s\n", wl);
+    }
+#endif
+    rt22_prev_direct_ = stats_.direct_frame;
+    rt22_prev_prepare_fail_ = stats_.rt11_direct_prepare_fail;
+    rt22_prev_gated_ = direct_hyst_.gated;
+    rt22_prev_switches_ = source_tracker_.switches;
+    rt22_prev_held_ = source_tracker_.held_shown;
+    rt22_prev_cache_ = source_tracker_.cache_shown;
+    rt22_prev_parity_ = stats_.rt21_parity_frame;
+    rt22_prev_suspect_ = stats_.rt21_suspect_not_adopted;
+    rt22_prev_guard_ = stats_.rt21_held_guard_shown;
+    for (int i = 0; i < 6; ++i) rt22_hist_[i] = 0;
+    rt22_max_ms_ = rt22_sum_ms_ = rt22_n_ = 0;
+  }
   void note_source(GpuPresentSource src) {
     source_tracker_.note(src);
     stats_.rt21_switches = source_tracker_.switches;

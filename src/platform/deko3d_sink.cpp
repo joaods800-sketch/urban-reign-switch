@@ -207,6 +207,27 @@ struct Deko3dSink::Impl {
   // rt12b (epoch materializado segue sendo o conteudo novo).
   uint64_t dirty_seq_[2] = {};
   uint64_t last_draw_seq_[2] = {};
+  // rt22: epoch materializou keep apos desenhar (VRAM
+  // autoridade); valid esvaziado depois = recuperavel.
+  bool empty_recoverable_[2] = {};
+  GpuErrorRing error_ring;  // rt22 ultimos erros (codigo)
+  // rt22 snapshot da janela de log (format_window).
+  struct WinSnap {
+    uint64_t presents = 0, wall_us = 0;
+    uint64_t submits = 0, tris = 0, batches = 0, segs = 0;
+    uint64_t seed_kb = 0, rb_kb = 0, tex_kb = 0;
+    uint64_t direct = 0, direct_fb = 0, mat = 0;
+    uint64_t tex_up = 0, reupload = 0, reupload_kb = 0;
+    uint64_t evict = 0, alloc_fail = 0, retry_fail = 0;
+    uint64_t unprot = 0, resets = 0, tex_hit = 0, tex_miss = 0;
+    uint64_t wait_us = 0, busy_us = 0, submit_us = 0;
+    uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
+    uint64_t tex_copy_us = 0;
+    uint64_t refusals[gs::kGpuSinkRefusals] = {};
+    uint64_t refusal_prims[gs::kGpuSinkRefusals] = {};
+    bool valid = false;
+  } win_snap;
+  uint64_t win_start_us = 0;  // steady_clock epoch us
   uint64_t draw_seq_ = 0;
   bool pend_has_tex(uint64_t k) const {
     for (uint64_t x : pend_texes) if (x == k) return true;
@@ -321,6 +342,7 @@ struct Deko3dSink::Impl {
       : device(d), queue(q), vram(v), submit_mutex(m), config(c) {}
 
   bool refuse(GpuSinkRefusal r, uint64_t prims = 0) {
+    error_ring.note(1000u + uint32_t(r));  // rt22 motivo
     ++stats.refusals[int(r)];
     stats.refusal_prims[int(r)] += prims;
     return false;
@@ -385,6 +407,8 @@ void Deko3dSink::Impl::account_lost() {
   pend_tris = 0;
   pend_texes.clear();
   tex_cache_clear();
+  empty_recoverable_[0] = empty_recoverable_[1] = false;
+  error_ring.note(9001);  // lost/kill
   rt_[0].invalidate();
   rt_[1].invalidate();
   ++stats.invalidations;
@@ -472,13 +496,31 @@ bool Deko3dSink::init() {
     im.error = "rt alloc failed (CPU fallback)";
     return false;
   }
-  // rt16: atlas 2048x2048; falha aqui = init false contado e
-  // core segue CPU (fallback intacto, nunca sink meio-pronto).
-  if (!make_image(im.device, DkImageFormat_RGBA8_Unorm, kGpuAtlasW,
-                  kGpuAtlasH, DkImageFlags_Usage2DEngine, im.tex_mem,
-                  im.tex_image)) {
-    im.error = "atlas 2048x2048 alloc failed (CPU fallback)";
-    return false;
+  // rt22: atlas 4096x2048 tentado (WS ciclico > 2048x2048 no
+  // log yx0g); falha cai p/ 2048x2048 contado, nunca init
+  // morto so pelo atlas grande. Falha nos dois = init false
+  // contado e core segue CPU (fallback intacto).
+  if (make_image(im.device, DkImageFormat_RGBA8_Unorm,
+                 kGpuAtlasBigW, kGpuAtlasBigH,
+                 DkImageFlags_Usage2DEngine, im.tex_mem,
+                 im.tex_image)) {
+    im.atlas.set_dims(kGpuAtlasBigW, kGpuAtlasBigH);
+    im.stats.rt22_atlas_big_ok = 1;
+    im.stats.rt22_atlas_w = kGpuAtlasBigW;
+    im.stats.rt22_atlas_h = kGpuAtlasBigH;
+  } else {
+    im.stats.rt22_atlas_big_fail = 1;
+    im.error_ring.note(9002);  // atlas grande falhou
+    if (!make_image(im.device, DkImageFormat_RGBA8_Unorm,
+                    kGpuAtlasW, kGpuAtlasH,
+                    DkImageFlags_Usage2DEngine, im.tex_mem,
+                    im.tex_image)) {
+      im.error = "atlas alloc failed (CPU fallback)";
+      return false;
+    }
+    im.atlas.set_dims(kGpuAtlasW, kGpuAtlasH);
+    im.stats.rt22_atlas_w = kGpuAtlasW;
+    im.stats.rt22_atlas_h = kGpuAtlasH;
   }
   // 2o epoch opcional: sem memoria p/ ele, segue 1 epoch (rt7).
   if (make_image(im.device, DkImageFormat_RGBA8_Unorm, kGpuRtMaxW,
@@ -949,7 +991,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt18=%llu/%llu/%llu/%llu "
       "rt19=%llu/%llu/%llu/%llu/%llu rt21=%llu/%llu/%llu "
       "rt21b=%llu/%llu/%llu/%llu/%llu/%llu/%llu "
-      "rt21c=%llu/%llu/%llu/%llu/%llu/%llu",
+      "rt21c=%llu/%llu/%llu/%llu/%llu/%llu "
+      "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1151,7 +1194,222 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt21c_reupload,
       (unsigned long long)s.rt21c_reupload_kb,
       (unsigned long long)s.rt21c_tracker_resets,
-      (unsigned long long)s.rt21c_prev_max);
+      (unsigned long long)s.rt21c_prev_max,
+      (unsigned long long)s.rt22_empty_recovered,
+      (unsigned long long)s.rt22_seed_full_kb,
+      (unsigned long long)s.rt22_atlas_big_ok,
+      (unsigned long long)s.rt22_atlas_big_fail,
+      (unsigned long long)s.rt22_atlas_w,
+      (unsigned long long)s.rt22_atlas_h,
+      (unsigned long long)s.rt22_tex_hit,
+      (unsigned long long)s.rt22_tex_miss,
+      (unsigned long long)s.rt22_alloc_ok,
+      (unsigned long long)s.rt22_evict_px);
+}
+
+
+// rt22 log completo (ordem do Joao: mostrar TUDO, agregado
+// por janela de 30 presents, sem spam por frame): delta da
+// janela + cumulativo + estado + ultimos erros, numa linha
+// legivel por secoes. % GPU real nao e acessivel via
+// deko3d/libnx: gpu_proxy_pct = fence-busy estimado/janela
+// de parede (teto honesto, nao inventado).
+int Deko3dSink::format_window(char* buf, int size,
+                              uint64_t presents_total) {
+  Impl& im = *impl_;
+  const Deko3dSinkStats& s = im.stats;
+  const uint64_t now_us = uint64_t(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          Clock::now().time_since_epoch()).count());
+  Impl::WinSnap cur;
+  cur.presents = presents_total;
+  cur.wall_us = now_us;
+  cur.submits = s.submits; cur.tris = s.submit_tris;
+  cur.batches = s.batches_accepted; cur.segs = s.agg_segments;
+  cur.seed_kb = s.seed_bytes / 1024;
+  cur.rb_kb = s.readback_bytes / 1024;
+  cur.tex_kb = s.tex_upload_bytes / 1024;
+  cur.direct = s.direct_presents; cur.direct_fb = s.direct_fallbacks;
+  cur.mat = s.materializes;
+  cur.tex_up = s.tex_uploads;
+  cur.reupload = s.rt21c_reupload;
+  cur.reupload_kb = s.rt21c_reupload_kb;
+  cur.evict = s.atlas_evictions;
+  cur.alloc_fail = s.rt21c_alloc_fail;
+  cur.retry_fail = s.rt21c_retry_fail;
+  cur.unprot = s.rt19_retry_unprotected;
+  cur.resets = s.atlas_resets;
+  cur.tex_hit = s.rt22_tex_hit; cur.tex_miss = s.rt22_tex_miss;
+  cur.wait_us = s.wait_us; cur.busy_us = s.rt11_gpu_busy_us_est;
+  cur.submit_us = s.submit_us; cur.seed_us = s.seed_us;
+  cur.rb_us = s.readback_us; cur.merge_us = s.merge_us;
+  cur.tex_copy_us = s.rt15_tex_copy_us;
+  for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
+    cur.refusals[i] = s.refusals[i];
+    cur.refusal_prims[i] = s.refusal_prims[i];
+  }
+  const Impl::WinSnap& pr = im.win_snap;
+  auto d = [&](uint64_t c, uint64_t o) {
+    return pr.valid && c >= o ? c - o : c;
+  };
+  const uint64_t wall_ms = pr.valid && now_us > pr.wall_us
+      ? (now_us - pr.wall_us) / 1000 : 0;
+  const uint64_t busy_d = d(cur.busy_us, pr.busy_us);
+  const uint64_t gpu_proxy = wall_ms
+      ? gpu_pct_of(busy_d / 1000, wall_ms) : 0;
+  const auto occ = im.atlas.occupancy();
+  const uint64_t atlas_px = uint64_t(im.atlas.w_) *
+                            uint64_t(im.atlas.h_);
+  const uint64_t reup_px_win =
+      d(cur.reupload_kb, pr.reupload_kb) * 256u;
+  GpuTexUploadTracker::Hot hot[3];
+  const int nhot = im.tex_upload_tracker.top_hot(hot, 3);
+  static const char* kRefuseNames[gs::kGpuSinkRefusals] = {
+      "none","empty","toomany","bboxbig","bboxout","z32",
+      "zfunc","atest","fbmsk","blendeq","pabe","blendwrap",
+      "textoobig","texpsm","dead","notready","tiergate",
+      "clamp","spritealign","blendreal","small","feedback",
+      "fbzalias","premul"};
+  char refuse_buf[1024] = "";
+  size_t roff = 0;
+  for (int i = 1; i < gs::kGpuSinkRefusals; ++i) {
+    const uint64_t dc = d(cur.refusals[i], pr.refusals[i]);
+    if (!dc) continue;
+    const int w = std::snprintf(
+        refuse_buf + roff, sizeof(refuse_buf) - roff,
+        "%s%s:%llu/%llu", roff ? "," : "", kRefuseNames[i],
+        (unsigned long long)dc,
+        (unsigned long long)d(cur.refusal_prims[i],
+                              pr.refusal_prims[i]));
+    if (w <= 0) break;
+    roff += size_t(w);
+    if (roff >= sizeof(refuse_buf) - 64) break;
+  }
+  if (!roff) std::snprintf(refuse_buf, sizeof(refuse_buf), "-");
+  char err_buf[512] = "";
+  size_t eoff = 0;
+  for (int i = 0; i < im.error_ring.n; ++i) {
+    const auto& e = im.error_ring.entries[i];
+    const int w = std::snprintf(
+        err_buf + eoff, sizeof(err_buf) - eoff, "%s%u:%llu@%llu",
+        eoff ? "," : "", e.code,
+        (unsigned long long)e.count,
+        (unsigned long long)e.last_seq);
+    if (w <= 0) break;
+    eoff += size_t(w);
+    if (eoff >= sizeof(err_buf) - 64) break;
+  }
+  if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
+  const int n = std::snprintf(
+      buf, size_t(size),
+      "GS-LOGFULL rt22 win presents=%llu/%llu wall_ms=%llu "
+      "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
+      "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
+      "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
+      "verts=%llu batches=%llu direct=%llu/%llu cum=%llu/%llu "
+      "seed_kb=%llu rb_kb=%llu tex_kb=%llu "
+      "atlas %llux%llu occ_pct=%llu live=%llu free_slots=%llu "
+      "live_px=%llu free_px=%llu largest_free=%llu frag_pct=%llu "
+      "alloc_ok=%llu alloc_fail=%llu retry_fail=%llu unprot=%llu "
+      "evict=%llu evict_px=%llu resets=%llu hit=%llu miss=%llu "
+      "tex_up=%llu reupload=%llu/%llukb ws_px=%llu prev=%llu "
+      "pend_max=%llu protect_avg=%llu protect_max=%llu "
+      "victim=%llx:%dx%d@age%llu hot=%llx:%u/%llukb,"
+      "%llx:%u/%llukb,%llx:%u/%llukb "
+      "epoch active=%d n=%d e0=%u/%u/%u dirtyb=%llu validr=%llu "
+      "dirtyr=%llu rec=%d e1=%u/%u/%u dirtyb=%llu validr=%llu "
+      "dirtyr=%llu rec=%d mat=%llu/%llu inval=%llu keychg=%llu "
+      "ep2hit=%llu empty_rec=%llu seed_full_kb=%llu "
+      "refuse_win=%s errors=%s state ready=%d dead=%d "
+      "bringup=%d last_err=%s",
+      (unsigned long long)d(cur.presents, pr.presents),
+      (unsigned long long)presents_total,
+      (unsigned long long)wall_ms,
+      (unsigned long long)gpu_proxy,
+      (unsigned long long)(busy_d / 1000),
+      (unsigned long long)(d(cur.wait_us, pr.wait_us) / 1000),
+      (unsigned long long)(s.wait_max_us / 1000),
+      (unsigned long long)(d(cur.submit_us, pr.submit_us) / 1000),
+      (unsigned long long)(d(cur.seed_us, pr.seed_us) / 1000),
+      (unsigned long long)(d(cur.rb_us, pr.rb_us) / 1000),
+      (unsigned long long)(d(cur.merge_us, pr.merge_us) / 1000),
+      (unsigned long long)(d(cur.tex_copy_us, pr.tex_copy_us) / 1000),
+      (unsigned long long)d(cur.submits, pr.submits),
+      (unsigned long long)d(cur.segs, pr.segs),
+      (unsigned long long)d(cur.tris, pr.tris),
+      (unsigned long long)(d(cur.tris, pr.tris) * 3u),
+      (unsigned long long)d(cur.batches, pr.batches),
+      (unsigned long long)d(cur.direct, pr.direct),
+      (unsigned long long)d(cur.direct_fb, pr.direct_fb),
+      (unsigned long long)s.direct_presents,
+      (unsigned long long)s.direct_fallbacks,
+      (unsigned long long)d(cur.seed_kb, pr.seed_kb),
+      (unsigned long long)d(cur.rb_kb, pr.rb_kb),
+      (unsigned long long)d(cur.tex_kb, pr.tex_kb),
+      (unsigned long long)im.atlas.w_,
+      (unsigned long long)im.atlas.h_,
+      (unsigned long long)gpu_pct_of(occ.live_px, atlas_px),
+      (unsigned long long)occ.live_slots,
+      (unsigned long long)occ.free_slots,
+      (unsigned long long)occ.live_px,
+      (unsigned long long)occ.free_px,
+      (unsigned long long)occ.largest_free_px,
+      (unsigned long long)gpu_atlas_frag_pct(
+          occ.free_px, occ.largest_free_px),
+      (unsigned long long)im.atlas.alloc_ok,
+      (unsigned long long)d(cur.alloc_fail, pr.alloc_fail),
+      (unsigned long long)d(cur.retry_fail, pr.retry_fail),
+      (unsigned long long)d(cur.unprot, pr.unprot),
+      (unsigned long long)d(cur.evict, pr.evict),
+      (unsigned long long)im.atlas.evict_px,
+      (unsigned long long)d(cur.resets, pr.resets),
+      (unsigned long long)d(cur.tex_hit, pr.tex_hit),
+      (unsigned long long)d(cur.tex_miss, pr.tex_miss),
+      (unsigned long long)d(cur.tex_up, pr.tex_up),
+      (unsigned long long)d(cur.reupload, pr.reupload),
+      (unsigned long long)d(cur.reupload_kb, pr.reupload_kb),
+      (unsigned long long)gpu_working_set_px(occ.live_px,
+                                             reup_px_win),
+      (unsigned long long)im.prev_texes.size(),
+      (unsigned long long)s.rt22_pend_max,
+      (unsigned long long)(s.rt22_protect_calls
+          ? s.rt22_protect_sum / s.rt22_protect_calls : 0),
+      (unsigned long long)s.rt22_protect_max,
+      (unsigned long long)(im.atlas.last_victim_key & 0xFFFFFFu),
+      im.atlas.last_victim_w, im.atlas.last_victim_h,
+      (unsigned long long)im.atlas.last_victim_age,
+      (unsigned long long)(nhot > 0 ? hot[0].key & 0xFFFFFFu : 0),
+      nhot > 0 ? hot[0].count : 0u,
+      (unsigned long long)(nhot > 0 ? hot[0].px / 256u : 0),
+      (unsigned long long)(nhot > 1 ? hot[1].key & 0xFFFFFFu : 0),
+      nhot > 1 ? hot[1].count : 0u,
+      (unsigned long long)(nhot > 1 ? hot[1].px / 256u : 0),
+      (unsigned long long)(nhot > 2 ? hot[2].key & 0xFFFFFFu : 0),
+      nhot > 2 ? hot[2].count : 0u,
+      (unsigned long long)(nhot > 2 ? hot[2].px / 256u : 0),
+      im.active_, im.epochs_,
+      im.rt_[0].fbp, im.rt_[0].frame_psm, im.rt_[0].zbp,
+      (unsigned long long)im.dirty_batches_[0],
+      (unsigned long long)im.rt_[0].color_valid_rects.size(),
+      (unsigned long long)im.rt_[0].dirty_rects.size(),
+      im.empty_recoverable_[0] ? 1 : 0,
+      im.rt_[1].fbp, im.rt_[1].frame_psm, im.rt_[1].zbp,
+      (unsigned long long)im.dirty_batches_[1],
+      (unsigned long long)im.rt_[1].color_valid_rects.size(),
+      (unsigned long long)im.rt_[1].dirty_rects.size(),
+      im.empty_recoverable_[1] ? 1 : 0,
+      (unsigned long long)d(cur.mat, pr.mat),
+      (unsigned long long)s.materializes,
+      (unsigned long long)s.invalidations,
+      (unsigned long long)s.key_changes,
+      (unsigned long long)s.epoch2_hits,
+      (unsigned long long)s.rt22_empty_recovered,
+      (unsigned long long)s.rt22_seed_full_kb,
+      refuse_buf, err_buf, s.ready ? 1 : 0, s.dead ? 1 : 0,
+      s.bringup, im.error ? im.error : "-");
+  cur.valid = true;
+  im.win_snap = cur;
+  return n;
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1480,6 +1738,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       }
       active_ = target;
       last_draw_seq_[active_] = 0;  // epoch novo, sem escrita
+      empty_recoverable_[active_] = false;  // rt22
       rt_[active_].begin_epoch(plan.fbp, plan.fbw, plan.zbp,
                                plan.zpsm, plan.frame_psm);
     }
@@ -1708,6 +1967,10 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     // Slot no atlas: residente nao re-sobe; sem espaco, flush
     // do pend + reset do atlas (contado) e aloca de novo.
     GpuTexAtlas::Slot* slot = atlas.find(tkey);
+    if (slot) ++stats.rt22_tex_hit;  // rt22 hit/miss atlas
+    else ++stats.rt22_tex_miss;
+    stats.rt22_pend_max = std::max<uint64_t>(
+        stats.rt22_pend_max, pend_texes.size());
     if (!slot) {
       // rt14: shelf -> coalesce -> evict best-fit/LRU
       // protegendo SO o pend -> reset so se nada cabe. A
@@ -1729,9 +1992,17 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       // da rt21b revertidos; volta uniao pend+prev (cap32) e
       // retry prev budget4 rank0, como pre-rt21b. Epoch
       // mat-sub/seed-run/batch-vazio ficam.
-      slot = atlas.alloc_evict_multi(
-          tkey, plan.texture.upload_w(), plan.texture.upload_h(),
-          gpu_tex_protect_union(pend_texes, prev_texes), 4);
+      {
+        const std::vector<uint64_t> prot =
+            gpu_tex_protect_union(pend_texes, prev_texes);
+        ++stats.rt22_protect_calls;
+        stats.rt22_protect_sum += prot.size();
+        stats.rt22_protect_max = std::max<uint64_t>(
+            stats.rt22_protect_max, prot.size());
+        slot = atlas.alloc_evict_multi(
+            tkey, plan.texture.upload_w(),
+            plan.texture.upload_h(), prot, 4);
+      }
       if (!slot) {
         ++stats.rt21c_alloc_fail;
         if (!pend_segs.empty() && !flush_aggregate())
@@ -1755,6 +2026,8 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         }
       }
       stats.atlas_evictions = atlas.evictions;
+      stats.rt22_alloc_ok = atlas.alloc_ok;
+      stats.rt22_evict_px = atlas.evict_px;
       stats.rt11_atlas_split = atlas.splits;
       stats.rt14_atlas_coalesce = atlas.coalesces;
       stats.rt14_atlas_fail_prot = atlas.fail_protected;
@@ -2473,6 +2746,10 @@ bool Deko3dSink::Impl::materialize_slot(
     if (!keep_epoch && rt.key_valid) {
       rt.invalidate();
       ++stats.invalidations;
+      empty_recoverable_[slot_i] = false;  // rt22
+    } else if (keep_epoch && rt.key_valid &&
+               last_draw_seq_[slot_i] > 0) {
+      empty_recoverable_[slot_i] = true;  // rt22 VRAM autoridade
     }
     dirty_batches_[slot_i] = dirty_tris_[slot_i] = 0;
     dirty_seq_[slot_i] = 0;
@@ -2692,7 +2969,12 @@ bool Deko3dSink::Impl::materialize_slot(
   dirty_batches_[slot_i] = dirty_tris_[slot_i] = 0;
   dirty_seq_[slot_i] = 0;
   rt.after_materialize(keep_epoch);
-  if (!keep_epoch) ++stats.invalidations;
+  if (!keep_epoch) {
+    ++stats.invalidations;
+    empty_recoverable_[slot_i] = false;  // rt22
+  } else if (rt.key_valid && last_draw_seq_[slot_i] > 0) {
+    empty_recoverable_[slot_i] = true;  // rt22 merge provado
+  }
   return true;
 }
 
@@ -3220,6 +3502,8 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
     c.dirty_batches = im.dirty_batches_[i];
     c.dirty_seq = im.last_draw_seq_[i];
     c.color_valid_empty = im.rt_[i].color_valid_rects.empty();
+    c.recoverable_empty = im.empty_recoverable_[i] &&
+        im.last_draw_seq_[i] > 0;  // rt22
   }
   const GpuDirectEpochPick pick =
       gpu_direct_epoch_pick(fbp, fbw, psm, cands, im.epochs_);
@@ -3236,6 +3520,8 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
       ++im.stats.direct_skip_epoch;
     }
     ++im.stats.direct_skip_incomplete;
+    im.error_ring.note(pick.z_blocked ? 8001u
+                       : pick.stale_blocked ? 8002u : 8003u);
     if (pick.stale_blocked) ++im.stats.rt11_direct_empty;
     if (!pick.key_found) {
       ++im.stats.rt11_direct_nokey;
@@ -3288,7 +3574,14 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
         ? GpuDirectSeedGate::AllowPromote
         : gpu_direct_seed_gate(slot_i == im.active_,
                                im.dirty_batches_[slot_i], gap_px,
-                               int64_t(w) * int64_t(h));
+                               int64_t(w) * int64_t(h),
+                               pick.empty_recovered);  // rt22
+    if (pick.empty_recovered &&
+        seed_gate != GpuDirectSeedGate::Fallback) {
+      ++im.stats.rt22_empty_recovered;
+      im.stats.rt22_seed_full_kb +=
+          uint64_t(gap_px) * 4u / 1024u;
+    }
     if (seed_gate == GpuDirectSeedGate::Fallback) {
       ++im.stats.rt21_seed_fallback;
       ++im.stats.direct_skip_incomplete;
