@@ -2170,6 +2170,52 @@ inline constexpr uint64_t gpu_held_age_presents(
              : GpuHeldFrameGate::kMaxAgePresents + 1;
 }
 
+// rt24b (bloqueios GPT rt24): acquire/watchdog com
+// RECUPERACAO, nao so diagnostico. Acquire roda em thread
+// dedicada; estourou o teto = fila morta + fallback, thread
+// vazada e resultado tardio descartado (nunca present do slot
+// tardio). Watchdog publish/drain: sem progresso do worker
+// pelo teto = stream GS declarado morto, pendentes
+// descartados contados e publish/drain devolvem o controle
+// (EE segue; tela congela no ultimo frame/fallback, nunca o
+// processo inteiro preso). Progresso reseta o relogio.
+inline constexpr uint64_t kGpuAcquireTimeoutMs = 250;
+inline constexpr uint64_t kGpuWatchdogDeadMs = 5000;
+enum class GpuAcquireResult : int {
+  Ok = 0, TimeoutDead = 1, LateDiscarded = 2, SkipDead = 3
+};
+inline constexpr GpuAcquireResult gpu_acquire_result(
+    bool queue_dead, bool acquired, uint64_t elapsed_ms,
+    uint64_t timeout_ms) {
+  if (queue_dead) return GpuAcquireResult::SkipDead;
+  if (acquired && elapsed_ms <= timeout_ms)
+    return GpuAcquireResult::Ok;
+  if (acquired) return GpuAcquireResult::LateDiscarded;
+  return elapsed_ms >= timeout_ms
+             ? GpuAcquireResult::TimeoutDead
+             : GpuAcquireResult::Ok;
+}
+enum class GpuWatchdogDecision : int {
+  Wait = 0, Log = 1, DeclareDeadDrop = 2
+};
+inline constexpr GpuWatchdogDecision gpu_watchdog_decision(
+    uint64_t no_progress_ms, uint64_t dead_ms) {
+  if (dead_ms > 0 && no_progress_ms >= dead_ms)
+    return GpuWatchdogDecision::DeclareDeadDrop;
+  return no_progress_ms >= 1000 ? GpuWatchdogDecision::Log
+                                 : GpuWatchdogDecision::Wait;
+}
+// HUD GPU no pend (rt24b): area valid NOVA desde o snapshot
+// (draws GPU aceitos depois, incl. HUD de dano desenhado na
+// GPU) refresca o held com o MESMO gate de tamanho das
+// strips CPU; crescimento grande = cena parcial, pula
+// contado (copiar reintroduziria o pisca).
+inline constexpr bool gpu_held_hud_gpu_refresh_ok(
+    int64_t new_valid_px, int64_t frame_px, size_t rect_count) {
+  return gpu_held_hud_refresh_ok(new_valid_px, frame_px,
+                                 rect_count);
+}
+
 // Seed direct epoch nao-ativo valid-only (furo 5): gaps
 // semeados da VRAM nao viram valid permanente (camada que
 // chega depois repoe no proximo direct); gap >=7/8 do frame

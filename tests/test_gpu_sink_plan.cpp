@@ -2916,6 +2916,56 @@ static void test_rt24_pure() {
               "idade OK\n");
 }
 
+// rt24b (bloqueios GPT): acquire com recuperacao (timeout
+// mata, tardio descarta, morto pula), watchdog sem progresso
+// declara morto/descarta (progresso reseta: decisao e so do
+// tempo sem progresso), HUD GPU = valid novo pequeno desde o
+// snapshot refresca, cena parcial nao.
+static void test_rt24b_pure() {
+  using namespace ur::gs;
+  CHECK(gpu_acquire_result(false, true, 10,
+                           kGpuAcquireTimeoutMs) ==
+        GpuAcquireResult::Ok);
+  CHECK(gpu_acquire_result(false, false, 249,
+                           kGpuAcquireTimeoutMs) ==
+        GpuAcquireResult::Ok);
+  CHECK(gpu_acquire_result(false, false, 250,
+                           kGpuAcquireTimeoutMs) ==
+        GpuAcquireResult::TimeoutDead);
+  CHECK(gpu_acquire_result(false, true, 900,
+                           kGpuAcquireTimeoutMs) ==
+        GpuAcquireResult::LateDiscarded);
+  CHECK(gpu_acquire_result(true, true, 0,
+                           kGpuAcquireTimeoutMs) ==
+        GpuAcquireResult::SkipDead);
+  CHECK(gpu_watchdog_decision(0, kGpuWatchdogDeadMs) ==
+        GpuWatchdogDecision::Wait);
+  CHECK(gpu_watchdog_decision(1000, kGpuWatchdogDeadMs) ==
+        GpuWatchdogDecision::Log);
+  CHECK(gpu_watchdog_decision(4999, kGpuWatchdogDeadMs) ==
+        GpuWatchdogDecision::Log);
+  CHECK(gpu_watchdog_decision(5000, kGpuWatchdogDeadMs) ==
+        GpuWatchdogDecision::DeclareDeadDrop);
+  // HUD GPU: snapshot valid = cena; valid novo = silhueta
+  // dano 96x64 desenhada na GPU depois -> diff pequeno.
+  const std::vector<GpuRect> snap{{0, 0, 640, 384}};
+  const std::vector<GpuRect> now{{0, 0, 640, 384},
+                                 {16, 384, 112, 448}};
+  int64_t fresh_px = 0;
+  size_t fresh_n = 0;
+  for (const GpuRect& r : now) {
+    const auto d = gpu_rect_minus_list(r, snap);
+    fresh_n += d.size();
+    for (const GpuRect& x : d) fresh_px += x.area();
+  }
+  CHECK(fresh_px == 96 * 64);
+  CHECK(gpu_held_hud_gpu_refresh_ok(fresh_px, 640 * 448,
+                                    fresh_n));
+  // Cena parcial nova (metade do frame) nao refresca.
+  CHECK(!gpu_held_hud_gpu_refresh_ok(640 * 224, 640 * 448, 1));
+  std::printf("rt24b_pure: acquire/watchdog/HUD GPU OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2962,6 +3012,7 @@ int main() {
   test_rt22_pure();
   test_rt23_pure();
   test_rt24_pure();
+  test_rt24b_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

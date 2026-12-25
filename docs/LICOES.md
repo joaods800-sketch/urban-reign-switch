@@ -2435,3 +2435,56 @@ worker preso no present/acquire; stage outro = op nomeado;
 fenceto>0 = GPU/fila morreu e fallback assumiu; hud
 skip alto/seen grande = strip de cena, refresh nao e o
 caminho do HUD.
+
+rt24b (25/12/2026, quatro bloqueios GPT na rt24, NAO
+entregue): (1) Acquire com recuperacao: dkSwapchainAcquire
+em thread dedicada sem queueSubmitMutex, chamador espera
+250ms (kGpuAcquireTimeoutMs, decisao pura gpu_acquire_
+result); estourou = fila morta + fallback framebuffer,
+thread vazada, slot tardio descartado, fence do acquire
+com mesmo teto; fence de present curto virou soft (pico
+>250ms pula present contado, so ~3s consecutivos mata --
+auditoria: cauda 250 legitima nao pode matar de vez);
+sub-stage present_stage 0/1/2/3 p/ watchdog. (2) Watchdog
+com recuperacao: publish/drain sem progresso do worker
+por 5s (gpu_watchdog_decision) declaram stream GS morto,
+descartam pendentes contados (dropped chunks/bytes),
+completam publicado, limpam present pendente, noteQueue
+Dead; chunks novos descartados no publish, worker que
+destravar descarta sem executar; log fora do mutex,
+stage limpo ao concluir chunk. Trade-off nomeado: EE
+segue, tela congela no ultimo frame/fallback -- stream
+com gap nunca volta a desenhar. (3) Reprodutivel: fontes
+recomp versionadas em recomp/ (present/threaded/header,
+GPL-3 segregado), tools/sync_recomp.sh copia repo->recomp
+(ur_novo+recomp) e falha se divergir (--check), recomp/
+MANIFEST.sha256 36 arquivos. (4) HUD GPU: valid novo
+desde o snapshot (flush do pend antes do diff, valid so
+promove no flush) copia RT->held com mesmo gate <=1/4
+frame/64 rects, contadores rt24b hudgpu/skip/seen;
+strips CPU subtraem area autoridade-GPU (dirty+pend
+subrects) p/ nunca semear VRAM velha sobre HUD GPU.
+Provas: test_rt24b_pure (acquire tardio/watchdog/HUD GPU
+diff), sink_plan/classifier/gif ASan+UBSan rc0 (gif 2
+avisos UBSan preexistentes), golden D1195719, sync+check
+OK, 5 TUs Switch -Wformat -Werror=format rc0 (threaded
+-O3 sink -O2 present/frontend/main -Og), ar fresco 74
+build/switch (NUNCA gsnull), relink libdeko3d nao-debug,
+elf2nro --nacp, gate strings v30.1=2 GS-GPU=20 GS-PRESENT
+rt24b=1 GS-LOGFULL rt24b=1 GS-WATCHDOG rt24b=5 rt24b=
+hudgpu=2 acquire_timeout=1 stream_dead=1 v13=0. NRO
+entrega-jogo/urban-gpu-rt24b.nro sha256
+d711b1a221ac3b1399580943b7c3c01ef2fc309d103cd9d01ead36410effcf47
+(90853432 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/held). Ressalvas:
+destrutor threaded ainda join no worker (shutdown com
+stream morto pode travar; publish/drain recuperam);
+held pristine/ghost de strip encolhendo segue aberto;
+epoch held pelo ultimo que casa a chave (sem pick de
+frescor). Gate proximo log (mesmo clock/cena, tela
+manda): sem travar minutos em combate, pisca zero/quase,
+HUD dano correto (hudgpu refresh>0 se HUD GPU) + vida
+100% + especial segmentada, direct janela >=78%,
+stale/snapinv~0, pacing sem cauda 250 recorrente; se
+travar, GS-WATCHDOG rt24b nomeia stage/present_stage e
+stream_dead/acquire_timeout dizem a recuperacao.

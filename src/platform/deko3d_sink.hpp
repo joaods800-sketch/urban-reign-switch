@@ -247,6 +247,12 @@ struct Deko3dSinkStats {
   uint64_t rt24_hud_refresh = 0, rt24_hud_strips = 0;
   uint64_t rt24_hud_px = 0, rt24_hud_skipped = 0;
   uint64_t rt24_hud_strip_px_seen = 0;
+  // rt24b: HUD desenhado na GPU (pend/valid novo desde o
+  // snapshot) refrescado RT->held; skipped = valid novo
+  // grande demais (cena parcial, nao HUD).
+  uint64_t rt24b_hud_gpu_refresh = 0, rt24b_hud_gpu_rects = 0;
+  uint64_t rt24b_hud_gpu_px = 0, rt24b_hud_gpu_skipped = 0;
+  uint64_t rt24b_hud_gpu_px_seen = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
