@@ -1882,6 +1882,23 @@ struct GpuPresentStaleGate {
   bool held_guard_usable() const { return held_valid || held_guard; }
 };
 
+// rt20c (bloqueio GPT rt20b): content_collapsed era calculado
+// inline no backend sem exigir held utilizavel e sem teste de
+// expiracao -- cena nova legitima esparsa (nz cai >50% vs held
+// da cena anterior) nao pode ficar presa no held velho alem do
+// teto, e held invalido nunca segura frame. Funcao pura: guard
+// so com held_ok, held com conteudo, queda >50% e idade <=12;
+// idade avanca a cada present (direct ou fallback, rt20b), logo
+// expira sozinho e o backend renova (held_age>6).
+inline constexpr unsigned kGpuHeldGuardMaxAge = 12;
+inline bool gpu_held_content_collapsed(bool held_ok,
+                                       bool held_has_content,
+                                       size_t held_nz, size_t rgba_nz,
+                                       unsigned held_age) {
+  return held_ok && held_has_content && rgba_nz * 2 < held_nz &&
+         held_age <= kGpuHeldGuardMaxAge;
+}
+
 // Furo 2 ATLAS FRAME-SET: prev_texes era sobrescrito a cada
 // flush (so o ultimo agregado) e a 1a alocacao protegia so o
 // pend; alloc_evict single evictava textura quente do frame

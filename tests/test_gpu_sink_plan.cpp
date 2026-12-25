@@ -2468,6 +2468,35 @@ static void test_rt19_pure() {
               "cross-epoch OK\n");
 }
 
+static void test_rt20c_pure() {
+  // Bloqueio GPT rt20b: content_collapsed sem held_ok e sem
+  // prova de expiracao em cena nova legitima esparsa.
+  // Held cheio (nz=1000) x cena nova esparsa (nz=100, queda
+  // >50%): guard segura meio-desenho, mas idade avanca a cada
+  // present (direct ou fallback) e expira no teto 12; no 13 o
+  // backend renova (held_age>6), cena nova entra.
+  unsigned age = 0;
+  int held_shown = 0;
+  for (int present = 0; present < 20; ++present) {
+    if (gpu_held_content_collapsed(true, true, 1000, 100, age)) {
+      ++held_shown; ++age;  // guard exibiu held, envelhece
+    } else {
+      CHECK(age == kGpuHeldGuardMaxAge + 1 && age > 6u);
+      break;  // expirou: renova com a cena nova
+    }
+  }
+  CHECK(held_shown == int(kGpuHeldGuardMaxAge) + 1);
+  // Held invalido nunca segura, mesmo com colapso total.
+  CHECK(!gpu_held_content_collapsed(false, true, 1000, 0, 0));
+  // Held sem conteudo / queda <=50% nao e colapso.
+  CHECK(!gpu_held_content_collapsed(true, false, 1000, 100, 0));
+  CHECK(!gpu_held_content_collapsed(true, true, 1000, 500, 0));
+  CHECK(gpu_held_content_collapsed(true, true, 1000, 499, 12));
+  CHECK(!gpu_held_content_collapsed(true, true, 1000, 499, 13));
+  std::printf("rt20c_pure: content_collapsed held_ok + "
+              "expiracao cena nova OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2507,6 +2536,7 @@ int main() {
   test_rt17_pure();
   test_rt18_pure();
   test_rt19_pure();
+  test_rt20c_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

@@ -10,13 +10,21 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt20 NAO entregue; rt19 testada log 03b0 direct48% camadas somem)
+## Estado em 24/12/2026 (snapshot rt20c NAO entregue; rt19 testada log 03b0 direct48% camadas somem)
 
-- **rt20 (snapshot cea0921+rt20b local, NAO entregue)**: direct
-  aceita epoch nao-ativo com valid (seed repoe gaps VRAM),
-  held pos-direct vira guard stale + content_collapsed,
-  prev cap 128->32, colapso run_subs forca seed, barrier
-  final direct sempre. NRO sha256 2226466e fora do repo.
+- **rt20c (snapshot 2fc6c01 local, NAO entregue)**: correcao
+  do bloqueio GPT da rt20b -- content_collapsed vira funcao
+  pura exigindo held_ok, black_uniform tambem exige held_ok,
+  teste de expiracao em cena nova legitima esparsa (guard
+  segura idade 0..12, expira no 13 e renova). Linhagem:
+  rt20 cea0921 NRO 195687b1, rt20b e6b2a88 NRO 2226466e,
+  rt20c NRO sha256 9ac5d925 fora do repo.
+- **rt20/rt20b (snapshots cea0921/e6b2a88, NAO entregues)**:
+  direct aceita epoch nao-ativo com valid (seed repoe gaps
+  VRAM), held pos-direct vira guard stale +
+  content_collapsed, prev cap 128->32, colapso run_subs
+  forca seed, barrier final direct sempre, guard stale
+  expira teto12.
 
 - **rt19 (snapshot d4c13a6 local, NAO entregue)**: Joao
   ainda ve textura piscando pos-rt18b; tres furos auditados

@@ -2026,3 +2026,25 @@ direct>=78% (esperado ~100), cenario+HUD estaveis,
 retry_unprot caindo, evict/tex_up caindo, HUD100%,
 zero artefato, tela manda. Risco: epoch nao-ativo valid
 stale se touch CPU falhar; barrier final custo/present.
+
+rt20c (24/12/2026, bloqueio GPT rt20b: commit/doc ambiguo +
+content_collapsed guard): esclarecendo a linhagem -- rt20
+cea0921 NRO 195687b1, rt20b e6b2a88 (guard stale expira,
+idade avanca direct/fallback teto12) NRO 2226466e, ambos NAO
+entregues; a entrada rt20 acima mistura os dois. Correcao
+rt20c: content_collapsed vira funcao pura
+gpu_held_content_collapsed exigindo held_ok (antes inline sem
+held_ok) e black_uniform tambem exige held_ok (era o unico
+guard sem); teste novo test_rt20c_pure prova expiracao em
+cena nova legitima esparsa (nz 1000->100: guard segura idade
+0..12, expira no 13 e renova held_age>6), fronteiras 50% e
+held invalido nunca segura. Revisao independente LIBERA.
+Provas: sink_plan -O1 rc0 + ASan/UBSan rc0, classifier/gif
+rc0. Build: sync ur_novo 2 arquivos diff vazio, compile
+manual threaded+sink -O2 (compile_commands), gcc-ar 74,
+relink manual libdeko3d nao-debug, elf2nro --nacp HOMEBREW.
+NRO entrega-jogo/urban-gpu-rt20.nro sha256
+9ac5d9253b46eb3eb7b2c8e1c6d6fac46f0036e3b97b60ec9c0c5ee600109b90
+(73171000 B), NAO entregue. Eden nao rodado. Gate proximo
+log: direct>=78%, cenario+HUD estaveis sem flicker, cena
+nova nao presa no held, HUD100%, zero artefato, tela manda.
