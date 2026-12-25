@@ -39,7 +39,7 @@
 #include <condition_variable>
 #include <exception>
 #include <mutex>
-#include <pthread.h> // rt25: acquire sem detach (ENOSYS libnx)
+#include <pthread.h> // rt26: acquire sem detach (ENOSYS libnx)
 #include <thread>
 #include <string>
 #include <vector>
@@ -535,7 +535,7 @@ namespace ps2_switch_present
             {
                 char buf[384];
                 std::snprintf(buf, sizeof(buf),
-                              "GS-WATCHDOG rt25 present_exception where=%s "
+                              "GS-WATCHDOG rt26 present_exception where=%s "
                               "what=%s count=%llu: fila morta, fallback "
                               "framebuffer, boot/jogo segue",
                               where, what ? what : "unknown",
@@ -624,7 +624,7 @@ namespace ps2_switch_present
         {
             std::mutex mutex;
             std::condition_variable cv;
-            // rt25 (log 7oua "tudo preto", ENOSYS no 1o
+            // rt26 (log 7oua "tudo preto", ENOSYS no 1o
             // acquire): NUNCA std::thread::detach() no Switch
             // -- libnx nao registra __syscall_thread_detach,
             // pthread_detach retorna ENOSYS e o libstdc++
@@ -635,7 +635,7 @@ namespace ps2_switch_present
             // stack explicito e handle guardado, sem detach
             // nem join (padrao poll thread de input v18.3).
             pthread_t thread{};
-            // rt25: thread dentro do dkSwapchainAcquireImage
+            // rt26: thread dentro do dkSwapchainAcquireImage
             // agora (fallback nao pode destruir a swapchain).
             std::atomic<bool> inAcquire{false};
             bool started = false;
@@ -684,7 +684,7 @@ namespace ps2_switch_present
                     g_acquire.cv.notify_all();
                     urban::log::write(
                         urban::log::Category::Gs, urban::log::Level::Error,
-                        "GS-WATCHDOG rt25 acquire_tls_failed: TPIDR_EL0=0 "
+                        "GS-WATCHDOG rt26 acquire_tls_failed: TPIDR_EL0=0 "
                         "apos initWorkerThreadTls (aligned_alloc null?), "
                         "thread de acquire encerrada sem tocar deko3d, "
                         "fila morta, fallback framebuffer");
@@ -706,14 +706,23 @@ namespace ps2_switch_present
                         if (g_acquire.abandoned)
                             return;
                         swapchain = g_swapchain;
+                        if (!swapchain)
+                            return;  // rt26 fallback destruiu
+                        // rt26 race fechada: inAcquire nasce SOB
+                        // o mutex. Fallback decide/destroi sob o
+                        // mesmo mutex: ou ve inAcquire=true e
+                        // bloqueia, ou marca abandoned antes e
+                        // esta thread nunca entra no acquire.
+                        g_acquire.inAcquire.store(
+                            true, std::memory_order_release);
                     }
                     int slot = -1;
                     DkFence fence{};
-                    g_acquire.inAcquire.store(true, std::memory_order_release);
                     dkSwapchainAcquireImage(swapchain, &slot, &fence);
-                    g_acquire.inAcquire.store(false, std::memory_order_release);
                     {
                         std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                        g_acquire.inAcquire.store(
+                            false, std::memory_order_release);
                         g_acquire.slot = slot;
                         g_acquire.fence = fence;
                         g_acquire.done = true;
@@ -734,7 +743,7 @@ namespace ps2_switch_present
                     g_acquire.slot = -1;
                 }
                 g_acquire.cv.notify_all();
-                logPresentException("acquire worker thread rt25", e.what());
+                logPresentException("acquire worker thread rt26", e.what());
             }
             catch (...)
             {
@@ -748,7 +757,7 @@ namespace ps2_switch_present
                     g_acquire.slot = -1;
                 }
                 g_acquire.cv.notify_all();
-                logPresentException("acquire worker thread rt25",
+                logPresentException("acquire worker thread rt26",
                                     "unknown exception");
             }
         }
@@ -775,7 +784,7 @@ namespace ps2_switch_present
                     return -1;
                 if (!g_acquire.started)
                 {
-                    // rt25: pthread_create sem detach (detach =
+                    // rt26: pthread_create sem detach (detach =
                     // ENOSYS no libnx, log 7oua). Stack explicito
                     // 1MB igual poll thread de input. started so
                     // com rc=0; rc!=0 abandona nomeado, fila
@@ -793,7 +802,7 @@ namespace ps2_switch_present
                         lock.unlock();
                         char buf[256];
                         std::snprintf(buf, sizeof(buf),
-                                      "GS-WATCHDOG rt25 acquire_thread_create_failed rc=%d: "
+                                      "GS-WATCHDOG rt26 acquire_thread_create_failed rc=%d: "
                                       "fila morta, fallback framebuffer, boot/jogo segue",
                                       rc);
                         urban::log::write(urban::log::Category::Gs,
@@ -804,7 +813,7 @@ namespace ps2_switch_present
                     g_acquire.started = true;
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Info,
-                                      "GS-WATCHDOG rt25 acquire_thread_started pthread_create sem detach");
+                                      "GS-WATCHDOG rt26 acquire_thread_started pthread_create sem detach");
                 }
                 g_acquire.done = false;
                 g_acquire.slot = -1;
@@ -822,7 +831,7 @@ namespace ps2_switch_present
                     g_acquire.abandoned = true;
                     lock.unlock();
                     logPresentException(where,
-                                        "acquire worker failed (ver log rt25)");
+                                        "acquire worker failed (ver log rt26)");
                     return -1;
                 }
                 if (!finished ||
@@ -831,12 +840,14 @@ namespace ps2_switch_present
                         ur::gs::GpuAcquireResult::Ok)
                 {
                     g_acquire.abandoned = true;
+                    g_acquire.request = false;
                     ++g_acquireTimeouts;
                     lock.unlock();
+                    g_acquire.cv.notify_all();  // rt26
                     markQueueDead(where);
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Error,
-                                      "GS-WATCHDOG rt25 acquire_timeout: fila morta, "
+                                      "GS-WATCHDOG rt26 acquire_timeout: fila morta, "
                                       "thread de acquire vazada, slot tardio descartado, "
                                       "fallback framebuffer");
                     return -1;
@@ -853,7 +864,7 @@ namespace ps2_switch_present
                     markQueueDead(where);
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Error,
-                                      "GS-WATCHDOG rt25 acquire_fence_timeout: fila "
+                                      "GS-WATCHDOG rt26 acquire_fence_timeout: fila "
                                       "morta, slot descartado, fallback framebuffer");
                     return -1;
                 }
@@ -869,7 +880,7 @@ namespace ps2_switch_present
                     std::lock_guard<std::mutex> lk(g_acquire.mutex);
                     g_acquire.abandoned = true;
                     g_acquire.request = false;
-                    // rt25: sem detach nunca (ENOSYS libnx);
+                    // rt26: sem detach nunca (ENOSYS libnx);
                     // handle pthread vazado de proposito.
                 }
                 catch (...)
@@ -886,7 +897,7 @@ namespace ps2_switch_present
                     std::lock_guard<std::mutex> lk(g_acquire.mutex);
                     g_acquire.abandoned = true;
                     g_acquire.request = false;
-                    // rt25: sem detach nunca (ENOSYS libnx);
+                    // rt26: sem detach nunca (ENOSYS libnx);
                     // handle pthread vazado de proposito.
                 }
                 catch (...)
@@ -964,7 +975,7 @@ namespace ps2_switch_present
                                   "present backend: framebuffer (fallback after dead deko queue)");
                 return true;
             }
-            // rt25 (log 7oua): framebufferCreate falha enquanto
+            // rt26 (log 7oua): framebufferCreate falha enquanto
             // a swapchain deko3d e dona do NWindow -- fallback
             // que nao apresenta = tela preta p/ sempre. Fila ja
             // morta e thread de acquire fora do
@@ -973,19 +984,38 @@ namespace ps2_switch_present
             // tenta de novo. Thread dentro do acquire:
             // compositor travado, destruir em uso e pior --
             // bloqueia nomeado, presents pulados.
-            const auto recovery = ur::gs::gpu_fallback_recovery(
-                g_fbReady, true, g_swapchain != nullptr,
-                g_acquire.inAcquire.load(std::memory_order_acquire));
+            // rt26: decisao + abandoned + retirada do ponteiro
+            // sob o mutex do acquire (worker marca inAcquire
+            // sob o mesmo mutex). Destroy fora do mutex, mas
+            // worker novo nao entra: abandoned/g_swapchain null.
+            DkSwapchain doomed = nullptr;
+            ur::gs::GpuFallbackRecovery recovery;
+            {
+                std::lock_guard<std::mutex> lk(g_acquire.mutex);
+                recovery = ur::gs::gpu_fallback_recovery(
+                    g_fbReady, true, g_swapchain != nullptr,
+                    g_acquire.inAcquire.load(
+                        std::memory_order_acquire));
+                if (recovery ==
+                    ur::gs::GpuFallbackRecovery::
+                        DestroySwapchainRetry)
+                {
+                    doomed = g_swapchain;
+                    g_swapchain = nullptr;
+                    g_acquire.abandoned = true;
+                    g_acquire.request = false;
+                }
+            }
             if (recovery == ur::gs::GpuFallbackRecovery::DestroySwapchainRetry)
             {
-                dkSwapchainDestroy(g_swapchain);
-                g_swapchain = nullptr;
+                g_acquire.cv.notify_all();
+                dkSwapchainDestroy(doomed);
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                  "GS-WATCHDOG rt25 fallback_swapchain_destroyed: swapchain destruida p/ framebuffer assumir o NWindow, tentando de novo");
+                                  "GS-WATCHDOG rt26 fallback_swapchain_destroyed: swapchain destruida p/ framebuffer assumir o NWindow, tentando de novo");
                 if (initFramebuffer())
                 {
                     urban::log::write(urban::log::Category::Gs, urban::log::Level::Info,
-                                      "present backend: framebuffer (fallback rt25 apos destruir swapchain)");
+                                      "present backend: framebuffer (fallback rt26 apos destruir swapchain)");
                     return true;
                 }
             }
@@ -999,7 +1029,7 @@ namespace ps2_switch_present
                 {
                     g_fbFallbackBlockedLogged = true;
                     urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                      "GS-WATCHDOG rt25 fallback_blocked_acquire_inflight: thread presa no dkSwapchainAcquireImage, swapchain NAO destruida, presents pulados ate o acquire voltar");
+                                      "GS-WATCHDOG rt26 fallback_blocked_acquire_inflight: thread presa no dkSwapchainAcquireImage, swapchain NAO destruida, presents pulados ate o acquire voltar");
                 }
                 return false;
             }
@@ -1348,7 +1378,7 @@ namespace ps2_switch_present
             // serializado com os submits do card (a fila deko3d não é
             // thread-safe; segurar o mutex não para a GPU).
             g_presentStage.store(2, std::memory_order_relaxed);
-            const int slot = acquireImageTimeout("acquire timeout rt25 staging");
+            const int slot = acquireImageTimeout("acquire timeout rt26 staging");
             g_presentStage.store(3, std::memory_order_relaxed);
             if (slot < 0)
                 return false;
@@ -1543,7 +1573,7 @@ namespace ps2_switch_present
         if (srcX != 0u || srcY != 0u)
             ++g_artifactStats.srcOffsetPresents;
         g_presentStage.store(2, std::memory_order_relaxed);
-        const int slot = acquireImageTimeout("acquire timeout rt25 direct");
+        const int slot = acquireImageTimeout("acquire timeout rt26 direct");
         g_presentStage.store(3, std::memory_order_relaxed);
         if (slot < 0)
             return false;
@@ -1643,12 +1673,12 @@ namespace ps2_switch_present
             }
             catch (const std::exception &e)
             {
-                logPresentException("presentDeko3d rt25", e.what());
+                logPresentException("presentDeko3d rt26", e.what());
                 return false;
             }
             catch (...)
             {
-                logPresentException("presentDeko3d rt25", "unknown exception");
+                logPresentException("presentDeko3d rt26", "unknown exception");
                 return false;
             }
         }
@@ -1664,12 +1694,12 @@ namespace ps2_switch_present
         }
         catch (const std::exception &e)
         {
-            logPresentException("presentImageView rt25", e.what());
+            logPresentException("presentImageView rt26", e.what());
             return false;
         }
         catch (...)
         {
-            logPresentException("presentImageView rt25", "unknown exception");
+            logPresentException("presentImageView rt26", "unknown exception");
             return false;
         }
     }
@@ -1790,7 +1820,7 @@ namespace ps2_switch_present
                     {
                         g_fbFallbackPresentedLogged = true;
                         urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                          "GS-WATCHDOG rt25 fallback_presented: primeiro frame via framebuffer apos fila morta (imagem de volta)");
+                                          "GS-WATCHDOG rt26 fallback_presented: primeiro frame via framebuffer apos fila morta (imagem de volta)");
                     }
                 }
             }
@@ -1818,11 +1848,11 @@ namespace ps2_switch_present
       {
           // rt24c: present software tambem nao propaga (hash/
           // overlay/blit alocam); log nomeado, frame pulado.
-          logPresentException("present rt25", e.what());
+          logPresentException("present rt26", e.what());
       }
       catch (...)
       {
-          logPresentException("present rt25", "unknown exception");
+          logPresentException("present rt26", "unknown exception");
       }
     }
 
@@ -1883,16 +1913,16 @@ namespace ps2_switch_present
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, "test frame presented");
             else
                 urban::log::write(urban::log::Category::Gs, urban::log::Level::Error,
-                                  "GS-WATCHDOG rt25 test_frame_failed: boot segue "
+                                  "GS-WATCHDOG rt26 test_frame_failed: boot segue "
                                   "sem test frame (ver present_exception/acquire acima)");
         }
         catch (const std::exception &e)
         {
-            logPresentException("presentTestFrame rt25", e.what());
+            logPresentException("presentTestFrame rt26", e.what());
         }
         catch (...)
         {
-            logPresentException("presentTestFrame rt25", "unknown exception");
+            logPresentException("presentTestFrame rt26", "unknown exception");
         }
     }
 

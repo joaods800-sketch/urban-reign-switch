@@ -253,6 +253,22 @@ struct Deko3dSinkStats {
   uint64_t rt24b_hud_gpu_refresh = 0, rt24b_hud_gpu_rects = 0;
   uint64_t rt24b_hud_gpu_px = 0, rt24b_hud_gpu_skipped = 0;
   uint64_t rt24b_hud_gpu_px_seen = 0;
+  // rt26 (log h5cb crash combate/HUD/cenario + plano de
+  // prevencao pedido pelo Joao): assemble com custo, pin de
+  // textura grande, contencao reset-cooldown/recusa CPU,
+  // variante velha evictada, HUD redraw desde snapshot,
+  // strip CPU so com escrita nova, bounds de copy contados.
+  // Gates do proximo log: unprot=0, victim_hot=0, reupload e
+  // tex_kb sem explosao, hudgpu seen/refresh>0 com HUD dano,
+  // strip_skip_no_write>0 se gap sem escrita (sem recopy).
+  uint64_t rt26_assemble_calls = 0, rt26_assemble_ok = 0;
+  uint64_t rt26_assemble_victims = 0, rt26_hot_pinned = 0;
+  uint64_t rt26_victim_hot = 0, rt26_victim_age_min = 0;
+  uint64_t rt26_reset_defrag = 0, rt26_refuse_thrash = 0;
+  uint64_t rt26_variant_evict = 0, rt26_variant_tracker_resets = 0;
+  uint64_t rt26_hud_redraw_seen = 0, rt26_hud_redraw_skip = 0;
+  uint64_t rt26_hud_cpu_skip_no_write = 0;
+  uint64_t rt26_bounds_kill = 0, rt26_held_epoch_mismatch = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

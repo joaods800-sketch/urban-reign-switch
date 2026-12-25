@@ -3011,6 +3011,150 @@ static void test_rt25_pure() {
   std::printf("rt25_pure: fallback recovery OK\n");
 }
 
+// rt26 (log h5cb crash combate/HUD/cenario + plano de
+// prevencao): trace do log vira regressao host. Atlas
+// fragmentado com dois 576x576 quentes nao pode expulsar
+// quente/grande havendo fria; assemble falha com rollback;
+// pin/contencao/variante com teto; HUD redraw dentro de
+// valid fullscreen gera fresh; bounds de copy.
+static void test_rt26_pure() {
+  using namespace ur::gs;
+  // Trace h5cb reduzido: 4096x2048, A/B 576x576 quentes,
+  // atlas cheio de frias 128x128, pedido C 576x576.
+  {
+    GpuTexAtlas atlas;
+    atlas.set_dims(4096, 2048);
+    CHECK(atlas.alloc(1001, 576, 576) != nullptr);
+    CHECK(atlas.alloc(1002, 576, 576) != nullptr);
+    uint64_t cold = 2000;
+    while (atlas.alloc(cold, 128, 128)) ++cold;
+    CHECK(cold > 2100);  // fragmentado/cheio de verdade
+    CHECK(atlas.find(1001) != nullptr);
+    CHECK(atlas.find(1002) != nullptr);  // age ~0, como log
+    GpuTexHotSet hot;
+    hot.note(1001, 576 * 576);
+    hot.note(1002, 576 * 576);
+    auto* c = atlas.alloc_evict_assemble(
+        1003, 576, 576, hot.keys(), 128);
+    CHECK(c != nullptr);
+    CHECK(atlas.find_peek(1001) != nullptr);
+    CHECK(atlas.find_peek(1002) != nullptr);
+    CHECK(atlas.victim_hot_large == 0);
+    // 30 presents alternando: nenhum ping-pong/reupload.
+    for (int i = 0; i < 30; ++i) {
+      CHECK(atlas.find(1001) != nullptr);
+      CHECK(atlas.find(1002) != nullptr);
+      CHECK(atlas.find(1003) != nullptr);
+    }
+    CHECK(atlas.victim_hot_large == 0);
+    const auto occ = atlas.occupancy();
+    CHECK(occ.live_px + occ.free_px == 4096ull * 2048ull);
+    CHECK(occ.unrepresented_px == 0);
+  }
+  // Sem pin, mas com alternativa fria: quente/grande recente
+  // nao vence fria mesmo com rank pior.
+  {
+    GpuTexAtlasT<1024, 512> atlas;
+    CHECK(atlas.alloc(10, 512, 256) != nullptr);  // quente
+    uint64_t cold = 100;
+    while (atlas.alloc(cold, 128, 128)) ++cold;
+    CHECK(atlas.find(10) != nullptr);  // age 0
+    CHECK(atlas.alloc_evict_assemble(11, 512, 256, {}, 128) !=
+          nullptr);
+    CHECK(atlas.find_peek(10) != nullptr);
+    CHECK(atlas.victim_hot_large == 0);
+  }
+  // So vitima quente/grande: assemble contem (rollback),
+  // nunca ping-pong; chamador reseta/recusa contado.
+  {
+    GpuTexAtlasT<1024, 512> atlas;
+    CHECK(atlas.alloc(10, 512, 512) != nullptr);
+    CHECK(atlas.alloc(11, 512, 512) != nullptr);
+    CHECK(atlas.find(10) != nullptr);
+    CHECK(atlas.find(11) != nullptr);
+    CHECK(atlas.alloc_evict_assemble(12, 512, 512, {}, 128) ==
+          nullptr);
+    CHECK(atlas.find_peek(10) != nullptr);
+    CHECK(atlas.find_peek(11) != nullptr);
+    CHECK(atlas.victim_hot_large == 0);
+  }
+  // Rollback: tudo protegido = falha sem matar vitima.
+  {
+    GpuTexAtlasT<512, 512> atlas;
+    CHECK(atlas.alloc(1, 512, 512) != nullptr);
+    const uint64_t ev = atlas.evictions;
+    CHECK(atlas.alloc_evict_assemble(2, 256, 256, {1}, 128) ==
+          nullptr);
+    CHECK(atlas.find_peek(1) != nullptr);
+    CHECK(atlas.evictions == ev);
+  }
+  // Pin: teto contagem/area, pequeno nao entra, reuso renova.
+  {
+    GpuTexHotSet hot;
+    hot.note(1, 64 * 64);
+    CHECK(hot.items.empty());
+    for (uint64_t k = 10; k < 40; ++k)
+      hot.note(k, 576 * 576);
+    CHECK(hot.items.size() <= kGpuTexHotCap);
+    CHECK(hot.total_px <= kGpuTexHotMaxPx ||
+          hot.items.size() == 1);
+    CHECK(hot.contains(39));
+    CHECK(!hot.contains(10));
+  }
+  // Contencao: reset 1x/cooldown, depois recusa CPU.
+  CHECK(gpu_atlas_containment(true, 0) ==
+        GpuAtlasContainment::AssembleOk);
+  CHECK(gpu_atlas_containment(false, 1024) ==
+        GpuAtlasContainment::ResetDefrag);
+  CHECK(gpu_atlas_containment(false, 1023) ==
+        GpuAtlasContainment::RefuseCpu);
+  CHECK(gpu_atlas_containment(false, 0) ==
+        GpuAtlasContainment::RefuseCpu);
+  // Variantes: teto por params devolve velhas p/ evict.
+  {
+    GpuTexVariantTracker vt;
+    CHECK(vt.note(77, 1).empty());
+    CHECK(vt.note(77, 2).empty());
+    CHECK(vt.note(77, 3).empty());
+    CHECK(vt.note(77, 4).empty());
+    const auto ev = vt.note(77, 5);
+    CHECK(ev.size() == 1 && ev[0] == 1);
+    CHECK(vt.note(77, 5).empty());  // reuso nao evicta
+    GpuTexAtlasT<512, 512> atlas;
+    CHECK(atlas.alloc(1, 128, 128) != nullptr);
+    CHECK(!atlas.evict_key(1, {1}));  // protegido fica
+    CHECK(atlas.evict_key(1, {}));
+    CHECK(atlas.find_peek(1) == nullptr);
+  }
+  // HUD: snapshot valid fullscreen + redraw pequeno dentro
+  // do valid (dano) gera fresh; cena grande nao passa gate.
+  {
+    const std::vector<GpuRect> full{{0, 0, 640, 448}};
+    const std::vector<GpuRect> redraw{{16, 384, 112, 448}};
+    const auto fresh = gpu_held_fresh_rects(
+        full, full, redraw, GpuRect{0, 0, 640, 448});
+    int64_t px = 0;
+    for (const GpuRect& r : fresh) px += r.area();
+    CHECK(px == 96 * 64);
+    CHECK(gpu_held_hud_refresh_ok_rt26(px, 640 * 448,
+                                       fresh.size()));
+    CHECK(!gpu_held_hud_refresh_ok_rt26(640 * 224, 640 * 448,
+                                        1));
+    CHECK(!gpu_held_hud_refresh_ok_rt26(1000, 640 * 448, 33));
+    // Redraw fora do frame clipa; sem redraw = sem fresh.
+    CHECK(gpu_held_fresh_rects(full, full, {},
+                               GpuRect{0, 0, 640, 448})
+              .empty());
+  }
+  // Bounds de copy.
+  CHECK(gpu_copy_rect_ok(0, 0, 576, 576, 4096, 2048));
+  CHECK(gpu_copy_rect_ok(3520, 1472, 576, 576, 4096, 2048));
+  CHECK(!gpu_copy_rect_ok(3521, 0, 576, 576, 4096, 2048));
+  CHECK(!gpu_copy_rect_ok(-1, 0, 10, 10, 100, 100));
+  CHECK(!gpu_copy_rect_ok(0, 0, 0, 10, 100, 100));
+  std::printf("rt26_pure: atlas/HUD/contencao/bounds OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -3060,6 +3204,7 @@ int main() {
   test_rt24b_pure();
   test_rt24c_pure();
   test_rt25_pure();
+  test_rt26_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

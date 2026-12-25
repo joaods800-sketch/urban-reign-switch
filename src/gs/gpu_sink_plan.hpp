@@ -1634,12 +1634,27 @@ struct GpuTexAtlasT {
   uint64_t alloc_ok = 0, evict_px = 0;
   uint64_t last_victim_key = 0, last_victim_age = 0;
   int last_victim_w = 0, last_victim_h = 0;
+  // rt26 (log h5cb): vitima quente/grande e o sinal do
+  // ping-pong (576x576@age0 expulso a cada present). Conta
+  // separado e guarda a menor idade p/ o gate do log nao
+  // depender so da ultima vitima da janela.
+  uint64_t victim_hot_large = 0;
+  uint64_t victim_age_min = ~0ull;
+  uint64_t assemble_calls = 0, assemble_ok = 0;
+  uint64_t assemble_victims = 0;
+  static constexpr uint64_t kHotVictimAge = 192;
+  static constexpr int64_t kHotVictimMinPx = 65536;
   void note_victim(const Slot& sl) {
     last_victim_key = sl.key;
     last_victim_w = sl.w; last_victim_h = sl.h;
     last_victim_age = clock >= sl.last_use
         ? clock - sl.last_use : 0;
-    evict_px += uint64_t(sl.w) * uint64_t(sl.h);
+    const int64_t px = int64_t(sl.w) * int64_t(sl.h);
+    evict_px += uint64_t(px);
+    victim_age_min = std::min(victim_age_min, last_victim_age);
+    if (last_victim_age <= kHotVictimAge &&
+        px >= kHotVictimMinPx)
+      ++victim_hot_large;
   }
   Slot* find(uint64_t key) {
     if (key == 0) return nullptr;
@@ -1657,6 +1672,23 @@ struct GpuTexAtlasT {
     for (Slot& sl : slots)
       if (sl.key == key) return &sl;
     return nullptr;
+  }
+  // rt26: eviction dirigida (variante velha do mesmo params)
+  // respeitando protecao. Nao conta como vitima LRU: quem
+  // chama conta o motivo; aqui so libera/coalesce.
+  bool evict_key(uint64_t key,
+                 const std::vector<uint64_t>& protect) {
+    if (key == 0) return false;
+    for (uint64_t k : protect)
+      if (k == key) return false;
+    for (Slot& sl : slots) {
+      if (sl.key != key) continue;
+      sl.key = 0; sl.uploaded = false;
+      ++evictions;
+      coalesce_free();
+      return true;
+    }
+    return false;
   }
   // Split guillotine exato: resto SEMPRE representado (sem
   // teto 32px que descartava area). Orientacao preserva o
@@ -1785,6 +1817,8 @@ struct GpuTexAtlasT {
     const uint64_t snap_ao = alloc_ok, snap_ep = evict_px;
     const uint64_t snap_vk = last_victim_key;
     const uint64_t snap_va = last_victim_age;
+    const uint64_t snap_vhl = victim_hot_large;
+    const uint64_t snap_vam = victim_age_min;
     const int snap_vw = last_victim_w, snap_vh = last_victim_h;
     const int snap_sx = shelf_x, snap_sy = shelf_y;
     const int snap_sh = shelf_h;
@@ -1855,11 +1889,113 @@ struct GpuTexAtlasT {
     multi_max = snap_mm;
     alloc_ok = snap_ao; evict_px = snap_ep;
     last_victim_key = snap_vk; last_victim_age = snap_va;
+    victim_hot_large = snap_vhl; victim_age_min = snap_vam;
     last_victim_w = snap_vw; last_victim_h = snap_vh;
     shelf_x = snap_sx; shelf_y = snap_sy; shelf_h = snap_sh;
     bool any_live = false;
     for (const Slot& sl : slots) any_live = any_live || sl.key != 0;
     if (!any_live) { reset(); return alloc(key, w, h); }
+    return nullptr;
+  }
+  // rt26 (log h5cb, crash combate + atlas thrash): assemble
+  // pos-flush com custo. O retry antigo sem protecao escolhia
+  // por adjacencia e expulsava o outro 576x576@age0 a cada
+  // present (alloc_fail=retry=unprot, reupload 60-66/30p,
+  // tex_kb 74-81MB). Aqui: protecao continua valendo, vitima
+  // quente/grande nunca vence alternativa fria (mesmo rank
+  // pior / mais vitimas), e falha faz rollback completo.
+  // Quem chama contem (reset defrag com cooldown ou recusa
+  // CPU) se nem assemble couber -- nunca thrash ilimitado.
+  Slot* alloc_evict_assemble(
+      uint64_t key, int w, int h,
+      const std::vector<uint64_t>& protect,
+      uint64_t victim_budget = 128) {
+    if (w <= 0 || h <= 0 || w > w_ || h > h_) return nullptr;
+    ++assemble_calls;
+    if (Slot* sl = alloc(key, w, h)) { ++assemble_ok; return sl; }
+    coalesce_free();
+    if (Slot* sl = alloc(key, w, h)) { ++assemble_ok; return sl; }
+    const std::vector<Slot> snap_slots = slots;
+    const uint64_t snap_ev = evictions, snap_co = coalesces;
+    const uint64_t snap_mv = multi_victims;
+    const uint64_t snap_adj = adj_victims;
+    const uint64_t snap_sp = splits, snap_clock = clock;
+    const uint64_t snap_ao = alloc_ok, snap_ep = evict_px;
+    const uint64_t snap_vk = last_victim_key;
+    const uint64_t snap_va = last_victim_age;
+    const uint64_t snap_vhl = victim_hot_large;
+    const uint64_t snap_vam = victim_age_min;
+    const int snap_vw = last_victim_w, snap_vh = last_victim_h;
+    uint64_t victims = 0;
+    for (;;) {
+      coalesce_free();
+      if (Slot* sl = alloc(key, w, h)) {
+        assemble_victims += victims;
+        multi_max = std::max(multi_max, victims);
+        ++assemble_ok;
+        return sl;
+      }
+      if (victims >= victim_budget) break;
+      Slot* victim = nullptr;
+      int victim_rank = 3;
+      bool victim_hot = true;
+      int64_t victim_cost = INT64_MAX;
+      for (Slot& sl : slots) {
+        if (sl.key == 0 || sl.key == key) continue;
+        bool prot = false;
+        for (uint64_t k : protect) prot = prot || sl.key == k;
+        if (prot) continue;
+        int rank = 2;
+        for (const Slot& f : slots) {
+          if (f.key != 0) continue;
+          const bool side = f.y == sl.y && f.h == sl.h &&
+              (f.x + f.w == sl.x || sl.x + sl.w == f.x);
+          const bool stack = f.x == sl.x && f.w == sl.w &&
+              (f.y + f.h == sl.y || sl.y + sl.h == f.y);
+          if (!side && !stack) continue;
+          const int mw = side ? f.w + sl.w : sl.w;
+          const int mh = stack ? f.h + sl.h : sl.h;
+          rank = std::min(rank, (mw >= w && mh >= h) ? 0 : 1);
+          if (rank == 0) break;
+        }
+        // Slot que ja cabe sozinho: liberar resolve, mesmo
+        // sem adjacencia (rank 0 geometrico).
+        if (sl.w >= w && sl.h >= h) rank = 0;
+        const uint64_t age = clock >= sl.last_use
+            ? clock - sl.last_use : 0;
+        const int64_t px = int64_t(sl.w) * int64_t(sl.h);
+        const bool hot = age <= kHotVictimAge &&
+                         px >= kHotVictimMinPx;
+        // Custo: area grande e recencia pesam; idade amortece.
+        const int64_t cost = px * 256 /
+            int64_t(std::min<uint64_t>(age, 65536) + 256);
+        const bool better = !victim ||
+            (hot != victim_hot ? !hot :
+             rank != victim_rank ? rank < victim_rank :
+             cost != victim_cost ? cost < victim_cost :
+             sl.last_use < victim->last_use);
+        if (better) {
+          victim = &sl; victim_rank = rank;
+          victim_hot = hot; victim_cost = cost;
+        }
+      }
+      if (!victim) break;
+      // rt26: so vitima quente/grande resta = contem
+      // (rollback -> reset defrag/recusa), nunca ping-pong.
+      if (victim_hot) break;
+      if (victim_rank < 2) ++adj_victims;
+      note_victim(*victim);
+      victim->key = 0; victim->uploaded = false;
+      ++victims; ++multi_victims; ++evictions;
+    }
+    slots = snap_slots;
+    evictions = snap_ev; coalesces = snap_co;
+    multi_victims = snap_mv; adj_victims = snap_adj;
+    splits = snap_sp; clock = snap_clock;
+    alloc_ok = snap_ao; evict_px = snap_ep;
+    last_victim_key = snap_vk; last_victim_age = snap_va;
+    victim_hot_large = snap_vhl; victim_age_min = snap_vam;
+    last_victim_w = snap_vw; last_victim_h = snap_vh;
     return nullptr;
   }
   void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
@@ -2342,6 +2478,148 @@ inline bool gpu_tex_protect_contains(
   for (uint64_t x : set)
     if (x == k) return true;
   return false;
+}
+
+// rt26 prevencao (pedido do Joao: plano p/ erro nao repetir).
+// Pin de textura grande recente: prev FIFO de 32 por flush
+// expirava dentro do frame (log h5cb protect_max=58, pend_max
+// 27, ~76 texturizadas/present) e os dois 576x576 se
+// expulsavam. Pin separado, teto por contagem E area (nunca
+// o working set inteiro: cap64/128 ja auto-derrotou), entra
+// em TODA tentativa incl. assemble. Sai o grande nao reusado
+// ha mais tempo.
+inline constexpr int64_t kGpuTexHotMinPx = 131072;
+inline constexpr size_t kGpuTexHotCap = 12;
+inline constexpr int64_t kGpuTexHotMaxPx = 2097152;
+struct GpuTexHotSet {
+  std::vector<std::pair<uint64_t, int64_t>> items;  // LRU->MRU
+  int64_t total_px = 0;
+  void clear() { items.clear(); total_px = 0; }
+  bool contains(uint64_t key) const {
+    for (const auto& it : items)
+      if (it.first == key) return true;
+    return false;
+  }
+  std::vector<uint64_t> keys() const {
+    std::vector<uint64_t> out;
+    out.reserve(items.size());
+    for (const auto& it : items) out.push_back(it.first);
+    return out;
+  }
+  void note(uint64_t key, int64_t px) {
+    if (key == 0 || px < kGpuTexHotMinPx) return;
+    for (size_t i = 0; i < items.size(); ++i)
+      if (items[i].first == key) {
+        total_px -= items[i].second;
+        items.erase(items.begin() + int(i));
+        break;
+      }
+    items.push_back({key, px});
+    total_px += px;
+    while (items.size() > 1 &&
+           (items.size() > kGpuTexHotCap ||
+            total_px > kGpuTexHotMaxPx)) {
+      total_px -= items.front().second;
+      items.erase(items.begin());
+    }
+  }
+};
+// Contencao do atlas: assemble falhou = reset defrag UMA vez
+// por cooldown (re-upload do WS uma vez, nao 76MB/30p); dentro
+// do cooldown recusa p/ replay CPU contado. Nunca retry sem
+// protecao, nunca reset em loop, nunca crash por thrash.
+enum class GpuAtlasContainment : int {
+  AssembleOk = 0, ResetDefrag = 1, RefuseCpu = 2
+};
+inline constexpr uint64_t kGpuAtlasResetCooldownSubmits = 1024;
+inline constexpr GpuAtlasContainment gpu_atlas_containment(
+    bool assemble_ok, uint64_t submits_since_reset,
+    uint64_t cooldown = kGpuAtlasResetCooldownSubmits) {
+  if (assemble_ok) return GpuAtlasContainment::AssembleOk;
+  return submits_since_reset >= cooldown
+      ? GpuAtlasContainment::ResetDefrag
+      : GpuAtlasContainment::RefuseCpu;
+}
+// Variantes por params (crop/conteudo) sem teto acumulavam
+// live 113->441 no log h5cb com so 239 params: slot velho so
+// saia sob pressao do proprio tamanho. Teto por params;
+// note() devolve as variantes velhas p/ eviction dirigida
+// (protecao decide no sink). Tracker com teto proprio.
+struct GpuTexVariantTracker {
+  static constexpr size_t kMaxParams = 1024;
+  static constexpr size_t kMaxVariants = 4;
+  std::vector<std::pair<uint64_t, std::vector<uint64_t>>> by_params;
+  uint64_t resets = 0;
+  void clear() { by_params.clear(); }
+  std::vector<uint64_t> note(uint64_t params, uint64_t key) {
+    std::vector<uint64_t> evict;
+    if (params == 0 || key == 0) return evict;
+    size_t idx = by_params.size();
+    for (size_t i = 0; i < by_params.size(); ++i)
+      if (by_params[i].first == params) { idx = i; break; }
+    if (idx == by_params.size()) {
+      if (by_params.size() >= kMaxParams) {
+        by_params.clear();
+        ++resets;
+      }
+      by_params.push_back({params, {}});
+      idx = by_params.size() - 1;
+    }
+    auto& keys = by_params[idx].second;
+    for (size_t i = 0; i < keys.size(); ++i)
+      if (keys[i] == key) {
+        keys.erase(keys.begin() + int(i));
+        break;
+      }
+    keys.push_back(key);
+    while (keys.size() > kMaxVariants) {
+      evict.push_back(keys.front());
+      keys.erase(keys.begin());
+    }
+    return evict;
+  }
+};
+// HUD held rt26: fresh = valid novo UNION redraw desde o
+// snapshot. So valid novo era cego por construcao (snapshot
+// nasce valid fullscreen via seed; HUD de dano redesenhado
+// dentro da area valid nao gerava diff, hudgpu=0 no log
+// h5cb). Clipado ao frame e coalescido; gate de tamanho do
+// chamador segue decidindo HUD vs cena parcial.
+inline std::vector<GpuRect> gpu_held_fresh_rects(
+    const std::vector<GpuRect>& valid,
+    const std::vector<GpuRect>& snap_valid,
+    const std::vector<GpuRect>& redraw,
+    const GpuRect& frame) {
+  std::vector<GpuRect> out;
+  for (const GpuRect& r : valid) {
+    std::vector<GpuRect> d = gpu_rect_minus_list(r, snap_valid);
+    out.insert(out.end(), d.begin(), d.end());
+  }
+  for (const GpuRect& r : redraw) {
+    const GpuRect c{std::max(r.x0, frame.x0),
+                    std::max(r.y0, frame.y0),
+                    std::min(r.x1, frame.x1),
+                    std::min(r.y1, frame.y1)};
+    if (!c.empty()) out.push_back(c);
+  }
+  return gpu_rects_coalesce(out);
+}
+// Gate rt26 mais estrito que o rt24 (1/4): refresh sobre held
+// mistura fases; so HUD pequeno (<=1/8 do frame, <=32 rects)
+// entra. Cena parcial em partes era o sintoma do Joao.
+inline constexpr bool gpu_held_hud_refresh_ok_rt26(
+    int64_t px, int64_t frame_px, size_t rect_count) {
+  return px > 0 && frame_px > 0 && rect_count > 0 &&
+         rect_count <= 32 && px * 8 <= frame_px;
+}
+// Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
+// dims divergentes = kill contado/fallback, nunca copy fora
+// do slot/atlas (GPU fault sem nome no log).
+inline constexpr bool gpu_copy_rect_ok(int x, int y, int w, int h,
+                                       int img_w, int img_h) {
+  return x >= 0 && y >= 0 && w > 0 && h > 0 &&
+         img_w > 0 && img_h > 0 && x <= img_w - w &&
+         y <= img_h - h;
 }
 
 // rt21c instrumentacao (GPT): reupload = mesma chave subindo

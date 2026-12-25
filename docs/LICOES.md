@@ -2632,3 +2632,63 @@ segmentada, direct janela >=78%, stale/snapinv~0, pacing
 sem cauda 250 recorrente; se fila morrer, fallback_
 swapchain_destroyed/fallback_presented provam imagem de
 volta e present_exception nomeia a causa.
+
+## rt26 (25/12/2026, log h5cb crash combate/HUD/cenario + plano prevencao)
+Joao testou rt25: "Crash, bug na hud e cenario bugando em
+algumas partes, crash ja no combate" (log urban__42 h5cb,
+5394 linhas, present 1140, 69,86s, clocks CPU1581/GPU460).
+Boot rt25 OK (acquire pthread, test frame, runtime init).
+Provado no log: atlas ping-pong -- dois 576x576 expulsos e
+re-subidos ~1x/present; janelas 1080-1140 alloc_fail=
+retry_fail=unprot 43-46/30p, evict 61-85, reupload 60-66,
+tex_kb 74-81MB, victim=576x576@age0, occ 87-91% frag
+83-90% largest_free<331776 (fragmentacao, nao area).
+Mecanismo: prev FIFO 32/flush expira dentro do frame
+(~76 texturizadas/present), budget4 rank0 falha, retry sem
+protecao expulsa o outro quente por adjacencia. Variantes
+sem teto: live 113->441 p/ 239 params. HUD GPU cega por
+construcao: snapshot valid fullscreen, redraw dentro do
+valid nao gera diff (hudgpu=0); strip CPU frame-valid
+recopiava gap sem escrita (hud78 seen7,0Mpx) sobre held =
+HUD/cenario em partes. Crash SEM nome (sem excecao/fence/
+stream/watchdog): nao declarar OOM/GPU fault.
+Correcao rt26: (1) nunca retry sem protecao -- assemble
+pos-flush com custo, quente/grande nunca vence fria e so
+quente contem (rollback); (2) pin textura grande recente
+teto contagem12/area2Mpx em toda tentativa; (3) contencao
+reset defrag 1x/cooldown1024 submits, dentro recusa
+TexTooBig replay CPU contada + cache de recusa; (4) teto
+4 variantes/params eviction dirigida; (5) HUD redraw desde
+snapshot (valid novo U redraw, epoch/seq gravados, gate
+<=1/8), strip CPU so escrita nova na intersecao, overflow
+descarta lote e ressuscita; (6) bounds copy slot/dims/atlas/
+seed kill contado; (7) race acquire fechada (inAcquire sob
+mutex, fallback decide/abandona sob mesmo mutex, timeout
+notify). Plano pedido pelo Joao em docs/PLANO-PREVENCAO-
+RT26.md + tools/check_rt26_log.py (gate objetivo do proximo
+log: unprot0 victimhot0 resetdefrag<=1 reupload<=10
+tex_kb<=16384 bounds0 epochmis0 direct>=24/30 stale/
+snapinv0 pacing sem cauda 250). Revisao adversarial separada
+BLOQUEOU 1a pilha (strip CPU morria apos overflow) --
+corrigido + gate epochmis/reset limpa pin/variante.
+Provas: test_rt26_pure (trace 576x576 fragmentado, rollback,
+pin, contencao, variante, HUD fullscreen+redraw, bounds) +
+sink_plan ASan/UBSan rc0, golden D1195719, classifier rc0
+(gif UBSan preexistente left-shift, rc0), sync+check OK,
+manifest 36 regenerado, 3 TUs Switch -Wformat -Werror=format
+rc0 (threaded -O3 sink -O2 present -Og, truncacao historica
+declarada), ar fresco 74 build/switch (NUNCA gsnull),
+relink libdeko3d nao-debug, elf2nro --nacp, strings
+v30.1=2 GS-GPU=20 GS-PRESENT rt26=1 GS-LOGFULL rt26=1
+GS-WATCHDOG rt26=17 rt26=hudgpu=2 victimhot=2 v13=0
+rt25=0 HOMEBREWNRO0=1. NRO entrega-jogo/urban-gpu-rt26.nro
+sha256 976e4b050fe1d16374a7202aef92e77300feab4331e0db569ffb41adfad2c2bc
+(90873912 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/held). Ressalvas:
+causa do crash segue sem nome -- contencao/bounds/race
+fecham caminhos plausiveis sem mascarar; WS grande acima
+do pin cai em reset/recusa contados; redraw cena parcial
+<=1/8 copia sobre held (tela decide). Gate hardware: combate
+minutos sem crash, pisca zero/quase, HUD dano/vida/especial
+corretos, cenario sem partes, hudgpu refresh>0 se HUD GPU,
+check_rt26_log.py OK, mesmo clock/cena p/ ms.

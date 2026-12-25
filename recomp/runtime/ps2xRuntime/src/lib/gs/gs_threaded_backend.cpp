@@ -654,7 +654,7 @@ void GSThreadedBackend::DeclareStreamDeadLocked(const char *where) const
     ps2_switch_present::noteQueueDead(where);
     char wbuf[256];
     std::snprintf(wbuf, sizeof(wbuf),
-                  "GS-WATCHDOG rt25 stream_dead where=%s dropped_chunks=%llu "
+                  "GS-WATCHDOG rt26 stream_dead where=%s dropped_chunks=%llu "
                   "dropped_bytes=%llu worker_stage=%u present_stage=%u: "
                   "publish/drain liberados, chunks novos descartados",
                   where,
@@ -722,7 +722,7 @@ void GSThreadedBackend::PublishLocked()
                 {
                     char ebuf[320];
                     std::snprintf(ebuf, sizeof(ebuf),
-                                  "GS-WATCHDOG rt25 publish_wait_exception what=%s: "
+                                  "GS-WATCHDOG rt26 publish_wait_exception what=%s: "
                                   "stream GS declarado morto, pendentes descartados "
                                   "contados, produtor liberado",
                                   e.what());
@@ -737,7 +737,7 @@ void GSThreadedBackend::PublishLocked()
                     if (ur::gs::gpu_fault_recovery(
                             false, m_streamDead.load(std::memory_order_relaxed)) ==
                         ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                        DeclareStreamDeadLocked("watchdog publish exception rt25");
+                        DeclareStreamDeadLocked("watchdog publish exception rt26");
                     break;
                 }
                 catch (...)
@@ -746,7 +746,7 @@ void GSThreadedBackend::PublishLocked()
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Error,
-                                      "GS-WATCHDOG rt25 publish_wait_exception "
+                                      "GS-WATCHDOG rt26 publish_wait_exception "
                                       "what=unknown: stream GS declarado morto, "
                                       "pendentes descartados contados, produtor liberado");
 #endif
@@ -754,7 +754,7 @@ void GSThreadedBackend::PublishLocked()
                     if (ur::gs::gpu_fault_recovery(
                             false, m_streamDead.load(std::memory_order_relaxed)) ==
                         ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                        DeclareStreamDeadLocked("watchdog publish exception rt25");
+                        DeclareStreamDeadLocked("watchdog publish exception rt26");
                     break;
                 }
                 if (waitDone)
@@ -772,7 +772,7 @@ void GSThreadedBackend::PublishLocked()
                         noProgressMs, ur::gs::kGpuWatchdogDeadMs) ==
                     ur::gs::GpuWatchdogDecision::DeclareDeadDrop)
                 {
-                    DeclareStreamDeadLocked("watchdog publish rt25");
+                    DeclareStreamDeadLocked("watchdog publish rt26");
                     break;
                 }
                 // Log FORA do mutex (fflush SD nao pode segurar
@@ -781,7 +781,7 @@ void GSThreadedBackend::PublishLocked()
                 const uint64_t nowUs = queueNowUs();
                 const uint64_t execStart = m_workerExecStartUs.load(std::memory_order_relaxed);
                 std::snprintf(wbuf, sizeof(wbuf),
-                              "GS-WATCHDOG rt25 publish_wait pending=%zu/%zu completed=%llu published=%llu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu present_pending=%d",
+                              "GS-WATCHDOG rt26 publish_wait pending=%zu/%zu completed=%llu published=%llu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu present_pending=%d",
                               m_pending.size(), m_queueChunkLimit,
                               (unsigned long long)m_completed,
                               (unsigned long long)m_published,
@@ -867,7 +867,7 @@ void GSThreadedBackend::Drain() const
         {
             char ebuf[320];
             std::snprintf(ebuf, sizeof(ebuf),
-                          "GS-WATCHDOG rt25 drain_wait_exception what=%s: "
+                          "GS-WATCHDOG rt26 drain_wait_exception what=%s: "
                           "stream GS declarado morto, pendentes descartados "
                           "contados, drain liberado",
                           e.what());
@@ -882,7 +882,7 @@ void GSThreadedBackend::Drain() const
             if (ur::gs::gpu_fault_recovery(
                     false, m_streamDead.load(std::memory_order_relaxed)) ==
                 ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                DeclareStreamDeadLocked("watchdog drain exception rt25");
+                DeclareStreamDeadLocked("watchdog drain exception rt26");
             break;
         }
         catch (...)
@@ -891,7 +891,7 @@ void GSThreadedBackend::Drain() const
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
             urban::log::write(urban::log::Category::Gs,
                               urban::log::Level::Error,
-                              "GS-WATCHDOG rt25 drain_wait_exception "
+                              "GS-WATCHDOG rt26 drain_wait_exception "
                               "what=unknown: stream GS declarado morto, "
                               "pendentes descartados contados, drain liberado");
 #endif
@@ -899,7 +899,7 @@ void GSThreadedBackend::Drain() const
             if (ur::gs::gpu_fault_recovery(
                     false, m_streamDead.load(std::memory_order_relaxed)) ==
                 ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                DeclareStreamDeadLocked("watchdog drain exception rt25");
+                DeclareStreamDeadLocked("watchdog drain exception rt26");
             break;
         }
         if (waitDone)
@@ -917,14 +917,14 @@ void GSThreadedBackend::Drain() const
                 noProgressMs, ur::gs::kGpuWatchdogDeadMs) ==
             ur::gs::GpuWatchdogDecision::DeclareDeadDrop)
         {
-            DeclareStreamDeadLocked("watchdog drain rt25");
+            DeclareStreamDeadLocked("watchdog drain rt26");
             break;
         }
         char wbuf[320];
         const uint64_t nowUs = queueNowUs();
         const uint64_t execStart = m_workerExecStartUs.load(std::memory_order_relaxed);
         std::snprintf(wbuf, sizeof(wbuf),
-                      "GS-WATCHDOG rt25 drain_wait completed=%llu target=%llu pending=%zu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu",
+                      "GS-WATCHDOG rt26 drain_wait completed=%llu target=%llu pending=%zu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu",
                       (unsigned long long)m_completed,
                       (unsigned long long)target, m_pending.size(),
                       m_workerStage.load(std::memory_order_relaxed),
