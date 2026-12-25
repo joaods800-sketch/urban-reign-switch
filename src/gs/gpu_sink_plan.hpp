@@ -2225,6 +2225,40 @@ inline constexpr GpuFaultRecovery gpu_fault_recovery(
              ? GpuFaultRecovery::MarkQueueDeadFallback
              : GpuFaultRecovery::DeclareStreamDeadDrop;
 }
+// rt25 (log urban__41 7oua, "tudo preto"): a excecao
+// "Function not implemented" (ENOSYS) do primeiro acquire
+// era std::thread::detach() -- o libnx nao registra
+// __syscall_thread_detach (newlib.o so tem create/exit/
+// join/self), pthread_detach do libsysbase retorna ENOSYS
+// e o libstdc++ lanca system_error. A thread de acquire
+// nasce via pthread_create sem detach (padrao da poll
+// thread de input v18.3, que ja tinha morrido de detach).
+// E o fallback framebuffer nao apresentava porque a
+// swapchain deko3d e dona do NWindow: framebufferCreate
+// falha enquanto ela existe. Recuperacao: fila morta +
+// framebufferCreate falhou + thread de acquire FORA do
+// dkSwapchainAcquireImage = destruir a swapchain (imagens
+// vazadas, nunca liberadas) e tentar de novo. Thread
+// dentro do acquire = compositor travado de verdade:
+// destruir em uso e pior que tela preta, bloqueia nomeado.
+enum class GpuFallbackRecovery : int {
+  AlreadyReady = 0,
+  TryFramebuffer = 1,
+  DestroySwapchainRetry = 2,
+  BlockedAcquireInflight = 3,
+  NoSwapchainGiveUp = 4
+};
+inline constexpr GpuFallbackRecovery gpu_fallback_recovery(
+    bool fb_ready, bool first_try_failed, bool swapchain_present,
+    bool acquire_inflight) {
+  if (fb_ready) return GpuFallbackRecovery::AlreadyReady;
+  if (!first_try_failed) return GpuFallbackRecovery::TryFramebuffer;
+  if (!swapchain_present)
+    return GpuFallbackRecovery::NoSwapchainGiveUp;
+  if (acquire_inflight)
+    return GpuFallbackRecovery::BlockedAcquireInflight;
+  return GpuFallbackRecovery::DestroySwapchainRetry;
+}
 // HUD GPU no pend (rt24b): area valid NOVA desde o snapshot
 // (draws GPU aceitos depois, incl. HUD de dano desenhado na
 // GPU) refresca o held com o MESMO gate de tamanho das

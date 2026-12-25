@@ -2562,3 +2562,73 @@ zero/quase, HUD dano correto + vida 100% + especial
 segmentada, direct janela >=78%, stale/snapinv~0, pacing
 sem cauda 250 recorrente; se falhar, present_exception/
 acquire_tls_failed/test_frame_failed nomeiam onde.
+
+rt25 (25/12/2026, log urban__41 7oua "tudo preto", NAO
+entregue): log inteiro -- boot v30.1, bringup 3/3, sink ON,
+gs worker started, e no test frame (0,5446s)
+"GS-WATCHDOG rt24c present_exception where=acquire timeout
+rt24c staging what=Function not implemented count=1", fila
+morta, "framebufferCreate FAILED", "presents skipped"; jogo
+rodou 76s ate present=1160 com imagem na VRAM (nz_rgb=
+204729) e nada na tela. Causa PROVADA na toolchain: a
+excecao era std::thread::detach() da thread de acquire --
+libnx newlib.o registra __syscall_thread_create/exit/join/
+self mas NAO __syscall_thread_detach; pthread_detach do
+libsysbase retorna ENOSYS (88) com o ponteiro nulo e o
+libstdc++ lanca system_error. Corroboracao: GS worker
+std::thread sem detach subia normal; publish wait_for
+exercitado no proprio 7oua (publish_wait_ms=6470/232, sem
+excecao) = wait_for/system_clock inocentes; poll thread de
+input v18.3 ja tinha morrido de detach e virou pthread sem
+detach. Segundo defeito: fallback framebuffer nunca
+apresentava porque a swapchain deko3d e dona do NWindow
+(framebufferCreate falha enquanto ela existe). Correcao:
+(1) thread de acquire via pthread_create stack 1MB, handle
+guardado, NUNCA detach/join; rc!=0 loga
+acquire_thread_create_failed rc, fila morta, fallback;
+acquire_thread_started nomeia o nascimento. (2) inAcquire
+atomico em volta do dkSwapchainAcquireImage (reset nos
+catch do worker). (3) tryFramebufferFallback: decisao pura
+gpu_fallback_recovery -- framebufferCreate falhou + fila
+morta + acquire fora = dkSwapchainDestroy (imagens/memblock
+vazados) + retry (fallback_swapchain_destroyed); thread
+dentro do acquire = fallback_blocked_acquire_inflight, sem
+destruir em uso e sem marcar tried p/ sempre (retry quando
+o acquire tardio voltar); framebufferCreate loga result;
+fallback_presented loga o 1o frame via framebuffer.
+Serializacao: present/presentImageView/testFrame sob
+g_presentMutex, destroy nao corre com o chamador do
+acquire; worker abandonado ve abandoned antes de adquirir.
+Labels rt25 (GS-PRESENT/GS-LOGFULL/GS-WATCHDOG/rt25=hudgpu),
+held/HUD/watchdog intactos, wait_for mantido (provado no
+7oua). Provas: test_rt25_pure + sink_plan ASan+UBSan rc0,
+golden D1195719 (classifier/gif nao incluem o header
+alterado, nao aplicaveis a este delta), sync+check OK,
+manifest 36 regenerado, 3 TUs Switch -Wformat
+-Werror=format rc0 (threaded -O3 sink -O2 present -Og;
+-Wno-error=format-truncation: truncacao preexistente no
+overlay/sink ON, erro de formato de verdade segue fatal),
+ar fresco 74 build/switch (NUNCA gsnull), relink libdeko3d
+nao-debug (DEVKITPRO do backup devkita64; /opt/devkitpro
+sumiu no restart), elf2nro --nacp, gate strings v30.1=2
+GS-GPU=20 GS-PRESENT rt25=1 GS-LOGFULL rt25=1 GS-WATCHDOG
+rt25=17 rt25=hudgpu=2 acquire_thread_started=1
+fallback_swapchain_destroyed=1 fallback_presented=1
+present_exception=2 acquire_timeout=1 stream_dead=1
+rt24c labels=0 v13=0 HOMEBREWNRO0=1. NRO
+entrega-jogo/urban-gpu-rt25.nro sha256
+8b30c27596bab038318a96d676a307bc2825979d055cd05e83f2919074be4ca5
+(90853432 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/acquire). Ressalvas:
+destroy da swapchain com trabalho pendente na fila morta
+(imagens vazadas) e caminho de recuperacao, nao provado em
+hardware; destrutor threaded join no worker segue aberto;
+travamento de combate/HUD dano da rt23c nao atacado aqui
+(esta build so destrava boot/imagem). Gate proximo log:
+acquire_thread_started, "test frame presented", "runtime
+initialized", imagem na tela, combate minutos sem travar,
+pisca zero/quase, HUD dano correto + vida 100% + especial
+segmentada, direct janela >=78%, stale/snapinv~0, pacing
+sem cauda 250 recorrente; se fila morrer, fallback_
+swapchain_destroyed/fallback_presented provam imagem de
+volta e present_exception nomeia a causa.

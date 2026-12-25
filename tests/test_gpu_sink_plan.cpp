@@ -2984,6 +2984,33 @@ static void test_rt24c_pure() {
   std::printf("rt24c_pure: fault recovery OK\n");
 }
 
+static void test_rt25_pure() {
+  using namespace ur::gs;
+  // Log 7oua: fila morta (detach ENOSYS), framebufferCreate
+  // falhou com swapchain dona do NWindow, thread de acquire
+  // fora do dkSwapchainAcquireImage -> destruir swapchain e
+  // tentar de novo (imagem volta pelo framebuffer).
+  CHECK(gpu_fallback_recovery(false, true, true, false) ==
+        GpuFallbackRecovery::DestroySwapchainRetry);
+  // Thread dentro do acquire (compositor travado): nunca
+  // destruir swapchain em uso.
+  CHECK(gpu_fallback_recovery(false, true, true, true) ==
+        GpuFallbackRecovery::BlockedAcquireInflight);
+  // Primeira tentativa sempre e o framebuffer direto.
+  CHECK(gpu_fallback_recovery(false, false, true, false) ==
+        GpuFallbackRecovery::TryFramebuffer);
+  CHECK(gpu_fallback_recovery(false, false, false, true) ==
+        GpuFallbackRecovery::TryFramebuffer);
+  // Sem swapchain e ja falhou: nada a destruir, desiste
+  // nomeado (presents pulados, jogo segue).
+  CHECK(gpu_fallback_recovery(false, true, false, false) ==
+        GpuFallbackRecovery::NoSwapchainGiveUp);
+  // Ja pronto: noop mesmo com flags inconsistentes.
+  CHECK(gpu_fallback_recovery(true, true, true, true) ==
+        GpuFallbackRecovery::AlreadyReady);
+  std::printf("rt25_pure: fallback recovery OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -3032,6 +3059,7 @@ int main() {
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();
+  test_rt25_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();
