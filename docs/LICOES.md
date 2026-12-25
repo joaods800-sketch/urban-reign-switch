@@ -3045,3 +3045,49 @@ huddrop_win<=2500, hudrefresh_win>0, stale0,
 drawstreak_max<=6, pacing avg<=50 max<=250; tela: HUD
 vida100%/especial segmentada sem piscar, cenario sem
 preto, combate minutos sem crash -- tela manda.
+
+## rt30 (25/12/2026, integra P1+P2 sobre rt29; NAO entregue)
+Retomada com aprovacao explicita de Joao (permanente
+build/git neste projeto, "Aprovo sempre" 24/12, ordem de
+acabar tudo 25/12). Conteudo: labels rt30 (40 literais,
+4 arquivos: threaded/present/gs_novo_backend/deko3d_sink)
+sobre o codigo ja commitado P1 (watchdog com
+initWorkerThreadTls, unica thread worker fora do
+invariante rt24c; hipotese isolada, causa do crash NAO
+comprovada) + P2 (paginas escritas bitset512 == vetor+
+sort por oraculo, host 7,1->2,4us/chamada; gargalo
+seed/rb/merge 20-25ms/present worker 8/8 quantificado e
+NAO resolvido; ganho Switch NAO declarado; 30fps
+bloqueado). Gate tools/check_rt30_log.py (rt29 + morte
+instantanea sem stage = falha). Flags declaradas sem
+assumir: runtime do ninja SEM -fno-exceptions (excecoes
+ligadas por default; base -g -Og -DDEBUG do
+compile_commands, receita threaded -O3 sink -O2 present
+-Og); -fno-exceptions existe SO no script isolado
+tools/build_deko3d_sink_switch.sh, nao na TU do jogo.
+devkitPro presente em /opt/devkitpro (sem restaurar).
+Provas: check_thread_tls rc0 (worker/watchdog/acquire),
+test_gpu_sink_plan ASan/UBSan rc0, golden D1195719 rc0,
+gate rt30 OK em sintetico bom e FALHA no sintetico rt29
+(sem labels rt30/heartbeat/stage), sync_recomp + --check
+OK, manifest 38/38 sha256sum -c OK, 3 TUs Switch
+-Wformat -Werror=format rc0 (threaded -O3 present -Og
+sink -O2; truncacao historica declarada
+-Wno-error=format-truncation, 2 warnings), ar fresco
+74 objetos build/switch (NUNCA gsnull), relink
+libdeko3d nao-debug (libdeko3d.a, nao libdeko3dd.a),
+elf2nro --nacp, strings ELF v30.1=2 v13=0 GS-GPU=20
+GS-PRESENT rt30=1 GS-LOGFULL rt30=1 GS-WATCHDOG rt30=24
+GS-STAGE rt30=1 rt30=hudgpu=2 heartbeat_armed=1
+texdec/decskip/hotblocked/hudcoal/huddrop0/drawstreak
+presentes GS-PRESENT rt29=0 HOMEBREW=1 NRO0=1 (header
+NRO). ELF bin/urban-gpu-rt30.elf sha256
+2843261a89a65b7d4341c2d65624bc273f9645f2afb628a7f4018c970468698a
+(180669552 B). NRO entrega-jogo/urban-gpu-rt30.nro
+sha256
+8f4614261c80834d8af72f931b974d3ff9a51826ac668ec913c50ac433997899
+(90939448 B), NAO entregue ao Joao (pai revisa antes).
+Eden nao rodado (nao prova GPU/direct/held). Ressalvas:
+causa crash NAO comprovada, desempenho NAO resolvido,
+30fps bloqueado, nao declarar estavel/ganho Switch;
+tela do Joao mesmo clock/cena + gate rt30 decidem.
