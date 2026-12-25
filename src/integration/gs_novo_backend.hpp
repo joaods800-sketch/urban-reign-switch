@@ -454,6 +454,14 @@ class GsNovoBackend final : public GSRasterBackend {
           frame.usedPreferred = request.hasPreferredSource;
           frame.gpuPresented = true; frame.newContent = true;
           frame.contentSeq = content_seq_;
+          rt33_diag_log("direct", choice.fbp, choice.fbw,
+                        choice.psm, w, h,
+                        pmode23 == GpuDirectPresentMode::Held
+                            ? "held_gpu"
+                            : pmode23 ==
+                                      GpuDirectPresentMode::SnapshotLive
+                                  ? "snapshot_live"
+                                  : "live");
           return frame;
         }
         ++stats_.direct_skip_incomplete;  // epoch ausente/invalido
@@ -548,6 +556,8 @@ class GsNovoBackend final : public GSRasterBackend {
       frame.usedPreferred = request.hasPreferredSource;
       frame.gpuPresented = false; frame.newContent = false;
       frame.contentSeq = cached_seq_;
+      rt33_diag_log("cache", cached_fbp_, fbw, psm,
+                    cached_w_, cached_h_, "cache_cpu");
       const uint8_t* cb = reinterpret_cast<const uint8_t*>(cached_rgba_.data());
       frame.pixels.assign(cb, cb + cached_rgba_.size() * 4u);
       return frame;
@@ -1144,6 +1154,12 @@ class GsNovoBackend final : public GSRasterBackend {
     // = 3 copias fullscreen por present no combate.
     note_source(out == &held_frame_ ? GpuPresentSource::Held
                                     : GpuPresentSource::Fallback);
+    { char snap33[48];
+      std::snprintf(snap33, sizeof(snap33), "held_age%u",
+                    held_age_);
+      rt33_diag_log(out == &held_frame_ ? "held" : "cpu_scanout",
+                    presented_fbp, fbw, presented_psm, w, h,
+                    out == &held_frame_ ? snap33 : "none"); }
     if (out == &rgba && gpu_cache_adopt_ok(frame_suspect)) {
       cached_rgba_.swap(rgba);
       cached_w_ = w; cached_h_ = h; cached_fbp_ = presented_fbp;
@@ -1344,7 +1360,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt32 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt33 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1356,7 +1372,7 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt32=grace%llu/graceinv%llu\n",
+      "rt33=grace%llu/graceinv%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1460,6 +1476,33 @@ class GsNovoBackend final : public GSRasterBackend {
     rt22_prev_guard_ = stats_.rt21_held_guard_shown;
     for (int i = 0; i < 6; ++i) rt22_hist_[i] = 0;
     rt22_max_ms_ = rt22_sum_ms_ = rt22_n_ = 0;
+  }
+  // rt33 EXPERIMENTO A: log POR PRESENT (pedido GPT) p/
+  // isolar o pisca com sink OFF: fonte que foi pra tela,
+  // chave DISPFB resolvida e snapshot usado. epoch GPU mora
+  // no sink (desligado) = na_sink_off nomeado, sem inventar;
+  // content_seq e o seq de conteudo do backend. fence nao
+  // existe no caminho CPU = na_cpu nomeado. Spam declarado:
+  // 1 linha/present pode perturbar pacing -- e diagnostico,
+  // nao build de fps.
+  void rt33_diag_log(const char* fonte, uint32_t fbp,
+                     uint32_t fbw, uint32_t psm, uint32_t w,
+                     uint32_t h, const char* snapshot) {
+    char line[384];
+    std::snprintf(line, sizeof(line),
+      "GS-RT33DIAG present=%llu fonte=%s sink=off direct=%d "
+      "epoch=na_sink_off content_seq=%llu fbp=%u fbw=%u "
+      "psm=%u w=%u h=%u snapshot=%s fence=na_cpu\n",
+      (unsigned long long)stats_.present_count, fonte,
+      fonte[0] == 'd' ? 1 : 0,
+      (unsigned long long)content_seq_, fbp, fbw, psm, w, h,
+      snapshot);
+#ifdef UR_NOVO_HAS_LOG
+    urban::log::write(urban::log::Category::Gs,
+                      urban::log::Level::Info, line);
+#else
+    std::fprintf(stderr, "%s", line);
+#endif
   }
   void note_source(GpuPresentSource src) {
     source_tracker_.note(src);

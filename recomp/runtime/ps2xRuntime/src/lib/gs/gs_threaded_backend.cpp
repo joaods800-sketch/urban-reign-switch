@@ -338,10 +338,10 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
                                {
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
                                    urban::log::appendCrashLine(
-                                       "GS-WATCHDOG rt32 worker_thread_exception: worker morto nomeado");
+                                       "GS-WATCHDOG rt33 worker_thread_exception: worker morto nomeado");
 #endif
                                    DeclareStreamDeadNoLock(
-                                       "worker thread exception rt32");
+                                       "worker thread exception rt33");
                                }
                            });
     // rt27b watchdog independente (crash silencioso w1g6: EE
@@ -353,7 +353,7 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
                                  {
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
                                      urban::log::appendCrashLine(
-                                         "GS-WATCHDOG rt32 watchdog_thread_exception: cobertura perdida nomeada");
+                                         "GS-WATCHDOG rt33 watchdog_thread_exception: cobertura perdida nomeada");
 #endif
                                  }
                              });
@@ -469,7 +469,19 @@ std::unique_ptr<GSRasterBackend> GSThreadedBackend::MakeDefault()
         // T2/T3 default ON sem arquivo, gs_gpu_off desliga tudo,
         // T1 opt-in. Watchdog/fila propria protegem o present;
         // RT persistente async segue proximo degrau.
-        const bool gpuOff = gpuFlag("gs_gpu_off");
+        // rt33 EXPERIMENTO A (diagnostico pisca, veredito Joao
+        // rt32 "pisca mesma coisa"): sink GPU TOTALMENTE
+        // desabilitado nesta build, sem arquivo flag (Joao nao
+        // baixa flag) -- gpuOff forcado, bringup pulado, tiers
+        // OFF, sink nunca instalado, direct nunca armado,
+        // present = scanout CPU. Grace/atlas/HUD/watchdog
+        // intocados. Se piscar igual, a causa NAO e o sink;
+        // se parar, e o sink/direct. Correcao NAO declarada:
+        // e experimento de isolamento, nao conserto.
+        const bool gpuOff = true;  // rt33 diag: era gpuFlag("gs_gpu_off")
+        urban::log::write(urban::log::Category::Gs,
+                          urban::log::Level::Info,
+                          "GS-RT33DIAG sink=OFF forced experimentoA direct=0 tiers=OFF present=cpu_scanout sem_arquivo_flag=1 correcao_nao_declarada=1");
         // Log p57f (gpu7 segura): present 50/75 normal, GPU OFF.
         // Victor quer GPU ligada: T2/T3 ON por padrao sem arquivo,
         // fila compartilhada do present + mutex (correcao c0e72bd),
@@ -729,7 +741,7 @@ void GSThreadedBackend::DeclareStreamDeadLocked(const char *where) const
     ps2_switch_present::noteQueueDead(where);
     char wbuf[384];
     std::snprintf(wbuf, sizeof(wbuf),
-                  "GS-WATCHDOG rt32 stream_dead where=%s dropped_chunks=%llu "
+                  "GS-WATCHDOG rt33 stream_dead where=%s dropped_chunks=%llu "
                   "dropped_bytes=%llu quarantined_chunks=%llu "
                   "quarantined_bytes=%llu epoch=%llu worker_stage=%u "
                   "present_stage=%u: publish/drain liberados, "
@@ -776,7 +788,7 @@ void GSThreadedBackend::DeclareStreamDeadNoLock(const char *where) const
     ps2_switch_present::noteQueueDead(where);
     char wbuf[384];
     std::snprintf(wbuf, sizeof(wbuf),
-                  "GS-WATCHDOG rt32 stream_dead where=%s "
+                  "GS-WATCHDOG rt33 stream_dead where=%s "
                   "queue_lock_held=1 epoch=%llu worker_stage=%u "
                   "present_stage=%u: morto por atomico, fila "
                   "intocada em quarentena, publish descarta",
@@ -858,7 +870,7 @@ void GSThreadedBackend::PublishLocked()
                 {
                     char ebuf[320];
                     std::snprintf(ebuf, sizeof(ebuf),
-                                  "GS-WATCHDOG rt32 publish_wait_exception what=%s: "
+                                  "GS-WATCHDOG rt33 publish_wait_exception what=%s: "
                                   "stream GS declarado morto, pendentes descartados "
                                   "contados, produtor liberado",
                                   e.what());
@@ -873,7 +885,7 @@ void GSThreadedBackend::PublishLocked()
                     if (ur::gs::gpu_fault_recovery(
                             false, m_streamDead.load(std::memory_order_relaxed)) ==
                         ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                        DeclareStreamDeadLocked("watchdog publish exception rt32");
+                        DeclareStreamDeadLocked("watchdog publish exception rt33");
                     break;
                 }
                 catch (...)
@@ -882,7 +894,7 @@ void GSThreadedBackend::PublishLocked()
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
                     urban::log::write(urban::log::Category::Gs,
                                       urban::log::Level::Error,
-                                      "GS-WATCHDOG rt32 publish_wait_exception "
+                                      "GS-WATCHDOG rt33 publish_wait_exception "
                                       "what=unknown: stream GS declarado morto, "
                                       "pendentes descartados contados, produtor liberado");
 #endif
@@ -890,7 +902,7 @@ void GSThreadedBackend::PublishLocked()
                     if (ur::gs::gpu_fault_recovery(
                             false, m_streamDead.load(std::memory_order_relaxed)) ==
                         ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                        DeclareStreamDeadLocked("watchdog publish exception rt32");
+                        DeclareStreamDeadLocked("watchdog publish exception rt33");
                     break;
                 }
                 if (waitDone)
@@ -917,7 +929,7 @@ void GSThreadedBackend::PublishLocked()
         const uint64_t nowUs = queueNowUs();
                 const uint64_t execStart = m_workerExecStartUs.load(std::memory_order_relaxed);
                 std::snprintf(wbuf, sizeof(wbuf),
-                              "GS-WATCHDOG rt32 publish_wait pending=%zu/%zu completed=%llu published=%llu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu present_pending=%d",
+                              "GS-WATCHDOG rt33 publish_wait pending=%zu/%zu completed=%llu published=%llu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu present_pending=%d",
                               m_pending.size(), m_queueChunkLimit,
                               (unsigned long long)m_completed,
                               (unsigned long long)m_published,
@@ -1009,7 +1021,7 @@ void GSThreadedBackend::Drain() const
         {
             char ebuf[320];
             std::snprintf(ebuf, sizeof(ebuf),
-                          "GS-WATCHDOG rt32 drain_wait_exception what=%s: "
+                          "GS-WATCHDOG rt33 drain_wait_exception what=%s: "
                           "stream GS declarado morto, pendentes descartados "
                           "contados, drain liberado",
                           e.what());
@@ -1024,7 +1036,7 @@ void GSThreadedBackend::Drain() const
             if (ur::gs::gpu_fault_recovery(
                     false, m_streamDead.load(std::memory_order_relaxed)) ==
                 ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                DeclareStreamDeadLocked("watchdog drain exception rt32");
+                DeclareStreamDeadLocked("watchdog drain exception rt33");
             break;
         }
         catch (...)
@@ -1033,7 +1045,7 @@ void GSThreadedBackend::Drain() const
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
             urban::log::write(urban::log::Category::Gs,
                               urban::log::Level::Error,
-                              "GS-WATCHDOG rt32 drain_wait_exception "
+                              "GS-WATCHDOG rt33 drain_wait_exception "
                               "what=unknown: stream GS declarado morto, "
                               "pendentes descartados contados, drain liberado");
 #endif
@@ -1041,7 +1053,7 @@ void GSThreadedBackend::Drain() const
             if (ur::gs::gpu_fault_recovery(
                     false, m_streamDead.load(std::memory_order_relaxed)) ==
                 ur::gs::GpuFaultRecovery::DeclareStreamDeadDrop)
-                DeclareStreamDeadLocked("watchdog drain exception rt32");
+                DeclareStreamDeadLocked("watchdog drain exception rt33");
             break;
         }
         if (waitDone)
@@ -1066,7 +1078,7 @@ void GSThreadedBackend::Drain() const
         const uint64_t nowUs = queueNowUs();
         const uint64_t execStart = m_workerExecStartUs.load(std::memory_order_relaxed);
         std::snprintf(wbuf, sizeof(wbuf),
-                      "GS-WATCHDOG rt32 drain_wait completed=%llu target=%llu pending=%zu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu",
+                      "GS-WATCHDOG rt33 drain_wait completed=%llu target=%llu pending=%zu worker_stage=%u present_stage=%u worker_chunk=%llu exec_age_ms=%llu no_progress_ms=%llu",
                       (unsigned long long)m_completed,
                       (unsigned long long)target, m_pending.size(),
                       m_workerStage.load(std::memory_order_relaxed),
@@ -1179,7 +1191,7 @@ void GSThreadedBackend::WatchdogLoop()
                         char cbuf[320];
                         std::snprintf(
                             cbuf, sizeof(cbuf),
-                            "GS-WATCHDOG rt32 queue_lock_contention "
+                            "GS-WATCHDOG rt33 queue_lock_contention "
                             "held_ms=%llu episodes=%llu total_ms=%llu "
                             "max_ms=%llu suppressed=%llu",
                             (unsigned long long)heldMs,
@@ -1256,7 +1268,7 @@ void GSThreadedBackend::WatchdogLoop()
                 char abuf[256];
                 std::snprintf(
                     abuf, sizeof(abuf),
-                    "GS-WATCHDOG rt32 heartbeat_armed "
+                    "GS-WATCHDOG rt33 heartbeat_armed "
                     "producer_seq=%llu present_seq=%llu "
                     "published=%llu completed=%llu",
                     (unsigned long long)producerSeq,
@@ -1284,7 +1296,7 @@ void GSThreadedBackend::WatchdogLoop()
                 char sbuf[384];
                 std::snprintf(
                     sbuf, sizeof(sbuf),
-                    "GS-STAGE rt32 worker_stage=%u "
+                    "GS-STAGE rt33 worker_stage=%u "
                     "present_stage=%u pending=%zu "
                     "have_queue=%d completed=%llu "
                     "published=%llu producer_seq=%llu "
@@ -1374,7 +1386,7 @@ void GSThreadedBackend::WatchdogLoop()
             char wbuf[512];
             std::snprintf(
                 wbuf, sizeof(wbuf),
-                "GS-WATCHDOG rt32 %s_%s pending=%zu have_queue=%d "
+                "GS-WATCHDOG rt33 %s_%s pending=%zu have_queue=%d "
                 "completed=%llu published=%llu producer_seq=%llu "
                 "present_seq=%llu producer_age_ms=%llu "
                 "present_age_ms=%llu queue_lock_held_ms=%llu "
@@ -1422,7 +1434,7 @@ void GSThreadedBackend::WatchdogLoop()
         {
             // Mutex preso e o stall: declarar adquirindo o
             // mutex bloquearia em silencio. Morto por atomico.
-            DeclareStreamDeadNoLock("watchdog queue_lock_stall rt32");
+            DeclareStreamDeadNoLock("watchdog queue_lock_stall rt33");
         }
         else if (d.worker_dead || d.producer_dead)
         {
@@ -1462,7 +1474,7 @@ bool GSThreadedBackend::NoteExecuteException(int kind,
         char line[320];
         std::snprintf(
             line, sizeof(line),
-            "GS-WATCHDOG rt32 worker_exception kind=%s n=%llu "
+            "GS-WATCHDOG rt33 worker_exception kind=%s n=%llu "
             "worker_stage=%u worker_chunk=%llu what=%s: chunk "
             "descartado, %s",
             kindName, (unsigned long long)n,

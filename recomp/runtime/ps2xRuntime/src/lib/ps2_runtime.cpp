@@ -3824,7 +3824,7 @@ void PS2Runtime::run()
                 char line[2048];
                 std::snprintf(
                     line, sizeof(line),
-                    "hang-diag rt32-load: wait_candidate=%s gif=%llu dma=%llu gif_age_s=%lld "
+                    "hang-diag rt33-load: wait_candidate=%s gif=%llu dma=%llu gif_age_s=%lld "
                     "last_gif_obs(thread=%d pc=0x%x ra=0x%x) "
                     "flags(AC8=%u AC9=%u AB9=%u ABA=%u ACA=%u) csr=0x%llx %s "
                     "cri(2dc8=0x%llx 2dd0=0x%llx 2d14=%d 2e2c=%d) "
@@ -3935,7 +3935,7 @@ void PS2Runtime::run()
                         hangLine, sizeof(hangLine),
                         "hang-diag: csr=0x%llx imr=0x%llx siglblid=0x%llx flags(AC8=%u AC9=%u AB9=%u ABA=%u ACA=%u) "
                         "gsStruct(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) cri(2dc8=0x%llx 2dd0=0x%llx 2d14=%d 2e2c=%d) "
-                        "%s %s %s %s %s %s %s %s rt32 %s threads:",
+                        "%s %s %s %s %s %s %s %s rt33 %s threads:",
                         static_cast<unsigned long long>(gsRegs.csr.load(std::memory_order_acquire)),
                         static_cast<unsigned long long>(gsRegs.imr),
                         static_cast<unsigned long long>(gsRegs.siglblid),

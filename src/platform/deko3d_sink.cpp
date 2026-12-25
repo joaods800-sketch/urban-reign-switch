@@ -1083,22 +1083,22 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu "
       "rt23=%llu/%llu/%llu/%llu/%llu "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt32=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt33=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu/%llu hotpin%llu victimhot%llu/%llu "
       "resetdefrag%llu refusethrash%llu variantevict%llu/%llu "
       "hudredraw%llu/%llu cpuskip%llu bounds%llu epochmis%llu "
       "hudskip_ovf%llu/px%llu/rect%llu/scene%llu "
       "hudscene%llu/%llupx snapblack%llu snapnz%llu/%llu "
       "matclip_savedkb%llu matpartial%llu "
-      "rt32hud=drop%llu/evict%llu/slice%llu/defer%llu "
+      "rt33hud=drop%llu/evict%llu/slice%llu/defer%llu "
       "epochmis_seq%llu/key%llu/inv%llu "
       "matclip%llu/matfull%llu/clippx%llu/totalpx%llu "
-      "rt32=retain_skip%llu/retain_fail%llu/restore%llu/"
+      "rt33=retain_skip%llu/retain_fail%llu/restore%llu/"
       "consume_ref%llu/consume_snap%llu/discard_epochmis%llu/"
       "discard_kill%llu/hudpend%llu "
-      "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
+      "rt33x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
-      "rt32snap=held%llu/live%llu",
+      "rt33snap=held%llu/live%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1518,7 +1518,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt32 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt33 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1540,7 +1540,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "refuse_win=%s errors=%s state ready=%d dead=%d "
       "bringup=%d last_err=%s "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt32=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt33=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu hotpin%llu victimhot%llu resetdefrag%llu "
       "refusethrash%llu variantevict%llu hudredraw%llu/%llu "
       "cpuskip%llu bounds%llu epochmis%llu "
@@ -1555,7 +1555,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt32snap_win=held%llu/live%llu",
+      "rt33snap_win=held%llu/live%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
