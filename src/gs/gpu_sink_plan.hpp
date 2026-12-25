@@ -1721,7 +1721,8 @@ struct GpuTexAtlasT {
   }
   Slot* alloc_evict_multi(uint64_t key, int w, int h,
                           const std::vector<uint64_t>& protect,
-                          uint64_t victim_budget = ~0ull) {
+                          uint64_t victim_budget = ~0ull,
+                          bool any_rank = false) {
     if (w <= 0 || h <= 0 || w > kW || h > kH) return nullptr;
     // rt18 transacional: falhar nao pode deixar vitimas mortas
     // (q7yw: 4,03 vitimas/retry queimadas, textura viva caia e
@@ -1787,7 +1788,11 @@ struct GpuTexAtlasT {
       // textura viva caia e re-subia no frame seguinte
       // (piscando). Sem rank0: falha limpa, chamador flush+a
       // e retry sem protecao preservando o resto.
-      if (victim_budget != ~0ull && victim_rank > 0) break;
+      // rt21b: any_rank (retry pos-flush, budget finito) aceita
+      // vitima rank1/2 antes de cair no retry SEM protecao --
+      // transacional: se nao couber, rollback devolve todas.
+      if (victim_budget != ~0ull && victim_rank > 0 &&
+          !any_rank) break;
       if (victim_rank < 2) ++adj_victims;
       victim->key = 0; victim->uploaded = false;
       ++victims; ++multi_victims; ++evictions;
@@ -1831,6 +1836,45 @@ struct GpuTexAtlasT {
         total > o.live_px + o.free_px
             ? total - o.live_px - o.free_px : 0;
     return o;
+  }
+  // rt21b protecao por AREA: cap de contagem sozinho (64) pode
+  // proteger mais px que o atlas e auto-derrotar o alloc
+  // (licao cap128 rt20: retry desprotegido destruia o WS).
+  // pend sempre entra (bind ja gravado); prev entra do mais
+  // novo p/ o mais velho ate o budget de area; chave nao
+  // residente custa 0 (proteger e no-op). trimmed_out conta
+  // as chaves prev cortadas pelo budget.
+  std::vector<uint64_t> protect_trimmed(
+      const std::vector<uint64_t>& pend,
+      const std::vector<uint64_t>& prev, int64_t budget_px,
+      uint64_t* trimmed_out = nullptr) {
+    std::vector<uint64_t> out;
+    int64_t area = 0;
+    auto contains = [&](uint64_t k) {
+      for (uint64_t x : out)
+        if (x == k) return true;
+      return false;
+    };
+    auto resident_area = [&](uint64_t k) -> int64_t {
+      Slot* sl = find_peek(k);
+      return sl ? int64_t(sl->w) * sl->h : 0;
+    };
+    for (uint64_t k : pend) {
+      if (k == 0 || contains(k)) continue;
+      out.push_back(k);
+      area += resident_area(k);
+    }
+    uint64_t trimmed = 0;
+    for (size_t i = prev.size(); i-- > 0;) {
+      const uint64_t k = prev[i];
+      if (k == 0 || contains(k)) continue;
+      const int64_t a = resident_area(k);
+      if (area + a > budget_px) { ++trimmed; continue; }
+      area += a;
+      out.push_back(k);
+    }
+    if (trimmed_out) *trimmed_out = trimmed;
+    return out;
   }
 };
 using GpuTexAtlas = GpuTexAtlasT<>;
@@ -2038,9 +2082,13 @@ inline GpuDirectSeedGate gpu_direct_seed_gate(
 // rt20 (log 03b0): teto 128 saturava na 1a janela e 99,9%
 // dos retries caiam desprotegidos (proteger pend+128 fazia o
 // alloc falhar e o retry sem protecao evictava quente).
-// Working set ~38/present; prev recente de 32 + pend do frame
-// cabe no atlas sem auto-derrotar a protecao.
-inline constexpr size_t kGpuTexProtectCap = 32;
+// Working set ~38/present > cap32 (rt21b auditoria: prev
+// cortava quente do proprio frame); cap sobe p/ 64 e a
+// protecao efetiva e limitada por AREA (protect_trimmed,
+// budget 3/4 do atlas) p/ nao auto-derrotar o alloc.
+inline constexpr size_t kGpuTexProtectCap = 64;
+inline constexpr int64_t kGpuTexProtectAreaPx =
+    int64_t(kGpuAtlasW) * kGpuAtlasH * 3 / 4;
 inline void gpu_tex_protect_accumulate(
     std::vector<uint64_t>& set,
     const std::vector<uint64_t>& frame,
@@ -2097,6 +2145,52 @@ inline GpuCrossEpochAction gpu_cross_epoch_action(
   if (other_valid_cross)
     return GpuCrossEpochAction::SubtractValid;
   return GpuCrossEpochAction::None;
+}
+
+// --- rt21b epoch (auditorias restantes) ----------------------
+// (a) Materialize escreve VRAM: valid do OUTRO epoch sobre as
+// paginas mergeadas vira stale igual a escrita CPU/xfer --
+// subtrai (dirty do outro sobrevive; ordem de merge e do
+// materialize_partial_ordered/materialize_all).
+inline bool gpu_materialize_subtract_other(int epochs,
+                                           bool other_key_valid,
+                                           size_t written_pages) {
+  return epochs > 1 && other_key_valid && written_pages > 0;
+}
+// Paginas a subtrair: valid do outro MENOS o dirty dele --
+// valid n dirty e conteudo RT mais novo que o merge (seed
+// pulando esta certo); subtrair ali faria o proximo seed
+// copiar VRAM sobre dirty nao-mergeado e perder o desenho.
+inline std::vector<uint32_t> gpu_materialize_subtract_pages(
+    const std::vector<uint32_t>& written,
+    const std::vector<uint32_t>& other_dirty_pages) {
+  std::vector<uint32_t> out;
+  for (uint32_t pg : written) {
+    bool dirty = false;
+    for (uint32_t d : other_dirty_pages)
+      dirty = dirty || d == pg;
+    if (!dirty) out.push_back(pg);
+  }
+  return out;
+}
+// (b) Seed so dispensa com cobertura EXATA do RUN: full-cover
+// e do plano inteiro; run parcial (seg-state cortou o quad)
+// tem gap dentro do bbox e merge devolveria lixo do RT sem
+// seed. Sprite quad cobre o proprio bbox em qualquer run;
+// run colapsado p/ regiao envolvente nunca dispensa.
+inline bool gpu_run_seed_exempt(bool full_cover_plan,
+                                bool sprite_quads,
+                                bool run_is_whole_plan,
+                                bool run_collapsed) {
+  return !run_collapsed &&
+         ((full_cover_plan && run_is_whole_plan) ||
+          sprite_quads);
+}
+// (c) Batch que nao adicionou segmento (runs fora do scissor)
+// nao suja seq/dirty nem conta como aceito: dirty fantasma
+// forcava materialize/direct-fresh sem escrita nenhuma.
+inline bool gpu_batch_marks_dirty(size_t segs_added) {
+  return segs_added > 0;
 }
 
 // rt15: quantizacao Z24 do merge sem lround por pixel

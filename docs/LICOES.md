@@ -2119,3 +2119,39 @@ fazia isso; contador prova), sticky congela ate 12
 presents se direct morrer, seed nopromote re-semeia gap
 a cada direct (custo no gap_px), suspeito legitimo
 (cena escura/esparsa) nunca cacheia (recomputa scanout).
+
+rt21b (24/12/2026, auditorias restantes sobre befb846, NAO
+entregue): atlas prev cap32<WS38 -> cap64 + protecao por
+area (protect_trimmed: pend sempre, prev mais-novo-primeiro
+ate budget 3/4 do atlas, corte contado) + retry any-rank
+budget4 ainda protegido antes do desprotegido (transacional,
+rollback total; contadores rt21b prot_trim/anyrank/anyrank_ok,
+gate retry_unprotected segue ~0). Epoch: materialize (full e
+parcial) subtrai valid do OUTRO epoch nas paginas mergeadas,
+menos o dirty dele (valid n dirty = conteudo RT mais novo;
+subtrair ali faria seed copiar VRAM sobre dirty nao-mergeado);
+seed so dispensa com cobertura exata do RUN (full-cover do
+plano cortado por seg-state semeia; sprite cobre o bbox;
+colapsado nunca dispensa); batch sem segmento (runs fora do
+scissor) nao suja seq/dirty nem conta aceito e tira a textura
+do pend sem uso. Contadores rt21b=prot_trim/anyrank/
+anyrank_ok/mat_sub/mat_sub_px/empty_batch/seed_run no
+GS-GPU-SINK. HUD/fallback/watchdog intocados. Provas:
+test_rt21b_pure (cap64 WS38, area/trim, any-rank x rank0
+rollback, mat-sub paginas, seed-run tabela, batch vazio),
+sink_plan -O1 rc0, ASan+UBSan rc0, classifier/gif rc0,
+golden D1195719. Build: sync ur_novo 3 arquivos diff vazio,
+threaded -O3 + sink -O2 em build/switch (NUNCA
+switch-gsnull), ar 74, relink libdeko3d nao-debug, elf2nro
+--nacp, gate strings v30.1=2 GS-GPU=20 rt21=3 rt21b=1 v13=0.
+NRO entrega-jogo/urban-gpu-rt21b.nro sha256
+30a387972a3d50561c18e8f88f3c86d7929534fc25ae09a0382ec24a8c246ec5
+(90816568 B), NAO entregue ao Joao. Eden nao rodado.
+Gate proximo log: boot v30.1+sink ON, flicker zero,
+direct>=78%, rt21b anyrank_ok>0 com retry_unprot~0,
+prot_trim sem explodir, mat_sub contando, HUD100%, zero
+artefato, tela manda. Riscos: cap64+area pode proteger
+textura velha grande e cortar quente pequena (trim conta);
+any-rank evicta ate 4 frios isolados (rollback se falhar);
+mat-sub forca re-seed do outro (custo seed_kb); seed-run
+semeia gaps de run parcial (custo pequeno, correcao).

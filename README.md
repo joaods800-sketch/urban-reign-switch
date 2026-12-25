@@ -10,7 +10,18 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt21 NAO entregue; rt20d pisca persiste)
+## Estado em 24/12/2026 (snapshot rt21b NAO entregue; rt20d pisca persiste)
+
+- **rt21b (snapshot d96f516 local, NAO entregue)**:
+  auditorias restantes -- atlas prev cap32<WS38 vira cap64
+  com protecao por area (pend sempre, prev mais-novo ate
+  3/4 do atlas) e retry any-rank budget4 protegido antes
+  do desprotegido; epoch: materialize subtrai valid do
+  outro (menos o dirty dele), seed so com cobertura exata
+  do run, batch vazio nao suja seq/dirty. Contadores rt21b
+  no log. Host/ASan rc0, golden D1195719. NRO sha256
+  30a38797 (90.816.568 B) fora do repo, gate
+  v30.1/GS-GPU/rt21b. HUD/fallback/watchdog intocados.
 
 - **rt21 (snapshot befb846 local, NAO entregue)**: auditoria
   direct/fallback, 5 furos -- direct sem gate de fase,

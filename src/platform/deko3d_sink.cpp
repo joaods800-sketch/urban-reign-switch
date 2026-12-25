@@ -944,7 +944,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt17_us=%llu/%llu/%llu/%llu/%llu rt17_n=%llu/%llu "
       "rt17_small=%llu/%llu/%llu/%llu rt17_img=%llu/%llu "
       "rt18=%llu/%llu/%llu/%llu "
-      "rt19=%llu/%llu/%llu/%llu/%llu rt21=%llu/%llu/%llu",
+      "rt19=%llu/%llu/%llu/%llu/%llu rt21=%llu/%llu/%llu "
+      "rt21b=%llu/%llu/%llu/%llu/%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1133,7 +1134,14 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt19_cross_sub_px,
       (unsigned long long)s.rt21_seed_nopromote,
       (unsigned long long)s.rt21_seed_gap_px,
-      (unsigned long long)s.rt21_seed_fallback);
+      (unsigned long long)s.rt21_seed_fallback,
+      (unsigned long long)s.rt21b_prot_trim,
+      (unsigned long long)s.rt21b_retry_anyrank,
+      (unsigned long long)s.rt21b_retry_anyrank_ok,
+      (unsigned long long)s.rt21b_mat_sub,
+      (unsigned long long)s.rt21b_mat_sub_px,
+      (unsigned long long)s.rt21b_empty_batch,
+      (unsigned long long)s.rt21b_seed_run);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1706,20 +1714,40 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       // (revisao rt15); acima do budget, flush preserva mais.
       // rt19 furo 2: 1a chamada protege pend u prev (frame-set
       // acumulado), nao so o pend -- alloc single nao mata
-      // textura quente do frame.
+      // textura quente do frame. rt21b: protecao limitada por
+      // area (cap64 > WS38, budget 3/4 atlas, pend sempre).
+      uint64_t prot_trim = 0;
       slot = atlas.alloc_evict_multi(
           tkey, plan.texture.upload_w(), plan.texture.upload_h(),
-          gpu_tex_protect_union(pend_texes, prev_texes), 4);
+          atlas.protect_trimmed(pend_texes, prev_texes,
+                                kGpuTexProtectAreaPx,
+                                &prot_trim),
+          4);
+      stats.rt21b_prot_trim += prot_trim;
       if (!slot) {
         if (!pend_segs.empty() && !flush_aggregate())
           return GpuSinkRefusal::Dead;
         ++stats.rt15_flush_retry;
         // rt18: retry protege o present corrente (prev) com
-        // budget/rank0; sem protecao so como ultimo recurso.
+        // budget/rank0; rt21b: depois any-rank budget4 ainda
+        // protegido (transacional); sem protecao so por ultimo.
+        const std::vector<uint64_t> prot_prev =
+            atlas.protect_trimmed({}, prev_texes,
+                                  kGpuTexProtectAreaPx,
+                                  &prot_trim);
+        stats.rt21b_prot_trim += prot_trim;
         slot = atlas.alloc_evict_multi(tkey,
                                        plan.texture.upload_w(),
                                        plan.texture.upload_h(),
-                                       prev_texes, 4);
+                                       prot_prev, 4);
+        if (!slot) {
+          ++stats.rt21b_retry_anyrank;
+          slot = atlas.alloc_evict_multi(tkey,
+                                         plan.texture.upload_w(),
+                                         plan.texture.upload_h(),
+                                         prot_prev, 4, true);
+          if (slot) ++stats.rt21b_retry_anyrank_ok;
+        }
         if (!slot) {
           ++stats.rt19_retry_unprotected;  // gate: ~0
           slot = atlas.alloc_evict_multi(tkey,
@@ -1799,6 +1827,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     g.tex_tfx = t.tex0.tfx; g.tex_tcc = t.tex0.tcc;
     return g;
   };
+  size_t segs_added = 0;  // rt21b: batch vazio nao suja dirty
   for (size_t i0 = 0; i0 < plan.tris.size();) {
     const GpuSegState g = plan_seg(i0);
     const uint32_t afail =
@@ -1898,18 +1927,23 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     if (seed_z && !draw_abe && !g.atest && plan.fbmsk == 0 &&
         (full_cover || plan.sprite_quads))
       ++stats.rt11_seed_ztest;
+    // rt21b: dispensa de seed so com cobertura exata do RUN
+    // (full-cover do plano cortado por seg-state tem gap no
+    // bbox; merge sem seed devolveria lixo do RT no gap).
+    const bool run_exact = gpu_run_seed_exempt(
+        full_cover, plan.sprite_quads,
+        i0 == 0 && i1 == plan.tris.size(), run_collapsed);
+    if ((full_cover || plan.sprite_quads) && !run_exact &&
+        pass == 0)
+      ++stats.rt21b_seed_run;
     seg.seed_color = draw_abe || g.atest || plan.fbmsk != 0 ||
-                     seed_z || run_collapsed ||
-                     (!full_cover && !plan.sprite_quads);
+                     seed_z || run_collapsed || !run_exact;
     seg.seed_depth = (seg.use_z &&
                       ((g.ztest && g.zfunc != 1u) || g.atest ||
-                       run_collapsed ||
-                       (!full_cover && !plan.sprite_quads))) ||
-                     (g.zwrite && (run_collapsed ||
-                      (!full_cover && !plan.sprite_quads)));
-    seg.depth_ensured = seg.seed_depth ||
-        (g.zwrite && !run_collapsed &&
-         (full_cover || plan.sprite_quads));
+                       run_collapsed || !run_exact)) ||
+                     (g.zwrite && (run_collapsed || !run_exact));
+    seg.depth_ensured =
+        seg.seed_depth || (g.zwrite && run_exact);
     seg.blend = draw_abe ? gpu_blend_state(g.alpha_reg)
                          : GpuBlendState{};
     seg.dual = draw_abe &&
@@ -1961,9 +1995,28 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     params.spr_org[2] = g.spr_exact ? 1 : 0; params.spr_org[3] = 0;
     seg.params = params;
     pend_segs.push_back(std::move(seg));
+    ++segs_added;
     }  // pass
     pend_tris += i1 - i0;
     i0 = i1;
+  }
+  // rt21b: nenhum segmento entrou (runs fora do scissor):
+  // nao suja seq/dirty nem conta aceito; textura do plano sai
+  // do pend se nenhum segmento pendente a usa (sem upload a
+  // toa nem prev fantasma no flush).
+  if (!gpu_batch_marks_dirty(segs_added)) {
+    ++stats.rt21b_empty_batch;
+    if (tkey != 0) {
+      bool used = false;
+      for (const Seg& sg : pend_segs)
+        used = used || sg.tex_key == tkey;
+      if (!used)
+        pend_texes.erase(
+            std::remove(pend_texes.begin(), pend_texes.end(),
+                        tkey),
+            pend_texes.end());
+    }
+    return GpuSinkRefusal::None;
   }
   dirty_seq_[active_] = ++draw_seq_;  // rt11b: ultima escrita
   last_draw_seq_[active_] = draw_seq_;  // rt12b: nao zera no mat
@@ -2590,6 +2643,34 @@ bool Deko3dSink::Impl::materialize_slot(
     written.erase(std::unique(written.begin(), written.end()),
                   written.end());
     note_write_pages(written);
+    // rt21b: merge escreveu VRAM -- valid do OUTRO epoch sobre
+    // essas paginas vira stale (seed seguinte pularia a
+    // reposicao e pixel pre-merge voltaria). Subtrai so o
+    // valid; dirty do outro e ordem de merge nao mudam.
+    // Vale tambem no parcial (merge parcial escreve igual).
+    if (epochs_ > 1) {
+      GpuResidentState& ort = rt_[1 - slot_i];
+      if (gpu_materialize_subtract_other(epochs_, ort.key_valid,
+                                         written.size())) {
+        // Valid n dirty do outro e o conteudo mais novo: fora
+        // do subtract (ver gpu_materialize_subtract_pages).
+        const std::vector<uint32_t> sub_pages =
+            gpu_materialize_subtract_pages(
+                written, epoch_dirty_pages(1 - slot_i));
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        for (uint32_t pg : sub_pages) {
+          if (!ranges.empty() && ranges.back().second == pg)
+            ++ranges.back().second;
+          else
+            ranges.push_back({pg, pg + 1u});
+        }
+        const int64_t sub_px = ort.subtract_write_pages(ranges);
+        if (sub_px > 0) {
+          ++stats.rt21b_mat_sub;
+          stats.rt21b_mat_sub_px += uint64_t(sub_px);
+        }
+      }
+    }
   }
   if (partial) {
     // Dirty restante segue residente; unioes de telemetria

@@ -198,6 +198,14 @@ struct Deko3dSinkStats {
   // a valid (gap px acumulado) e fallback de epoch oco.
   uint64_t rt21_seed_nopromote = 0, rt21_seed_gap_px = 0;
   uint64_t rt21_seed_fallback = 0;
+  // rt21b: protecao atlas cortada por area, retry any-rank
+  // (tentativas/ok) antes do desprotegido, materialize
+  // subtraindo valid do outro epoch (n/px), batch vazio sem
+  // dirty, seed forcado por run sem cobertura exata.
+  uint64_t rt21b_prot_trim = 0, rt21b_retry_anyrank = 0;
+  uint64_t rt21b_retry_anyrank_ok = 0, rt21b_mat_sub = 0;
+  uint64_t rt21b_mat_sub_px = 0, rt21b_empty_batch = 0;
+  uint64_t rt21b_seed_run = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
