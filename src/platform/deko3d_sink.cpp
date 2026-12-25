@@ -189,6 +189,8 @@ struct Deko3dSink::Impl {
   // pend u prev; retry idem; sem protecao so ultimo recurso
   // contado (rt19_retry_unprotected).
   std::vector<uint64_t> prev_texes;
+  // rt21c: churn do atlas (reupload sem invalidacao).
+  GpuTexUploadTracker tex_upload_tracker;
   // rt14: protecao de evict = SO pend_texes. A protecao dos 3
   // flushes recentes (rt11) protegia o working set inteiro
   // (43 chaves > 38 uploads/present no ssnl): alloc_evict
@@ -263,6 +265,7 @@ struct Deko3dSink::Impl {
     return true;
   }
   void tex_cache_clear() {
+    tex_upload_tracker.clear();  // rt21c: conteudo novo != churn
     prev_texes.clear();  // rt19: atlas reseta junto
     stats.rt19_prev_texes = 0;
     tex_cache.clear();
@@ -945,7 +948,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt17_small=%llu/%llu/%llu/%llu rt17_img=%llu/%llu "
       "rt18=%llu/%llu/%llu/%llu "
       "rt19=%llu/%llu/%llu/%llu/%llu rt21=%llu/%llu/%llu "
-      "rt21b=%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+      "rt21b=%llu/%llu/%llu/%llu/%llu/%llu/%llu "
+      "rt21c=%llu/%llu/%llu/%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1141,7 +1145,13 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt21b_mat_sub,
       (unsigned long long)s.rt21b_mat_sub_px,
       (unsigned long long)s.rt21b_empty_batch,
-      (unsigned long long)s.rt21b_seed_run);
+      (unsigned long long)s.rt21b_seed_run,
+      (unsigned long long)s.rt21c_alloc_fail,
+      (unsigned long long)s.rt21c_retry_fail,
+      (unsigned long long)s.rt21c_reupload,
+      (unsigned long long)s.rt21c_reupload_kb,
+      (unsigned long long)s.rt21c_tracker_resets,
+      (unsigned long long)s.rt21c_prev_max);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -1714,39 +1724,27 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       // (revisao rt15); acima do budget, flush preserva mais.
       // rt19 furo 2: 1a chamada protege pend u prev (frame-set
       // acumulado), nao so o pend -- alloc single nao mata
-      // textura quente do frame. rt21b: protecao limitada por
-      // area (cap64 > WS38, budget 3/4 atlas, pend sempre).
-      uint64_t prot_trim = 0;
+      // textura quente do frame.
+      // rt21c isolamento (GPT, log 02ba): cap64/area/any-rank
+      // da rt21b revertidos; volta uniao pend+prev (cap32) e
+      // retry prev budget4 rank0, como pre-rt21b. Epoch
+      // mat-sub/seed-run/batch-vazio ficam.
       slot = atlas.alloc_evict_multi(
           tkey, plan.texture.upload_w(), plan.texture.upload_h(),
-          atlas.protect_trimmed(pend_texes, prev_texes,
-                                kGpuTexProtectAreaPx,
-                                &prot_trim),
-          4);
-      stats.rt21b_prot_trim += prot_trim;
+          gpu_tex_protect_union(pend_texes, prev_texes), 4);
       if (!slot) {
+        ++stats.rt21c_alloc_fail;
         if (!pend_segs.empty() && !flush_aggregate())
           return GpuSinkRefusal::Dead;
         ++stats.rt15_flush_retry;
         // rt18: retry protege o present corrente (prev) com
-        // budget/rank0; rt21b: depois any-rank budget4 ainda
-        // protegido (transacional); sem protecao so por ultimo.
-        const std::vector<uint64_t> prot_prev =
-            atlas.protect_trimmed({}, prev_texes,
-                                  kGpuTexProtectAreaPx,
-                                  &prot_trim);
-        stats.rt21b_prot_trim += prot_trim;
+        // budget/rank0; sem protecao so como ultimo recurso.
         slot = atlas.alloc_evict_multi(tkey,
                                        plan.texture.upload_w(),
                                        plan.texture.upload_h(),
-                                       prot_prev, 4);
+                                       prev_texes, 4);
         if (!slot) {
-          ++stats.rt21b_retry_anyrank;
-          slot = atlas.alloc_evict_multi(tkey,
-                                         plan.texture.upload_w(),
-                                         plan.texture.upload_h(),
-                                         prot_prev, 4, true);
-          if (slot) ++stats.rt21b_retry_anyrank_ok;
+          ++stats.rt21c_retry_fail;
         }
         if (!slot) {
           ++stats.rt19_retry_unprotected;  // gate: ~0
@@ -2217,6 +2215,13 @@ bool Deko3dSink::Impl::flush_aggregate() {
     stats.rt15_tex_copy_us += us_since(t_texcopy);
     stats.tex_upload_bytes += e->pixels.size() * sizeof(uint32_t);
     ++stats.tex_uploads;
+    // rt21c: reupload da mesma chave sem invalidacao = churn.
+    if (tex_upload_tracker.note_upload(k, e->pixels.size())) {
+      ++stats.rt21c_reupload;
+      stats.rt21c_reupload_kb +=
+          e->pixels.size() * sizeof(uint32_t) / 1024;
+    }
+    stats.rt21c_tracker_resets = tex_upload_tracker.resets;
     tex_ups.push_back(TexUp{sl, tex_off, e->w, e->h});
     tex_off += uint32_t(e->pixels.size());
   }
@@ -2449,6 +2454,8 @@ bool Deko3dSink::Impl::flush_aggregate() {
   pend_tris = 0;
   gpu_tex_protect_accumulate(prev_texes, pend_texes);
   stats.rt19_prev_texes = prev_texes.size();
+  stats.rt21c_prev_max =
+      std::max<uint64_t>(stats.rt21c_prev_max, prev_texes.size());
   pend_texes.clear();
   return true;
 }

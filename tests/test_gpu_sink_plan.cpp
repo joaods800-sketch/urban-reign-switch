@@ -2595,79 +2595,37 @@ static void test_rt21_pure() {
 }
 
 static void test_rt21b_pure() {
-  // Atlas cap64: WS38 inteiro cabe no prev (cap32 cortava
-  // quente); acima de 64 sai o mais velho (FIFO).
-  CHECK(kGpuTexProtectCap == 64);
+  // rt21c isolamento: cap32 de volta (cap64 revertido);
+  // WS38 acumula so os 32 mais novos (FIFO).
+  CHECK(kGpuTexProtectCap == 32);
   {
     std::vector<uint64_t> prev, frame;
     for (uint64_t k = 1; k <= 38; ++k) frame.push_back(k);
     gpu_tex_protect_accumulate(prev, frame);
-    CHECK(prev.size() == 38);
-    for (uint64_t k = 39; k <= 70; ++k)
-      gpu_tex_protect_accumulate(prev, {k});
-    CHECK(prev.size() == 64 && prev.front() == 7 &&
-          prev.back() == 70);
+    CHECK(prev.size() == 32 && prev.front() == 7 &&
+          prev.back() == 38);
+    // Uniao pend+prev sem corte por area (pre-rt21b).
+    const auto prot = gpu_tex_protect_union({100, 7}, prev);
+    CHECK(prot.size() == 33);
+    CHECK(gpu_tex_protect_contains(prot, 100));
+    CHECK(gpu_tex_protect_contains(prot, 38));
   }
-  // Protecao por area: pend sempre; prev do mais novo ate o
-  // budget; cortado conta. Atlas 256 cheio 4x128x128.
+  // Retry rank0-only (any-rank revertido): nenhum slot
+  // sozinho cabe 256x128 sem matar o protegido; budget4
+  // falha com rollback total e o protegido sobrevive.
   {
     GpuTexAtlasT<256, 256> at;
-    CHECK(at.alloc(11, 128, 128) && at.alloc(22, 128, 128) &&
-          at.alloc(33, 128, 128) && at.alloc(44, 128, 128));
-    uint64_t trim = 99;
-    const auto prot = at.protect_trimmed(
-        {44}, {11, 22, 33}, 2 * 128 * 128, &trim);
-    CHECK(trim == 2);
-    CHECK(gpu_tex_protect_contains(prot, 44));
-    CHECK(gpu_tex_protect_contains(prot, 33));  // mais novo
-    CHECK(!gpu_tex_protect_contains(prot, 11));
-    CHECK(!gpu_tex_protect_contains(prot, 22));
-    const auto all = at.protect_trimmed(
-        {44}, {11, 22, 33}, int64_t(256) * 256, &trim);
-    CHECK(trim == 0 && all.size() == 4);
-    // Pend acima do budget nao sai (bind ja gravado).
-    const auto pend_only = at.protect_trimmed(
-        {44}, {11}, 1, &trim);
-    CHECK(trim == 1 && pend_only.size() == 1 &&
-          pend_only[0] == 44);
-    // Chave nao residente custa 0 e fica.
-    const auto ghost = at.protect_trimmed({}, {999}, 0, &trim);
-    CHECK(trim == 0 && ghost.size() == 1);
-  }
-  // Retry any-rank budget4 protegido antes do desprotegido:
-  // nenhum slot sozinho cabe 256x128 sem matar o protegido;
-  // rank0-only falha com rollback, any-rank evicta os 2
-  // frios e o protegido sobrevive.
-  {
-    auto build = []() {
-      GpuTexAtlasT<256, 256> at;
-      CHECK(at.alloc(11, 256, 128));  // protegido quente
-      CHECK(at.alloc(22, 128, 128));  // frio
-      CHECK(at.alloc(33, 128, 128));  // frio
-      return at;
-    };
-    {
-      auto at = build();
-      CHECK(at.alloc_evict_multi(66, 256, 128, {11}, 4) ==
-            nullptr);
-      CHECK(at.find_peek(22) && at.find_peek(33));  // rollback
-      CHECK(at.evictions == 0);
-    }
-    {
-      auto at = build();
-      CHECK(at.alloc_evict_multi(66, 256, 128, {11}, 4,
-                                 true) != nullptr);
-      CHECK(at.find_peek(11) && at.find_peek(66));
-      CHECK(at.find_peek(22) == nullptr &&
-            at.find_peek(33) == nullptr);
-      CHECK(at.evictions == 2);
-    }
-    // Any-rank com budget curto demais: rollback total.
-    auto at = build();
-    CHECK(at.alloc_evict_multi(66, 256, 128, {11}, 1, true) ==
+    CHECK(at.alloc(11, 256, 128));  // protegido quente
+    CHECK(at.alloc(22, 128, 128));  // frio
+    CHECK(at.alloc(33, 128, 128));  // frio
+    CHECK(at.alloc_evict_multi(66, 256, 128, {11}, 4) ==
           nullptr);
-    CHECK(at.find_peek(22) && at.find_peek(33) &&
-          at.evictions == 0);
+    CHECK(at.find_peek(11) && at.find_peek(22) &&
+          at.find_peek(33));  // rollback
+    CHECK(at.evictions == 0);
+    // Sem protecao (ultimo recurso) cabe evictando os frios.
+    CHECK(at.alloc_evict_multi(66, 256, 128, {}) != nullptr);
+    CHECK(at.find_peek(66) != nullptr);
   }
   // Epoch (a): materialize subtrai valid do outro.
   {
@@ -2705,8 +2663,31 @@ static void test_rt21b_pure() {
   // Epoch (c): batch vazio nao suja seq/dirty.
   CHECK(!gpu_batch_marks_dirty(0));
   CHECK(gpu_batch_marks_dirty(1));
-  std::printf("rt21b_pure: cap64/area/any-rank/mat-sub/"
+  std::printf("rt21b_pure: cap32/rank0/mat-sub/"
               "seed-run/batch-vazio OK\n");
+}
+
+static void test_rt21c_pure() {
+  // Tracker de churn: 1a subida nao e reupload; mesma chave
+  // de novo sem clear e; clear (invalidacao) zera a memoria.
+  GpuTexUploadTracker tr;
+  CHECK(!tr.note_upload(11, 100));
+  CHECK(!tr.note_upload(22, 50));
+  CHECK(tr.note_upload(11, 100));
+  CHECK(tr.uploads == 3 && tr.reuploads == 1 &&
+        tr.reupload_px == 100);
+  tr.clear();
+  CHECK(!tr.note_upload(11, 100));
+  CHECK(tr.reuploads == 1);  // contador nao zera no clear
+  // Teto: estourar limpa e conta reset (subconta declarada).
+  GpuTexUploadTracker big;
+  for (uint64_t k = 1; k <= GpuTexUploadTracker::kCap; ++k)
+    big.note_upload(k, 1);
+  CHECK(big.resets == 0 && big.keys.size() ==
+        GpuTexUploadTracker::kCap);
+  CHECK(!big.note_upload(999999, 1));
+  CHECK(big.resets == 1 && big.keys.size() == 1);
+  std::printf("rt21c_pure: tracker churn/clear/teto OK\n");
 }
 
 int main() {
@@ -2751,6 +2732,7 @@ int main() {
   test_rt20c_pure();
   test_rt21_pure();
   test_rt21b_pure();
+  test_rt21c_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

@@ -206,6 +206,20 @@ struct Deko3dSinkStats {
   uint64_t rt21b_retry_anyrank_ok = 0, rt21b_mat_sub = 0;
   uint64_t rt21b_mat_sub_px = 0, rt21b_empty_batch = 0;
   uint64_t rt21b_seed_run = 0;
+  // rt21c isolamento atlas (GPT): politica pre-rt21b de volta
+  // (cap32/uniao/rank0); prot_trim/anyrank acima tem que ler
+  // ZERO no log (prova do isolamento). Contadores novos:
+  // alloc_fail = 1a alloc protegida falhou (foi p/ flush+
+  // retry); retry_fail = retry protegido falhou (caiu no
+  // desprotegido); reupload/reupload_kb = mesma chave subindo
+  // sem invalidacao no meio (churn); tracker_resets = teto
+  // do tracker estourou (subconta); prev_max = maior prev
+  // (gate <=32). Direct accept/refuse = direct=/fallback e
+  // skip_incomplete ja no log; evict = rt9_atlas_evict;
+  // upload = tex_up; seed_run/seed_kb ja no log.
+  uint64_t rt21c_alloc_fail = 0, rt21c_retry_fail = 0;
+  uint64_t rt21c_reupload = 0, rt21c_reupload_kb = 0;
+  uint64_t rt21c_tracker_resets = 0, rt21c_prev_max = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

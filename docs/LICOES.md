@@ -2155,3 +2155,41 @@ textura velha grande e cortar quente pequena (trim conta);
 any-rank evicta ate 4 frios isolados (rollback se falhar);
 mat-sub forca re-seed do outro (custo seed_kb); seed-run
 semeia gaps de run parcial (custo pequeno, correcao).
+
+rt21c (25/12/2026, isolamento atlas GPT sobre d96f516, log
+02ba pisca persiste direct10,4% anyrank_ok1/164
+retry_unprot163, NAO entregue): cap64+protect_trimmed area+
+any-rank da rt21b REVERTIDOS -- volta politica pre-rt21b
+(cap32, uniao pend+prev, retry prev budget4 rank0, depois
+desprotegido). Epoch mat-sub/seed-run/batch-vazio da rt21b
+FICAM (variavel isolada = politica do atlas). Instrumentacao
+rt21c=alloc_fail/retry_fail/reupload/reupload_kb/
+tracker_resets/prev_max no GS-GPU-SINK; reupload = mesma
+chave (content-hash) subindo sem invalidacao = churn
+evict/reset (tracker bounded 8192, clear na invalidacao);
+direct accept/refuse, evict, upload, seed_run/seed_kb ja no
+log. prot_trim/anyrank/anyrank_ok tem que ler ZERO e
+prev_max<=32 e retry_fail==retry_unprotected (prova do
+isolamento). HUD/fallback/watchdog intocados. Provas:
+test_rt21b_pure atualizado (cap32 FIFO/uniao/rank0 rollback/
+mat-sub/seed-run/batch-vazio) + test_rt21c_pure (tracker
+churn/clear/teto), sink_plan ASan+UBSan rc0, classifier/gif
+-O1 rc0, golden D1195719. Revisao separada LIBERA (reversao
+fiel a befb846, epoch intacto, ABI: stats +48B antes de
+ready/dead/bringup -- threaded+sink recompilados juntos).
+Build: devkitpro restaurado backup (restart VM), sync
+ur_novo 3 arquivos diff vazio, threaded -O3 + sink -O2 em
+build/switch (NUNCA switch-gsnull), ar 74, relink libdeko3d
+nao-debug (DEVKITPRO exportado), elf2nro --nacp, gate
+strings v30.1=2 GS-GPU=20 rt21b=1 rt21c=1 v13=0. NRO
+entrega-jogo/urban-gpu-rt21c.nro sha256
+502a77edf057154f7fbf0176e1bfd8f81643b45c88813bf9533d1e32809f18c7
+(90816568 B), NAO entregue ao Joao. Eden nao rodado.
+Gate proximo log (mesmo clock/cena, tela manda): boot
+v30.1+sink ON, flicker zero, direct>=78%, rt21b
+prot_trim/anyrank/anyrank_ok=0, prev_max<=32,
+alloc_fail/retry_fail/reupload caindo vs 02ba, mat_sub
+contando, HUD100%, zero artefato. Se pisca persistir com
+atlas pre-rt21b, causa nao e a politica nova -- olhar
+reupload/alloc_fail p/ decidir proxima variavel, sem
+empilhar otimizacao as cegas.
