@@ -12,11 +12,11 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 
 ## Estado em 24/12/2026 (snapshot rt20 NAO entregue; rt19 testada log 03b0 direct48% camadas somem)
 
-- **rt20 (snapshot cea0921 local, NAO entregue)**: direct
+- **rt20 (snapshot cea0921+rt20b local, NAO entregue)**: direct
   aceita epoch nao-ativo com valid (seed repoe gaps VRAM),
   held pos-direct vira guard stale + content_collapsed,
   prev cap 128->32, colapso run_subs forca seed, barrier
-  final direct sempre. NRO sha256 195687b1 fora do repo.
+  final direct sempre. NRO sha256 2226466e fora do repo.
 
 - **rt19 (snapshot d4c13a6 local, NAO entregue)**: Joao
   ainda ve textura piscando pos-rt18b; tres furos auditados

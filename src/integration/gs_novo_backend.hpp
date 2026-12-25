@@ -302,6 +302,10 @@ class GsNovoBackend final : public GSRasterBackend {
             // Cache continua invalidado; held stale nunca e
             // frame normal, so guard (held_guard_usable).
           }
+          // rt20 revisao: idade do guard avanca tambem em
+          // direct -- teto <=12 e tempo, nao usos; held de
+          // outra cena expira mesmo em era longa de direct.
+          if (!held_frame_.empty()) ++held_age_;
           if (choice.cand >= 0) ++stats_.direct_frame;
           stats_.last_presented_fbp = choice.fbp;
           stats_.last_presented_psm = choice.psm;
@@ -571,10 +575,11 @@ class GsNovoBackend final : public GSRasterBackend {
         { out = &held_frame_; ++held_age_; }
       // rt20: held stale pos-direct fora dos guards nao volta
       // como frame normal -- exibe o scanout novo.
-      else { out = &rgba; }
+      else { out = &rgba; ++held_age_; }  // guard envelhece
     } else if (disp_nz <= 32u && present_gate_.held_guard_usable() &&
+               held_age_ <= 12u &&
                held_frame_.size() == rgba.size() && held_w_ == w && held_h_ == h) {
-      out = &held_frame_;
+      out = &held_frame_; ++held_age_;  // rt20: teto+idade
       presented_fbp = 0u; presented_psm = sw::PSMCT32;
     }
     stats_.last_presented_fbp = presented_fbp;

@@ -2019,7 +2019,7 @@ restaurado backup; cmake regen invalidou 9921 objs --
 compile manual sink/threaded, gcc-ar 74, vu1 relink
 manual, elf2nro --nacp HOMEBREW. NRO
 entrega-jogo/urban-gpu-rt20.nro sha256
-195687b171e591418409a7ce95e4dfae0a9d04ef6b881456f056adabb24a96dd
+2226466e16014f05f5c981e6eba3fc22ab3b6eb70dfd06b97626a04d474e4bb3
 (73171000 B, menor que rt19 por relink/LTO -- conferir
 boot), NAO entregue. Eden nao rodado. Gate proximo log:
 direct>=78% (esperado ~100), cenario+HUD estaveis,

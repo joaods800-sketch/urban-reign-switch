@@ -1,0 +1,2028 @@
+# Lições do projeto cancelado (referência histórica, não base)
+
+Correção do Victor (19/12/2026): ele NÃO quer o jogo rodando da forma como
+roda agora. Projeto novo do zero DE VERDADE — nada de reaproveitar a
+arquitetura/renderização atual, nada de portar o card deko3d nem as duas
+cópias. O arquivo do velho é só referência histórica; o NRO rodável é só
+preservação, não base. Arquitetura nova decidida pelo Claude a partir da
+pesquisa dos ports; código novo escrito por ele.
+
+## O que falhou
+- **Duas cópias de VRAM** (mirror CPU × targets GPU, desde a v16.4):
+  artefatos em blocos nasceram aí. Versão antiga limpa a ~2 fps tinha uma
+  memória só; ao saltar pra ~5 fps com duas cópias, os blocos vieram e
+  nunca saíram, apesar de dezenas de builds (v16–v30.1).
+- **Sincronização como gargalo**: mais da metade do tempo era espera entre
+  as duas cópias. Dual mirror cortou fence mas explodiu re-upload 16× —
+  ganho líquido zero, "mesma coisa" na tela do Victor repetidas vezes.
+- **Fallback anti-blocos v30.1**: disparou 81 mil regiões e a tela não
+  mudou. Correção especulativa sem capturar o primeiro bloco não fecha.
+- **Relink parcial** (v30): mudar layout de struct sem recompilar todos os
+  TUs que incluem o header corrompeu heap e o jogo nem abriu.
+- **Eden não prova o card**: emulador aborta por limite do processo host
+  (bad_alloc relendo shaders), igual em v20.1/v28/v29.1. Só o Switch prova.
+- **Contador interno mente**: ritmo interno já superestimou quadros reais
+  ×1,48. Métrica é quadro novo exibido por segundo + sensação do Victor.
+- **Build sem prova** (v21): pior versão em muito tempo. Nunca entregar
+  sem prova; exceção só com o Victor mandando e sabendo do risco.
+
+## O que funcionou (conhecimento, não código pra copiar)
+- AOT do VU1 e FMAC em double com fallback exato: combate saiu de ~0,8
+  pra ~6 quadros reais/s (v18.3). VU interpretado em long double era parede.
+- Comando 1 clique = 1 clique (fila de bordas, v18.2), padrão PlayStation.
+- Instrumentação saudável é possível (observer 2,14%, mismatch zero) —
+  medir antes de corrigir; soak no host com ASan prova lógica, não GPU.
+- Pesquisa dos ports PS2 com IA: todos usam **uma autoridade só de imagem**;
+  nenhum otimiza cópia entre duas VRAMs. Port de Vita do DBZ roda luta a
+  ~45 fps em hardware abaixo do Switch: a parede era a camada gráfica.
+- Claude como maestro com arquivos/dados funciona; resumo colado sem diff
+  limita o veredito — sempre mandar arquivo de verdade.
+
+## ABI vtable — virtual novo só no fim (crash aca82fe0, 23/12/2026)
+Build aca82fe0 crashou no boot do Switch (bad_alloc 1,31s, present=1). Causa: c4e0e8a inseriu `RawGifAcceptsUnaligned()` no meio de `GSRasterBackend` (recomp `gs_backend.h`), deslocando RawGif/VSync/GsReset. Rebuild manual só da TU gs_threaded_backend: gs_frontend.o antigo chamava VSync e caía em RawGif com tamanho lixo; RawGif caía no slot novo e sumia. Correção: virtual movido pro fim da classe (slots antigos intactos) + recompilar TUs de backend/frontend que definem vtable/chamam os slots. Regra: rebuild parcial de 1 TU exige ABI compatível com objetos já compilados — virtual novo append-only, ou rebuild de todos os dependentes.
+
+## Rebuild parcial não basta — 48db28f1 morreu igual (23/12/2026)
+Build 48db28f1 (virtual já append-only, 6 TUs recompiladas) morreu no
+mesmo ponto do boot (log urban_2_6w2a: 1,15s, present=1, sem erro).
+Auditoria: 73 objetos stale vs gs_backend.h (39 runtime, 8 main,
+26 game/vu1/huge); nenhum compilado na janela do virtual no meio e
+slots append-only são compatíveis, mas layout de GSThreadedBackend
+mudou na pilha (present async inseriu membros antes de m_queueMutex)
+com TUs antigas acessando membros inline — rebuild de 6 TUs não
+fecha ABI. Correção: rebuild limpo serial das 116 TUs
+runtime+IOP+main (+3 pequenas) com headers atuais, backend -O3,
+archive+relink+elf2nro = candidato 29ad83e0. Restam stale só
+game/vu1/huge (26) vs gs_backend.h append-only; nm confirma 0
+referências a GSRasterBackend/GSThreadedBackend neles. Regra: mudou
+header de classe com layout/vtable, rebuild de TODOS os dependentes
+runtime/main — nunca só a TU editada. Eden sem memória (~1GB) não
+provou boot; prova é o Switch do Victor.
+
+## Missao 2 nao carrega (23/12/2026, frente B maestros)
+- pc 0x2fe560 nao e loop: e pos-jal sceCd... em sub_002FE2B8, maquina de
+  estados de 32 entradas em 0x6aad0 (stride 0x40), poll 0x2fe624.
+  byte1==1 ativo, byte2==1 DMA em voo: poll chama sceSifDmaStat
+  (syscall 0x76, entry+0x2c); v0>=0 = ocupado (retorna), v0<0 = done.
+  Start (byte2==0): monta descritor entry+0x1c (src/dest/size dos
+  objetos stream entry+4/+8 via vtable 0x18/0x1c), chama
+  sceSifSetDma (syscall 0x77, a1=1); retorno 0 => byte2 fica 0 e o
+  poll re-tenta o start p/ sempre (pc amostrado 0x2fe560).
+  Suspeita principal: SetDma retornando 0 (src-range/dest-not-iop/
+  size/copy-failed no stub). DmaStat do runtime retorna -1 (done),
+  semantica certa. Instrumentado: [SIFDMA] id/ra/desc/result/reason
+  (falha sempre, ok so ra 0x2fe000-0x2ff000, cap 64) + [CDREQ]
+  id/lbn/sectors/buf/ra/ok (cap 128, falha sempre) em
+  recomp Stubs/SIF.cpp+CD.cpp (arvore recomp suja pre-existente,
+  sem commit la). Nao forcado callback/timeout.
+
+## Missao 2 pos-DMA (23/12/2026, frente B, log p6ac 211s, candidato 3e0ffa77)
+- SetDma NAO falha: sifDma ok=19880 fail=0, ultimo ra=0x2fe594
+  (bnez apos jal sceSifSetDma 0x334220 em 0x2fe58c; sucesso grava
+  trid em entry+0x2c e byte2=1 em 0x2fe5fc). pc amostrado 0x2fe560
+  e o build do descritor (src&0x0fffffff->entry+0x1c, dest+0x20,
+  size+0x24), nao retry. Poll 0x2fe628: loop1 entry byte1==1&&
+  byte2==1 chama sceSifDmaStat(entry+0x2c) 0x334200; v0>=0 sai da
+  funcao, v0<0 (stub sempre -1) segue; loop2 byte0==1 chama start
+  0x2fe2b8, que consome conclusao (byte2==1: vtable+0x20, acc
+  entry+0x3c+=entry+0x10, byte2=0) ou inicia proximo chunk.
+- O jogo NAO estava parado desde 40s: heartbeat cd 134->173 e
+  dma/gif crescendo de 41s a ~197s (carga em gotejo, ~2 CD/8s),
+  congelando dma=561767/gif=45291 so aos ~197s, cd ainda +3 ate
+  176. CDREQ parou em id=128 = cap da instrumentacao, nao do jogo.
+- Threads: id4/id6 wait pc=0x333d88 = jr ra apos syscall 0x32
+  SleepThread (via 0x2dec98), NAO WaitSema (0x44). Quem acorda e
+  WakeupThread/iWakeupThread (0x33/-0x34). id5 roda loop 0x2e59b8
+  (40 entries stride 0x60 em 0x68d2a0, chama 0x2e57b0).
+- Elo suspeito: sceCdCallback era stub que descartava o callback
+  (retornava 0, nunca chamava). Leitura sincrona + sceCdSync=0
+  cobre polling, mas avanco so-por-callback nunca dispararia.
+  NAO chamado ainda (sem prova; sincrono reentraria no sceCdRead).
+- Instrumentacao nova (recomp sujo pre-existente, sem commit la;
+  syntax-check 5/5 OK c/ aarch64-none-elf-g++ do backup devkita64,
+  /opt/devkitpro ausente): CD.cpp ring ultimas 16 CDREQ+total/fail
+  no hang-diag, log a cada 512, [CDCB] registra func/ra do
+  sceCdCallback; SIF.cpp ring ultimos 8 SetDma + DmaStat
+  calls/trid/ra no hang-diag, amostra ok 1/4096; Sync.cpp
+  Signal/Wait/PollSema contadores+ultimo id/ra; Thread.cpp
+  Sleep/Wakeup/iWakeup contadores+ultimo/ra; ps2_runtime.cpp
+  hang-diag ganha cdReq/sema/thr + dump entries ativas 0x6aad0
+  (idx:b0b1b2 pend+0x10 tot+0x38 acc+0x3c trid+0x2c), hangLine
+  3072->8192. TUs p/ rebuild do coordenador: CD.cpp, SIF.cpp,
+  Sync.cpp, Thread.cpp, ps2_runtime.cpp (sem header novo = sem
+  stale de ABI). NRO nao rebuildado aqui (outro agente no mesmo
+  entrega-jogo/urban.nro).
+- Proximo log decide: cbRegs>0 com func!=0 => callback e o elo
+  (chamar apos leitura completa, fora do sceCdRead); entries com
+  byte2=1 preso => conclusao nao consumida (byte0!=1 no loop2);
+  wake parado com sleep crescendo => quem acorda morreu.
+
+## Missao 2 callback CD atras de flag (23/12/2026, sem ativar)
+- Suspeito confirmado na semantica: libcdvd chama o callback registrado
+  na conclusao de cada N-command com a razao no a0 (SCECdvdCallbackReason
+  ps2sdk: Read=1 ReadCDDA=2 GetToc=3 Seek=4 Standby=5 Stop=6 Pause=7
+  Break=8; lado IOP iop_cdvd.cpp ja fazia isso c/ 1/4, EE descartava).
+  sceCdCallback retorna o anterior e func=0 remove; stub EE retornava 0.
+- Correcao preparada SO em recomp Stubs/CD.cpp (arvore suja pre-existente,
+  sem commit la, 1 TU, nenhum header = sem stale de ABI), padrao OFF =
+  comportamento atual identico (nem retorno previous muda). Flag: arquivo
+  sdmc:/switch/urban-reign/cd_callback_on criado ANTES de abrir o jogo
+  (leitura unica cacheada; host PS2X_CD_CALLBACK_ON=1).
+- Com flag: dispatchCdCallback (CD.cpp:85) enfileira GuestInvocation
+  (kind RpcCallback reusado, tag 0xCDCB0000|reason) via queueInvocation —
+  mesmo padrao MPEG/SIF: roda no checkpoint do scheduler como invocation
+  (sp de invocation, ra=0), nunca reentrante dentro do sceCdRead; pending
+  so dispara sem invocation ativa, entao callback que le de novo serializa.
+  Chamadas: Read/ReadChain ok=1, GetToc=3, Seek=4, Standby=5, Stop=6,
+  Pause=7, Break=8. Falha de leitura NAO chama (espelha IOP). func sem
+  funcao recompilada = recusa logada. sceCdInit limpa registro (so flag).
+  Log [CDCB] registro c/ prev/flag, call c/ reason/calls (cap 32+1/512),
+  sceCdInitEeCB loga prio/stack/size; hang-diag ganha cbCalls/cbOn.
+- Syntax-check OK: aarch64-none-elf-g++ do backup devkita64 (/opt sumiu
+  em restart; flags compile_commands build/switch) + g++ host (linux).
+  NRO NAO rebuildado, entrega-jogo/urban.nro intocado (b24a27fb).
+- Ativar so com prova do log do Victor (candidato b24a27fb): [CDCB]
+  sceCdCallback func!=0 (cbRegs>0 no hang-diag) + carga congelando com
+  CDREQ ok=1 = avanco so-por-callback provado -> rebuild 1 TU + flag.
+  cbRegs=0 mata o suspeito; func=0 e remocao, nao registro.
+
+## Missao 2 outros elos: sceCdStatus=Read eterno + auditoria (23/12/2026)
+- NOVO suspeito forte: sceCdStatus EE retornava 6 p/ sempre apos init.
+  6=SCECdStatRead, 0x0A=SCECdStatPause (ps2sdk libcdvd-common.h); lado
+  IOP ja retorna Pause (kCdvdStatusPause). Leitura e sincrona, entao ao
+  retornar o drive nunca esta lendo: quem espera sair de Read gira p/
+  sempre. Correcao na mesma TU CD.cpp:869 atras de flag SEPARADA
+  sdmc:/switch/urban-reign/cd_status_pause_on (host
+  PS2X_CD_STATUS_PAUSE_ON=1), OFF=6 identico; log [CDCB] sceCdStatus
+  calls/ra/ret (1a + 1/4096) e stCalls/stPause no hang-diag provam poll.
+  Flag separada p/ atribuir efeito a um elo de cada vez: testar callback
+  e status em rodadas distintas, nao os dois juntos de primeira.
+- Elos auditados e OK (nao mexer): sceCdSync/SyncS=0 concluido (correto
+  c/ leitura sincrona; contador+ra novos no hang-diag), sceCdDiskReady/
+  NcmdDiskReady=2=SCECdComplete (igual IOP), sceSifDmaStat=-1 done e
+  SetDma ok fail=0 ja provado, Sleep/Wakeup/iWakeup c/ wakeupCount e
+  retorno tid (EeScheduler sleepCurrent/wakeupThread + Thread.cpp),
+  sceCdGetError limpa em registerCdFile ok e sceCdInit.
+- Elos menores anotados, sem correcao: sceCdDelayThread retorna 0 sem
+  atrasar (busy-loop, nao trava), sceCdChangeThreadPriority=1 sem efeito,
+  sceCdInitEeCB nao cria thread (invocation cumpre; log novo mostra uso),
+  falha de sceCdRead nao dispara callback (espelha IOP; se log mostrar
+  CDREQ ok=0 no congelamento, reavaliar), sem sceCdStCb/stream callback.
+- Leitura do proximo log: cbRegs>0 func!=0 -> flag callback; stCalls
+  crescendo c/ ret=6 no congelamento -> flag status; syncCalls crescendo
+  -> poll de sync nao e o elo (retorna done); wake parado c/ sleep
+  crescendo e cbRegs=0/stCalls=0 -> quem acorda morreu fora do CD.
+
+## Candidato proximo a23a3f6e (23/12/2026, NAO entregue; Victor testa b24a27fb)
+- NRO entrega-jogo/urban-proximo.nro sha256
+  a23a3f6e0261afdddd613c5eee716c3b1f5e1508b8093961f478024b29630709
+  (90669112 B) sobre HEAD ce255a2; entrega-jogo/urban.nro intocado
+  b24a27fb114559b5740959510f57a929d048d661f1224cb54eef9cb3ed0db612.
+- Entrou: 5 cortes GS (33bac45 tri generico span analitico, 403a364
+  blend SWAR, 27778eb fill_triangle span analitico, 5ddda39 sprite
+  direto chunk por coluna, ce255a2 setup vertice ST Q=1.0) via sync
+  headers gs_core/pixel_pipe/raster p/ copias ur_novo do recomp +
+  CD.cpp missao2 (f5fde12 callback + 66be211 status) com flags
+  cd_callback_on/cd_status_pause_on OFF por padrao (arquivo em
+  sdmc:/switch/urban-reign/; strings presentes no ELF novo, ausentes
+  no b24a27fb). Sem mudanca de layout/vtable nos headers (grep diff:
+  nenhum virtual/class/struct novo); unica TU que inclui o nucleo e
+  gs_threaded_backend.
+- Build: devkitPro restaurado do backup devkita64 p/ /opt/devkitpro;
+  CD.cpp flags exatas compile_commands build/switch rc0;
+  gs_threaded_backend -O3 (+include ur_novo) rc0 120s, 1 TU por vez,
+  sem ninja; ar qc+ranlib libps2_runtime.a (74 objetos lista
+  build.ninja); relink manual comando build.ninja p/
+  bin/urban-proximo.elf rc0; elf2nro --nacp bin/urban.nacp rc0,
+  header HOMEBREW. HUD intocado.
+- Testes host frescos -O1 (g++ -std=c++17 -ffp-contract=off): build+run
+  rc0 em test_gif, test_primitives (crc=3430257c), test_band_pool,
+  test_xfer, test_scanout_stats, test_pixel_pipe, test_raster.
+
+## Marco: missao 2 carregou + present p50 33ms (23/12/2026, Victor)
+- Build a23a3f6e (entrega-jogo/urban-proximo.nro, sha256
+  a23a3f6e0261afdddd613c5eee716c3b1f5e1508b8093961f478024b29630709)
+  testada por Victor no Switch: missao 2 CARREGOU e fluidez boa;
+  foco dele agora e FPS ("bora atacar").
+- Log urban__3__0_3vng.log (23/12/2026): present_int p50=33ms,
+  p95=75ms; p50 so por janelas leves (menus/loading tfeed
+  12-25ms/present). Combate t=37-160s: tfeed 48-69ms/present
+  (ttri 27-39, tspr 18-25, timg 2-3), vsync 15-18/s, fila
+  gs_q27=8/8 frequente, gsw 95-101%, clocks max 1785/1600/768.
+- GS-FINE combate/present: tri_bbox 1,35-2,39M, cov 409-723k,
+  zrej 104-233k, shaded 305-490k, blend 102-214k, spr_try
+  ~1,05-1,35M, spr_written 518-989k, tri_setup 7,5-9,3k
+  prims/present, pal_rebuilds 118-179/present, xfer_px
+  533-752k, const_fill 208-275k disparando. p95=75ms = janelas
+  de combate; proximo ataque e pilha de cortes provados em host
+  antes de UMA build nova (ordem Victor 23/12/2026). HUD
+  aprovado 100% por Victor: intocado.
+
+## Pilha p95 + candidato urban-p95 8c581d97 (23/12/2026, NAO entregue)
+- Ordem Victor: tudo que der resultado antes de UMA build; gate
+  p95<=33 sem regressao HUD (meta, nao promessa). Bench host de
+  combate (tri IIP pal_raw MODULATE 6500 prims cov383k shaded273k
+  blend109k; sprite spr_try1,34M const_fill258k; xfer 640k px;
+  pal 3200 flat 160 cores), CRC VRAM identico em todos os cortes.
+- Cortes provados, commit separado cada: 0d5885f paleta modulada
+  8->64 slots (log 3vng rebuilds 118-179/present; bench sprite
+  rebuild 700->24, -1,9ms); 134da01 MODULATE SIMD NEON/SSE2
+  (tfx=0 100% bbox; tri -5,3%, rebuild paleta -42%); 3f26ad3
+  blend SIMD lanes s32 NEON/SSE4.1, SWAR fallback (tri -4,4%,
+  sprite -7%). Equivalencia: test_pal_slots 8 vs 64 VRAM
+  identica; test_modulate_simd exaustivo 256x256; test_blend_swar
+  todas eqs x colclamp/pabe vs escalar. Testes host frescos -O1
+  rc0: test_gif (golden D1195719), primitives crc=3430257c,
+  band_pool, xfer, scanout_stats, pixel_pipe, raster.
+- Filme/cutscene (Victor: engasgadas): log 3vng native decode
+  OFF(mismatch) apos compared=2001 served=5308 fallback=3562 --
+  mismatch no 1o spot-check desligava o nativo pro resto do filme.
+  Correcao no recomp ps2_ipu_native.cpp (sem commit la, arvore
+  suja pre-existente): mismatch volta p/ COMPARE (SERVE so apos
+  2000 compares limpos consecutivos, saida emulada exata no
+  COMPARE); desliga de vez so apos 8 mismatches. Se desalinhamento
+  permanente, pior caso = comportamento antigo. Ganho depende do
+  mismatch ser transiente -- proximo log movie-census decide
+  (served voltando a crescer = recuperou).
+- Adiados com motivo (Gemini x GPT conferidos com dado):
+  dedup draws ampliado -- dedup_px=0 no combate, sem contador de
+  oportunidade e chute (GPT); tile/HZ min/max Z -- risco
+  bordas/special preto/HUD, invalidacao em todo write, sem prova
+  host; cache display list estatica -- sem contador de repeticao;
+  present async/GPU blit -- espera nao domina (gsw 95-101% raster);
+  mais workers/bandas menores -- bench host limiar tri 3072->256
+  piorou (claim/contencao), limiares Switch mantidos; col int32 e
+  micro setup/feed -- A/B host dentro do ruido, revertidos;
+  const_fill ja e memset bandado (volume != custo).
+- Build unica: headers gs_core/pixel_pipe sincronizados ur_novo
+  (unica TU que inclui = gs_threaded_backend, conferido grep);
+  gs_threaded_backend -O3 rc0 + ps2_ipu_native flags
+  compile_commands rc0; ar fresco 73 objs + ranlib (sem ninja),
+  relink manual build.ninja DEVKITPRO=/opt/devkitpro (restaurado
+  do backup devkita64, restart VM apagou /opt), elf2nro --nacp.
+  NEON conferido no objeto (umin/smax/xtn), strings GS-FINE/
+  GS-PIPE/movie-census no ELF. NRO entrega-jogo/urban-p95.nro
+  sha256 8c581d97cb3a0b1bc14eda8f284e64579a14d2bfdfe206ad9f40568b25db2b29
+  (90648632 B). urban.nro b24a27fb e urban-proximo.nro a23a3f6e
+  intocados. HUD intocado. NAO entregue ao Victor.
+
+## Filme: raiz do mismatch nativo = registro fantasma + outcome em retry (23/12/2026)
+- Log 4pr0 (build p95 c/ recuperacao): mismatch=8, compared=0,
+  served=5380 -- nao era transiente: todo compare pos-mismatch
+  mismatcheia. Comparacao logs antigos: sempre compared~2000 limpos,
+  serve ~5,3k, 1 mismatch no mesmo ponto do stream (~idx 10761-10872).
+- Prova offline (tap ipu_tap_final.bin, decoder nativo host): registro
+  10761 = B x1y3 cbp61 = o BDEC do gate9; online rec10761 cbp5 =
+  offline 10760. Fila online tem +1 registro fantasma antes dai
+  (gate7: 9 duplicados no slice1 da picture I 9262, x0..8 re-emitidos;
+  gate9: I exato 1120, +1 dentro da B 10382..10759). NAO e decode:
+  qmat/qup/DC/AC/CSC/clamp exonerados (2000 compares limpos, HDR
+  mismatch, dequant nativo==emulado formula a formula; Play! BSD-2
+  confere semantica BDEC mas oddificacao dele difere dos dois).
+  Chunking do push nao muda nada: registros identicos whole/128/16B
+  (213623 registros, hash por MB) -- diferenca e o feed DMA online
+  (over-feed/skip-range) vs tap, ou re-open de slice.
+- Bug 2 provado por contabilidade: compared+served+fallback excedia o
+  idx do mismatch em 80-91 (gate7/8/9): note_* contava dentro da
+  tentativa starved, que o snap_restore re-executa; decode zero-padded
+  podia registrar mismatch espurio a cada retry e queimar o orcamento
+  de 8 num BDEC so.
+- Correcao no recomp (sem commit la, arvore suja pre-existente;
+  ps2_ipu.c, ps2_ipu_compat.h, ps2_ipu_native.{h,cpp},
+  native_mpeg2/mpeg2_decoder.{h,cpp}): (1) outcome nativo so no commit
+  do BDEC (native_pend); (2) supressao de registro duplicado/
+  nao-monotonico na mesma picture (pic_index+mb_x/y no registro,
+  predicado ps2_ipu_native_rec_dup; 0 drops no stream limpo de
+  213623 registros); (3) census ganha dup=/serr=/lead= e mm=HDR|PIX@idx
+  bdec=i/c/f/q rec=pic x,y/i/c/f diff=blk[idx]emu->rec (ps2_log nao
+  chega no log do Switch). Teste host test_ipu_native_dup OK;
+  sintaxe host dos TUs OK; sem compile Switch (devkitpro apagado no
+  restart) e sem build NRO nesta frente. Proximo log decide: dup>0 e
+  served crescendo = fantasma era duplicado; mm= com rec x,y fora de
+  ordem crescente = fantasma de outra especie (feed).
+- NVDEC/deko3d (avaliacao, nada integrado): nvtegra do averne no
+  switch-ffmpeg do devkitPro decodifica MPEG-1/2 em hardware (night100
+  PS2 recomp usa p/ filme), mas o hwaccel e GPL-2.0+ (--enable-gpl):
+  linkar torna o NRO GPL -- decisao do Victor, nao integrar sem ele.
+  deko3d e zlib (present/blit sem trava). NVDEC nao e drop-in do BDEC:
+  decodifica frame inteiro, exigiria interceptar o filme acima do IPU.
+
+## Log 4pr0 vs 3vng: sem ganho na tela = clock + cena (23/12/2026)
+- Victor na 8c581d97: "Nao vi ganho nenhum". Comparacao honesta:
+  sessao 4pr0 CPU 1581/GPU 460 o run inteiro vs 3vng 1785/768
+  (-11% CPU come o bench host da pilha pal64/modulate/blend) e cena
+  bbox +22%; ganho normalizado por clock/cobertura ~0-3%. p50
+  present 33->50 e um degrau de vsync, nao medida fina.
+- Onde o ms esta (combate 4pr0): wall ~75-79ms/present, tfeed 88%
+  do wall (fila 8/8, gsw 94-99%, publish_wait crescendo = GS worker
+  e o gargalo, EE/VU a frente na fila); ttri amostrado ~46ms/latch,
+  tspr ~23, timg 2,5, present/blit ~2,2. bbox 2,24Mpx p/ shaded
+  0,537M NAO e varredura: span analitico ja itera so cov (~0,62M);
+  custo e setup serial (~8k tri/present) + loop por px coberto.
+  pal_rebuilds nao caiu (100-143/present): 64 slots nao era o custo.
+- Tile geometrico SAT (desenho proprio, ideia geral trivial-reject
+  de tile rasterizer; nenhum codigo de terceiro): tri c/ bbox
+  cruzando borda do scissor mas provado sem pixel coberto (max da
+  funcao de aresta nos centros do retangulo < limiar top-left) e
+  rejeitado antes de pipe/gradientes. So provado fora = HUD seguro
+  por construcao. Bench host stream combate: 20 rejeicoes/8000,
+  tempo neutro (gate so bbox cruzando borda); contador tri_sat_rej
+  no GS-FINE decide no Switch. Equivalencia test_tri_sat_reject
+  on/off VRAM identica + golden D1195719 (test_gif rc0).
+- Bandas eqcov (particao por cobertura) testadas e REVERTIDAS:
+  large200 host 9,16->9,58ms (+4,6%, varredura de larguras+claim);
+  sem ganho medido nao entra.
+- Licencas (cacador GitHub 23/12): entra so MIT/zlib/BSD com prova.
+  deko3d zlib (present passo1); eternal-ring MIT hibrido referencia;
+  vcs_nx/celosia-nx referencia de arquitetura; crystal-engine GPL =
+  SO ideia/classificacao GS->GPU marcada, NAO linkar/copiar sem
+  Victor decidir GPL; Highway nao agora.
+
+## Degraus GPU passo1+passo2 (23/12/2026, Victor "nos trinques")
+- Passo1 present deko3d (zlib): present ja era deko3d staging desde
+  v9, mas staging+tex unicos com espera do ultimo fence todo
+  present. Novo anel de upload 3 frames (staging+tex por slot)
+  atras de flag gs_deko_present (default OFF = caminho atual
+  intacto, fallback framebuffer segue): slot reescrito so apos
+  fence do submit de 3 atras (quarentena GT4; logica pura
+  src/present/present_ring.hpp, prova host test_present_ring:
+  escala/quarentena simulada GPU atrasada/frame byte-identico).
+  Recomp ps2_switch_present.cpp (sem commit la): alocacao do anel
+  so com flag, falha = ring off e present atual; overlay/direct
+  seguem no staging/tex legados; VRAM unica autoridade, HUD
+  intocado. Syntax Switch da TU rc0 (devkitpro restaurado backup).
+- Passo2 classificacao GS->GPU desenhado em
+  docs/PASSO2-CLASSIFICACAO-GS-GPU.md (classes por volume do log
+  4pr0, invariantes, ordem de degraus; GPL so referencia marcada,
+  nada linkado).
+- Revisao GPT+Gemini incorporada no desenho: passo1 fundacao sem
+  promessa de fps (present 2,2ms), fallback explicito no log
+  (gs_deko_present ON/OFF/FAILED), telemetria separada
+  deko-ring classify/submit/present/wait a cada 600 presents,
+  marcos 0-5 e gates A-D pixel/golden/HUD/missao2 no passo2.
+- Build unica trinques: filme 7fde9fb + SAT 211760e + passo1
+  ba73a61. Headers sync ur_novo (gs_core/integration/present_ring);
+  TUs recompiladas 1 por vez: gs_threaded_backend -O3,
+  ps2_switch_present, ps2_ipu, ps2_ipu_native, mpeg2_decoder
+  (flags compile_commands, devkitpro restaurado do backup
+  devkita64); ar r+ranlib libps2_runtime.a 73 objs; relink manual
+  comando build.ninja sem ninja; elf2nro --nacp, header HOMEBREW;
+  strings gs_deko_present/deko-ring/tri_sat_rej/movie-census no
+  ELF. NRO entrega-jogo/urban-trinques.nro sha256
+  b9674fdfe315ae2deec7e51644290cf944d62e878637a0774ace4bef42445a80
+  (90656824 B). urban.nro/proximo/p95 intocados. HUD intocado.
+  NAO entregue ao Victor; flag gs_deko_present default OFF.
+
+## Log wwxf (b9674fdf trinques): combate sem ganho real; filme resync HDR (23/12/2026)
+- Combate mesmo clock (wwxf 1785/768 de 55s em diante; antes
+  1581/460; 3vng a23a3f6e 1785/768 o run inteiro; 4pr0 8c581d97
+  1581/460): janelas de 300 presents casadas setup~9,0-9,2k tri,
+  shaded 440-505k: wall/present wwxf 65,8/68,9/70,0ms vs 3vng
+  69,2/69,3/67,7; tfeed 56,5/60,0/61,9 vs 60,2/60,5/59,5; ttri
+  33,3/36,0/41,1 vs 34,9/37,4/39,3; heartbeat combate vsync
+  15,6 vs 15,8/s, gsw 96 vs 97%, fila 8/8, wait 31,8 vs 32,2.
+  p50=33/p95=75 identicos (degraus de vsync). Veredito: SAT+pilha
+  SEM ganho real mensuravel no combate. SAT rejeitou so 9-13
+  tri/present (0,1% do setup, bench host ja dizia neutro). Pilha:
+  pal_rebuilds 160-180 -> 103-120/present e tspr/px menor, mas
+  absorvido na cena/ttri; wall e tfeed nao caem. Gargalo segue
+  GS worker serial (setup ~9k tri + loop px), nao present.
+- Filme wwxf: native OFF(mismatch) mismatch=8 served=5252
+  fallback=3510 dup=0 serr=52 lead=16 mm=HDR@10769 bdec=i0/c4/f0/q7
+  rec=B14,3/i0/c8/f0. Leitura: fantasma NAO era duplicado (dup=0;
+  outcome-no-commit funcionou: served+fallback+compares+mismatch
+  fecha no idx, sem o excesso 80-91). mm@10769 = ultimo dos 8
+  (10762..10769), shift +1 consistente c/ gate9. serr = slice_errors
+  do decoder nativo, crescendo 27->40->52 DEPOIS do OFF: worker
+  continuava decodificando o filme inteiro sem consumidor (feed
+  ignorava g_disabled) e a fila nunca drenava (note_bdec so popava
+  seq==idx, peek early-return disabled): q=66407 registros (~51MB)
+  acumulados no census final. lead=16 e so queued-bdec (worker
+  16 MB a frente em contagem), nao mede shift. Offline tap host
+  (chunk 4KB): 213623 registros, serr=0, dup=0 -- decoder limpo;
+  o +1 e os serr online vem do feed DMA (lookahead/skip-range),
+  nao do decode. NVDEC GPL segue nao integrado (decisao Victor).
+- Correcao no recomp (sem commit la; ps2_ipu_native.{h,cpp},
+  ps2_ipu.c nb 192->256 p/ census nao truncar mm): (1) resync HDR:
+  mismatch de header dropa o registro frontal deslocado e offseta
+  a seq efetiva (eff=seq-drops, teto 64 resyncs, census resync=);
+  forca COMPARE (compared=0), SERVE so apos 2000 compares de pixel
+  limpos -- drop na direcao errada so mismatcheia de novo e o
+  orcamento de 8 desliga como hoje; (2) re-ganhar SERVE re-ganha o
+  orcamento de mismatch (fantasma por GOP nao acumula ate OFF);
+  (3) OFF de vez: feed_bits vira no-op, worker nao decodifica,
+  fila/input limpos (libera os ~51MB e o core); reset reabilita;
+  (4) note_bdec drena stale (eff<=idx), frente velha nao trava a
+  fila. HUD/GS intocados, sem build NRO nesta frente.
+- Prova host (decoder real + ipu_tap_final.bin, ps2_ipu_native.cpp
+  linkado): baseline 213623 registros serr=0 dup=0; avanco 100
+  BDECs alinhados; HDR mismatch injetado -> resync=1, peek raw
+  seq=102 eff=101=idx, modo COMPARE; +7 mismatches -> OFF q=0;
+  feed apos OFF nao muda q/decblocks/serr; reset+stream limpo =
+  213623/serr0 identico ao baseline (equivalencia de registros).
+  test_ipu_native_resync (helpers) + test_ipu_native_dup OK;
+  sintaxe host ps2_ipu.c rc0. Proximo log decide: resync>=1 e
+  served crescendo alem de ~5,3k = filme nativo recuperado;
+  serr parando apos OFF confirma o corte de feed.
+- Passo2 marcos2+3 host (23/12, Victor "agora vamos nessa gpu"):
+  classifier puro gpu_classifier.hpp (familias por estado, recusa
+  com bit contado, chave de batch; flat/iip nao quebra batch --
+  1a versao submetia 42x p/ 58 tris, corrigido p/ 3 submits),
+  survey GS-SURVEY/GS-SURVEY-REJ no backend (prims+bbox_px por
+  familia, elegivel tier1, recusa px por motivo, runs ge8/ge32,
+  classify_us amostrado; bench host classify+note ~24ns/prim),
+  draw opaco tier1 atras de gs_gpu_opaque_tri default OFF (tri sem
+  TME ABE0 sem atest/fbmsk/FBA/DATE FRAME CT32 Z24/Z32 ou sem Z;
+  sprite/HUD CT24-Z16 software), batch+barreiras de ordem, sink
+  recusa/ausente = replay CPU contado. FBA/SCANMSK/DTHE agora
+  rastreados so p/ recusar (core ignorava). Prova: test_gpu_
+  classifier pixel a pixel VRAM identica CPU vs sink-modelo
+  (seed/merge) vs replay vs sem-sink, test_gif rc0 golden
+  D1195719. Modelo nao prova raster Tegra: gate A CRC A/B no
+  Switch antes de expandir. Sem build NRO; falta sink deko3d +
+  fiacao flag no recomp + sync headers.
+- Candidato urban-gpu (23/12/2026): filme resync 8bf33aa + passo2
+  survey/classifier 204ad35 sobre trinques. Headers sync ur_novo
+  (gs_core/integration + gpu_classifier/gpu_draw/gpu_model novos;
+  GsStats mudou tamanho = recompilar TODAS TUs que veem o header,
+  licao ABI: so gs_threaded_backend inclui, mas recompiladas as 5
+  do padrao trinques: threaded -O3, present, ps2_ipu.c,
+  ps2_ipu_native, mpeg2_decoder; compile_commands + -I ur_novo,
+  sem isso gs/clut.hpp nao resolve). ar fresco 73 objs, relink
+  manual build.ninja sem ninja (exportar DEVKITPRO, specs exige),
+  elf2nro --nacp HOMEBREW, strings GS-SURVEY/gs_gpu no ELF.
+  Survey ON default, gs_gpu_opaque_tri OFF sem sink deko3d (nao e
+  draw real). NRO entrega-jogo/urban-gpu.nro sha256
+  c92ca133c0ec26afaae52d27b82afc3dded6cd2e1d43924981cd8a67830f3f07
+  (90669112 B). Testes host rc0 test_gif golden D1195719 +
+  test_gpu_classifier + test_ipu_native_resync. Anteriores
+  intactas, HUD intocado, NAO entregue.
+
+## Log mkhy (c92ca133 urban-gpu): filme resync provado devolve orcamento (23/12/2026)
+- Census mkhy: native OFF(mismatch) served=27970 (era 5252 no wwxf)
+  fallback=22523 mismatch=8 resync=12 dup=0 serr=46 decblocks=64548
+  mm=HDR@64534 bdec=i0/c63/f0/q12 rec=B0,4/i0/c2/f0, lead negativo
+  so porque idx passou do OFF (feed cortado funcionou: serr/decblocks
+  congelados em todos os census seguintes, q=0). Resync FUNCIONOU;
+  quem desligou foi o orcamento: re-ganhar SERVE+orcamento exigia
+  2000 compares limpos consecutivos e o fantasma do feed DMA recorre
+  antes disso no fim do filme. Conta no OFF: idx=64535 = served
+  27970 + fallback 22523 + compares ~14030 + mismatches 12; inicial
+  + 4 re-ganhos = 10000 compares, sobram ~4000 compares limpos entre
+  os 8 mismatches finais (~500/fantasma) -- cada resync realinhou e
+  verificou pixel, mas os 8 acumularam ate OFF. Nao era desalinhamento
+  permanente (seriam 8 consecutivos, ~0 compares entre) nem dup.
+- Correcao no recomp (sem commit la; ps2_ipu_native.{h,cpp}, GS/GPU
+  intocados, NVDEC GPL nao integrado): resync HDR provado por 128
+  compares de pixel limpos devolve 1 do orcamento (census refund=) e
+  re-ganha SERVE nos mesmos 128 (decoder ja provado pelos compares
+  do run; 128 so re-prova alinhamento; todo MB servido segue com
+  check HDR + spot-check pixel a cada 4096). So o resync mais recente
+  e reembolsavel: fantasma dentro da janela de prova continua
+  acumulando e tempestade/desalinhamento permanente queima 8 e
+  desliga como antes. Mismatch PIX: sem refund, limiar estrito 2000.
+  Teto de resyncs 64 -> 262144 (sanidade > 213623 registros do filme;
+  a 12 resyncs em idx 64535 com intervalo encurtando, o teto 64 seria
+  o proximo OFF; a guarda real e o orcamento nao-provado).
+- Prova host: test_ipu_native_resync estendido (padrao mkhy 40
+  fantasmas a cada 500 compares sem acumular; tempestade a cada 50
+  desliga; PIX/HDR-sem-drop estritos) + test_ipu_native_dup OK.
+  Full-path decoder real + ipu_tap_final.bin + matrizes SETIQ fixas
+  (sem elas o parse ES le lixo de heap e pixel diverge entre resets,
+  contagem igual): baseline 213623 registros serr=0 dup=0; injecao
+  HDR a cada 500 BDECs x40 = resync=40 refund=40 mismatch=0
+  served=14836 sem OFF, conta fecha idx=213583 (cada injecao consome
+  2 registros/1 idx); tempestade a cada 50 = OFF mismatch=8 refund=0
+  q=0; reset+stream limpo = hash de registros identico ao baseline
+  (equivalencia). Sem build NRO nesta frente. Proximo log decide:
+  refund ~= resync, mismatch baixo, served alem de 27970 e native on
+  ate o fim do filme = fechado; serr segue >0 (fantasma do feed DMA
+  continua existindo, so nao desliga mais o nativo).
+
+## 23/12/2026 -- Passo2 redesenho por tiers (log mkhy, tarefa A)
+
+- Log c92ca133 present=3000: elig=0, blendtri 8,62M prims/2,056B
+  bbox_px, sprconst 36,9k/1,259B, sprtexop 710k/1,026B. Tier1
+  opaco era familia vazia; combate real = tri IIP+TME+FGE+ABE com
+  ALPHA=0xa identidade (blend que nao mistura), HUD = sprite
+  T4HH blend real 0x44 em CT32 (CT24/Z16 nao protegia sozinho).
+- Tiers atras de flag default OFF: T1 gs_gpu_opaque_tri (mantido),
+  T2 gs_gpu_sprite (const/texop CT32, blend identidade, atest
+  Keep; indexado/blend real = HUD software), T3
+  gs_gpu_texblend_tri (T4/T8 MODULATE/DECAL + blend identidade +
+  fog + atest Keep). Blend real/HIGHLIGHT/fonte CT-T8H-T4H/
+  atest fail!=Keep/fbmsk/feedback = tier 4, recusado contado.
+  CPU ignora fog/TEX1: modelo/sink tambem (nearest, sem fog) p/
+  pixel-identico; fog/FOGCOL/TEX1 viajam e sao medidos. Elegivel
+  e subconjunto do que a CPU desenha; strict golden nao desvia.
+- Feedback agora pela regiao UV amostrada + wrap (textura inteira
+  superestimava: survey mede feedback_whole_only). Survey novo
+  GS-SURVEY tier1/2/3/0 + REJ que bloqueia T1-T3 + SUB1/SUB2
+  (equacao A/B/C/D, tfx, textura/CLUT, z, atest, feedback, fog,
+  TEX1, clamp): proximo log decide tier 4. Batch carrega estado
+  completo + snapshot CLUT; sink de tier limitado recusa outro
+  tier (replay CPU contado) -- conversao do sink deko3d (tarefa
+  B) precisa gate por st.tier antes de ligar flag. Replay restaura
+  estado capturado e redesenha pelo caminho CPU exato.
+- Prova host test_gpu_classifier rc0 (Release+ASan/UBSan): stream
+  familia real identico palavra a palavra VRAM em flags OFF,
+  T2+T3+modelo (9 submits, div2=9 div3=32), replay do 1o submit,
+  sem sink, so T2; strict nao desvia. test_gif rc0 golden
+  D1195719 intacto; test_gpu_sink_plan (B) rc0 com batch novo.
+  Modelo prova formula inteira/batch/ordem/seed/merge, nao Tegra
+  nem fps. Sem build NRO; filme/sink intocados; flags nao fiadas
+  no recomp; gate A no Switch pendente.
+
+## Motosserra GPU fiada: urban-gpu2 00df92f6 (23/12/2026, aprovacao Victor)
+- Gate de tier em gpu_plan_from_batch_gated: T1 tri opaco, T3 tri
+  indexado T4/T8 MODULATE/DECAL blend identidade (abe off exato)
+  atest Keep discard shader fog off (core ignora) CLUT snapshot,
+  T2 sprite const quad cobertura CPU exata + texop CT32 so
+  alinhado UV 1:1 (fora = SpriteAlign). Blend real/clamp region/
+  tier fora/HUD indexado recusam contado -> replay CPU.
+- Fiacao recomp: headers sync ur_novo (+gpu_sink_plan/tfx/platform
+  deko3d_sink, orfa removida), CMake TU sink + -I ur_novo,
+  MakeDefault le flags arquivo gs_gpu_opaque_tri/gs_gpu_sprite/
+  gs_gpu_texblend_tri default OFF; ON+present deko -> sink dono no
+  backend install_gpu_sink tiers, init falhou log nomeado tiers
+  OFF nunca ON sem sink; GS-GPU-SINK no diag 300 presents;
+  on_dead -> noteQueueDead.
+- Build sem stale: threaded -O3 + ps2_ipu_native (refund filme
+  78a893d) + deko3d_sink -O2, ar fresco 74 objs, relink manual,
+  elf2nro nacp; strings gs_gpu/GS-GPU-SINK/tier no ELF. devkitPro
+  restaurado do backup (VM restart apagou /opt).
+- Testes host rc0: test_gif golden D1195719, test_gpu_classifier,
+  test_gpu_sink_plan (+tier_gate, ASan/UBSan). NRO
+  entrega-jogo/urban-gpu2.nro sha256
+  00df92f68d3939813a49dfb159d4bc2db91b2e75af3a45e0df58c3dc279fc544
+  (90710072 B). NAO entregue ao Victor; gate A Switch pendente:
+  ligar flags uma a uma (T3/T2 volume real; T1 elig=0), mesmo
+  clock/cena, HUD 100%, missao 2, diverted=submit+fallback.
+
+## urban-gpu2-on: T2/T3 ligados por padrao (23/12/2026)
+- Victor nao conseguiu baixar os arquivos de flag: MakeDefault
+  (recomp gs_threaded_backend.cpp, arvore suja sem commit la)
+  liga gs_gpu_sprite (T2) + gs_gpu_texblend_tri (T3) por padrao,
+  sem arquivo; arquivo gs_gpu_off desliga tudo (log nomeado);
+  T1 gs_gpu_opaque_tri segue opt-in por arquivo (elig=0 mkhy).
+  Sink init falhou/sem present deko = log nomeado, tiers OFF,
+  CPU segue; recusa = replay CPU contado; HUD software, VRAM
+  unica autoridade.
+- Build sem stale: TU threaded -O3 (+-I ur_novo) recompilada,
+  ar 74 objs, relink manual bin/urban-gpu2-on.elf, elf2nro nacp;
+  strings gs_gpu_off/default ON/GS-GPU-SINK no ELF. devkitPro
+  restaurado do backup (/opt apagado de novo).
+- NRO entrega-jogo/urban-gpu2-on.nro sha256
+  9bab518cba093395ed2c96c6d473e7e8eef2a9d2042f8376c3a67739685fdd6e
+  (90710072 B). Gate A no Switch pendente: log deve mostrar
+  sink=deko3d ON sprite=1 texblend_tri=1 sem nenhum arquivo,
+  HUD 100%, missao 2, diverted=submit+fallback, present p50/p95
+  mesmo clock/cena.
+
+## urban-gpu3: ordem de init do sink GPU (log u4kk, 23/12/2026)
+- Build 5cc01f5 (urban-gpu2-on 9bab518c) no Switch do Victor:
+  boot "gs_gpu flags ON (t1=0 t2=1 t3=1) sem present deko3d:
+  tiers OFF, CPU segue" -- T2/T3 default ON mas NENHUM submit.
+  Sessao 734,7s, present p50/p95/p99 50/75/75ms, fila mediana
+  2/8 (cheia em ~33% das janelas), clocks 1020/307 -> 1581/460
+  (nao comparavel com 1785/768). Veredito Victor na tela:
+  "Igual" em combate/HUD/cutscene, sem ganho sentido --
+  confirma tiers OFF, nao e veredito sobre o sink.
+- Causa raiz: ordem de boot. GS ctor -> GSThreadedBackend::
+  MakeDefault() constroi o backend ANTES de
+  PS2Runtime::initialize() chamar ps2_switch_present::
+  initialize(); device/queue/gpuPresentReady() ainda nulos.
+  Correcao minima (recomp gs_threaded_backend.cpp, arvore suja
+  sem commit la): MakeDefault chama
+  ps2_switch_present::initialize() antes de checar -- idempotente
+  (early-return se deko/fb prontos; 2a chamada no PS2Runtime so
+  reloga diag flags), seguro ali (libnx/nwindow de pe antes do
+  main). Falha loga motivo separado: "sem present deko3d
+  (init=%d device=%d queue=%d ready=%d)". force_sw_present =
+  init=1 device=0, tiers OFF nomeado. T2/T3 default ON sem
+  arquivo, gs_gpu_off desliga, T1 opt-in: inalterados.
+- GS-GPU-SINK confirmado no diag do backend (present <=3 e a
+  cada 300, so com sink instalado): submits/tris/seed/readback/
+  submit_us/wait_us + recusas z32/blend/tex/dead/notready/tier;
+  fallback replay contado no GS-SURVEY (diverted/submit/
+  fallback_replay). HUD software, VRAM unica autoridade.
+- Build sem stale: so a TU threaded mudou (sem header/ABI novo);
+  recompilada -O3 (compile_commands + -I ur_novo), ar 74 objs,
+  relink manual (DEVKITPRO exportado), elf2nro nacp; strings
+  sink ON/init=/GS-GPU-SINK/gs_gpu_off no ELF e TU referencia
+  ps2_switch_present::initialize. devkitPro restaurado do backup
+  (/opt apagado de novo, VM restart).
+- Testes host rc0: test_gif (golden D1195719), golden_crc
+  D1195719, test_gpu_classifier, test_gpu_sink_plan.
+- NRO entrega-jogo/urban-gpu3.nro sha256
+  c1f70d49c122238fabe71c2a3a5b00cf9564df0f57cd512fcfea9099f4c1ff33
+  (90710072 B). NAO entregue ao Victor; gate A pendente: boot
+  deve mostrar "gs_gpu sink=deko3d ON sprite=1 texblend_tri=1",
+  GS-GPU-SINK submits>0, HUD 100%, missao 2, diverted=
+  submit+fallback, present p50/p95 mesmo clock/cena (1785/768).
+
+## urban-gpu3 TRAVOU o Switch — GPU OFF por padrão (23/12/2026)
+- Victor: build c1f70d49 (T2/T3 default ON, sink engatado) travou o
+  Switch, precisou reiniciar. Sem log do travamento ainda.
+- Auditoria sink: fence wait síncrono 2s no GS worker por batch
+  (stall repetido = fila 8/8, tela congelada); fila compartilhada
+  com present só serializa submit (record cmdbuf próprio ok);
+  initialize() idempotente conferido (sem recursão/recriação);
+  textura sem flag UsageTexture não é causa (flag nem existe nesta
+  versão deko3d). Suspeitos restantes sem prova: fault GPU no
+  draw/copy depth ZF32, descriptor/uniform layout, shader.
+- Segurança: T2/T3 voltam OFF por padrão (opt-in gs_gpu_on/flags,
+  gs_gpu_off desliga), watchdog fence >250ms desliga sink com
+  replay CPU contado. Nenhuma build GPU ON sem prova nova.
+- Build segura urban-segura.nro sha256 f33e7b67 (90710072 B):
+  GPU OFF padrao, watchdog dentro, testes host rc0 golden
+  D1195719. Ressalva log ramo OFF diz "arquivo gs_gpu_off"
+  mesmo sem arquivo (default OFF) -- nao concluir arquivo no SD.
+
+## urban-gpu4: causa do fence do gpu3 provada; default ON bloqueado (23/12/2026)
+- Log xull (c1f70d49): sink ON sprite=1 texblend=1; present2
+  tier2 sprite const 2/524288px recusado refuse_z32 (zpsm Z32
+  0x30, zte ALWAYS + zmsk sem escrita = depth irrelevante);
+  present300 submits=1 tris=20 seed_kb=2240 (640x448 cor+depth)
+  wait_us=2000046 fence timeout 2s dead=1, refuse_dead depois;
+  jogo seguiu em CPU ate ~70s (present1445, pc missao2), log
+  corrompe no fim. Victor: travou o Switch, reiniciou.
+- CAUSA RAIZ (provada por codigo+licao anterior, nao por chute):
+  faltava dkQueueFlush no submit do sink. SubmitCommands/
+  SignalFence so anexam ao cmdbuf interno da fila; flush=true do
+  SignalFence e flush de cache, nao kickoff -- licao ja provada
+  do card (gs_card_deko.cpp v16.4/§8.100, tela preta v16.3).
+  Present nunca sofre: PresentImage/Flush apos cada submit.
+  Sink esperava o fence sincrono no GS worker (thread do
+  present direto): nada empurrava a fila, timeout 2s certo.
+  Agravante: on_dead declarava a fila COMPARTILHADA do present
+  morta; fallback framebuffer falhou (swapchain dono do
+  nwindow), presents pararam = tela congelada com jogo em CPU.
+  Nao foi shader/descriptor/depth ZF32/textura: o trabalho nem
+  saiu da fila (tex_kb=0, 20 tris, queue sem erro reportado).
+- Correcoes gpu4: dkQueueFlush apos submit+signal; fila PROPRIA
+  do sink no device do present (Graphics|Compute, 1MB cmdmem,
+  padrao card/present; falha = init false/CPU, nunca fila
+  compartilhada); on_dead so loga, nunca noteQueueDead;
+  watchdog fence 250ms (timeout curto, sink morre contado,
+  replay CPU, present intacto); barreiras copy->draw e
+  draw->readback DkBarrier_Full; Z32 com depth irrelevante
+  (gpu_plan_depth_needed: so zwrite ou ztest func!=ALWAYS)
+  desenha sem depth -- tier2 fullscreen do present2 submete.
+  GS-GPU-SINK ganhou ownq=.
+- BLOQUEIO HONESTO default ON (direcao agente3): seed/readback
+  por batch + fence sincrono por batch segue sendo o padrao
+  errado de performance. RT persistente + ring async 3 slots +
+  submit agregado por barreira + batch pequeno em CPU +
+  materializar/invalidar so em xfer/present/feedback exige
+  interface nova no core (hoje contrato submit=materializado
+  ao voltar; flush_gpu_batch com batch vazio nem chama o sink,
+  logo barreira nao chega ao sink; CPU prim/xfer escrevem VRAM
+  sem invalidar RT) e prova host pixel/golden do modelo com
+  invalidacao. Sem essa prova, GPU default ON NAO sai: gpu4
+  mantem opt-in gs_gpu_on/flags, gs_gpu_off desliga, T1 opt-in,
+  HUD software, VRAM unica, fallback contado. Proximo passo e
+  a refatoracao com modelo host provado, nao ligar o padrao.
+- Prova host rc0: test_gpu_sink_plan (Z32 irrelevante passa,
+  Z32 com teste/escrita recusa), test_gpu_classifier,
+  test_gif golden D1195719 (compilados -O1 sem ASan; build
+  CMake ASan do classifier nao terminou em 13min e foi parado).
+  TU sink Switch compila+linka (tools/build_deko3d_sink_switch.sh,
+  nm: dkQueueFlush/dkQueueCreate referenciados).
+- Build urban-gpu4.nro sha256 d8898abc (90710072 B, HOMEBREW,
+  entrega-jogo/, NAO entregue): TUs sink -O2 + threaded -O3
+  recompiladas sem stale (headers gpu_sink_plan/deko3d_sink
+  mudaram ABI do Config; unicas TUs que os incluem), ar 74 objs,
+  relink manual build.ninja (+-lnx -lm), elf2nro --nacp,
+  strings opt-in/ownq/sink-dead no ELF, sem "default ON".
+  Log esperado sem arquivo: "gs_gpu OFF (default; opt-in
+  gs_gpu_on)"; com gs_gpu_on: sink ON sprite=1 texblend_tri=1,
+  GS-GPU-SINK ownq=1 submits>0 wait_max_us<<250000 dead=0,
+  refuse_z32 sem o clear fullscreen; se dead=1, presents
+  CONTINUAM (fila propria) e replay CPU contado.
+
+## urban-gpu5-on: truques P0/P1 dos ports, GPU ON padrao (23/12/2026)
+- Victor: "So builda depois dos agentes acabarem" + GPU ligada.
+  Agentes: ports >30fps (GT4 60 stock MIT, Naruto 50, MC2 ~45-50,
+  Scooby 50-60, Celosia ate 60; GPL so ideia) e truques deko3d
+  (RT residente, fence async ring 3, submit por barreira, batch
+  pequeno CPU, nunca readback por draw).
+- Aplicado agora (minimo seguro, semantica intacta): T2/T3 ON por
+  padrao sem arquivo (gs_gpu_off desliga, T1 opt-in); dkQueueFlush
+  + fila propria (gpu4); watchdog fence 250->100ms (timeout curto
+  desliga sink contado, replay CPU, present intacto); limiar de
+  batch (gpu_plan_worth_gpu: regiao >=32k px, ou >=8k px com
+  >=64 tris; menor = recusa SmallBatch contada, CPU rasteriza --
+  seed/readback/fence custam mais que poucos kpx); seed-skip
+  full-cover (quad unico cobrindo a regiao, sem blend/atest:
+  seed cor pulado; depth idem ALWAYS+escrita/irrelevante;
+  GEQUAL/blend/atest seguem semeando). GS-GPU-SINK ganhou
+  seed_skip= e refuse_small=.
+- LIMITE HONESTO: RT residente entre batches + ring async +
+  submit agregado NAO entrou: sem epoch/invalidacao do core,
+  CPU prim/xfer escreve VRAM sem invalidar RT = segunda
+  autoridade. RT ja e alocado 1x no init; seed/readback seguem
+  sincronos por batch grande (bbox apenas). Ganho so se le no
+  log do Switch mesmo clock/cena: submits/seed_skip/refuse_small/
+  wait_max_us + present p50/p95; HUD software, VRAM unica.
+- Prova host rc0: test_gpu_sink_plan (ports_tricks limiar +
+  seed-skip), test_gpu_classifier, test_gif golden D1195719.
+- Build urban-gpu5-on.nro sha256 23e36245 (90714168 B, HOMEBREW,
+  entrega-jogo/, NAO entregue): headers sync ur_novo, sink -O2 +
+  threaded -O3 -I ur_novo recompilados sem stale, ar 74 objs,
+  relink manual DEVKITPRO, elf2nro --nacp, strings default ON/
+  watchdog 100ms/refuse_small/seed_skip no ELF.
+
+## urban-gpu6-on: crash gpu5, bring-up estagios (23/12/2026)
+- Log zemb (gpu5 23e36245): sink dead=1 submits=1 tris=2
+  wait 100ms watchdog, refuse_dead=415, p50 75 clock baixo
+  1020/307. Victor: jogo FECHOU. Causa alem do sink: fault GPU
+  no 1o submit envenenou o device -- fila do present morreu
+  3,68s (staging fence timeout), fallback framebuffer falhou,
+  presents pararam, log acaba 15,8s.
+- Auditoria vs card: 1o submit era clear fullscreen abe=false;
+  FS unico dual-source out1 com blend desligado e sem blend
+  state (card: FS single/dual separados, dual so com blend+
+  Src1); gl_FragDepth incondicional com depth off (VS ja emite
+  z01); ZF32 Usage2DEngine anexado sem uso (card depth so
+  UsageRender); barriers sem L2/Shader/Descriptors/Zcull;
+  desc_mem nao zerado.
+- Correcoes: FS single novo (sem out1/FragDepth) p/ sem blend
+  ou dst Zero/One, dual so abe+Src1/InvSrc1; FragDepth fora
+  dos dois; depth so anexa se use_z/zwrite; barriers Full com
+  5 invalidates; desc zerado; vtx buffer min 256B.
+- Bring-up no init antes de tier: 1 fence vazio, 2 clear+
+  readback magenta verificado, 3 draw quad single-FS+readback
+  verde verificado; falha = init false tiers OFF CPU, estagio
+  em GS-GPU-SINK bringup=. GPU T2/T3 ON padrao mantido.
+- Prova: sink Switch compila+linka; test_gpu_sink_plan rc0;
+  build manual sink+threaded ar+relink build/switch (ninja
+  switch-rel era arvore incompleta 9997 alvos, parado),
+  elf2nro --nacp, strings bringup no ELF.
+- Build urban-gpu6-on.nro sha256 1267ba01 (90480696 B,
+  entrega-jogo/, NAO entregue). Log esperado: bringup=3,
+  submits>0 dead=0; se bringup<3, erro nomeia estagio.
+
+## urban-gpu7-segura: log 8tkg gpu6, present morto (23/12/2026)
+- Log 8tkg (gpu6 1267ba01): bringup1 fence vazio passou,
+  bringup2 clear+readback fence timeout 0,59s, tiers OFF; depois
+  present staging fence timeout 3,44s, framebuffer fallback
+  FAILED (swapchain dono do nwindow), presents skipped,
+  present_n=0 ate 13,7s -- tela preta, jogo CPU segue, sem
+  GS-GPU-SINK final. Victor: "Quebrou alguma coisa ai".
+- Causa: primeiro trabalho grafico real na fila PROPRIA (2a
+  DkQueue Graphics|Compute no device do present) faultou e
+  envenenou o device inteiro -- fila propria nao isola fault.
+- Correcao: fila COMPARTILHADA do present sob queueSubmitMutex
+  (padrao provado do card), slot de comando+fence proprios por
+  estagio de bring-up, timeout bring-up 1s (watchdog batch
+  100ms). GPU ON so provada: default OFF, opt-in gs_gpu_on ate
+  bringup=3 + submits>0 em log do Switch.
+- Prova host rc0: test_gpu_sink_plan, test_gpu_classifier,
+  test_gif golden. Build sink -O2 + threaded -O3, ar 74,
+  relink libdeko3d (nao debug), elf2nro --nacp, strings ELF.
+- Auditoria: bringup2 tambem alinhado ao padrao provado
+  (state completo bound antes do clear, copy dst na base do
+  staging). Suspeitos restantes se bringup2 faultar na fila
+  compartilhada: clear/copy em si -- bissectar 2a clear-only,
+  2b copy-only; registrar cbDebug no device do present.
+- Build urban-gpu7-segura.nro sha256 dd3099be (90685496 B,
+  entrega-jogo/, NAO entregue).
+
+## urban-gpu8-on: GPU ON padrao + barra especial (23/12/2026)
+- Log p57f gpu7 segura: present 50/75 normal, GPU OFF. Victor
+  quer GPU ligada e salto: T2/T3 ON por padrao sem arquivo
+  (gs_gpu_off desliga, T1 opt-in), fila compartilhada do present
+  + mutex (c0e72bd), bringup 3 estagios, watchdog 100ms, HUD
+  software. Gate: bringup=3 + submits>0, p50<=40 p95<=55 mesmo
+  clock; tela preta/watchdog = rollback.
+- Barra especial lisa (eden-hud9 255 uniforme) = mesmo pal_raw
+  tri iip generico do HP branco, corrigido 91f703d. Prova nova
+  test_special_bar_segmented: quad T8 segmentado CT24/Z16
+  generico == CT32/Z24 direto pixel a pixel, gradiente iip.
+  Se ainda lisa no Switch, trace pixel especial antes de mexer
+  na formula de modulacao (saturacao vc>128 e GS correto).
+
+- 23/12/2026 gpu8-on TRAVOU Switch de novo (fila compartilhada+mutex+bringup3+watchdog insuficientes). GPU OFF DEFINITIVO: t1/t2/t3=false no recomp, nenhum arquivo liga, so volta apos bringup isolado provado sem risco present. Build urban-segura2.nro 94be74af 90681400B gpu7 base+barra segmentada CPU, test_gif rc0 golden D1195719, strings OFF DEFINITIVO sem default ON. NAO entregue.
+- 23/12/2026 prova isolada GPU (Victor: "pq nao testa assim primeiro? sem ela eu ja sei que roda"): run_isolated_gpu_bringup no sink -- target proprio 64x64, fila present+mutex+flush, fence timeout 500ms/estagio (1 fence vazio, 2 clear magenta+readback, 3 draw quad verde+readback), log GS-GPU-BRINGUP por estagio, NAO toca VRAM/present, NAO instala sink, tiers OFF, jogo segue CPU igual segura2. Fiado no boot do recomp (MakeDefault). Build teste urban-bringup-teste.nro 8e4fbe5f 90689592B, sink compila+linka Switch, test_gif rc0. NAO entregue. Gate: log stage=3/3 + present normal = GPU desenha isolado; stage<3 nomeia culpado sem tier ligado.
+- 23/12/2026 prova bringup v2 (log lqsr stage2 64x64 travou):
+  RT proprio 640x448 como card/sink, stage2a clear-only padrao
+  present (bind+scissor+clear, sem viewport/raster/color/depth
+  extras), stage2b copy-only padrao card (barrier+copy), stage3
+  draw 640x448; staging 2MB, verts/uniform apos readback.
+  Sink -O2 Switch (sync ur_novo recomp), ar 74 objs, relink
+  manual build/switch/bin libdeko3d (nao debug), elf2nro --nacp,
+  strings stage2a/stage2b/640x448 no ELF, test_gif host rc0.
+  Build entrega-jogo/urban-bringup2-teste.nro sha256 7d97707e
+  (90689592 B, HOMEBREW). NAO entregue. Gate: log stage2a ok +
+  stage2b ok + stage3 ok = GPU desenha isolado; falha nomeia
+  clear vs copy vs draw sem tier ligado, jogo segue CPU.
+- 23/12/2026 gate GPU automatico (Victor): bringup isolado v2
+  (RT 640x448, stage2a clear-only/2b copy-only/stage3 draw) roda
+  no boot do recomp (MakeDefault); stage=3/3 -> T2/T3 sink liga
+  sozinho nesta build (fila present+mutex+flush, watchdog 100ms,
+  batch pequeno CPU, seed-skip full-cover, recusa=replay CPU);
+  stage<3/sem present/init falhou -> tiers OFF, jogo CPU. Arquivo
+  gs_gpu_off forca CPU e PULA o bringup (escape nao trava no
+  teste). Sink init bringup alinhado 640x448 (rect/copy/scissor/
+  viewport/quad/transform; era 64x64) e sincronizado ur_novo
+  recomp (diff vazio). Build: threaded -O3 + sink -O2 Switch sem
+  stale, ar 74 objs, relink manual build/switch/bin libdeko3d
+  (nao debug), elf2nro --nacp, strings gate/stage2a no ELF,
+  test_gif host rc0. Restart da VM no meio do link apagou
+  /opt/devkitpro e truncou o 1o ELF: devkitpro restaurado do
+  backup local e relink refeito (ELF 177453288 B valido).
+  Build entrega-jogo/urban-gpu-gate.nro sha256 16eb5abd
+  (90693688 B, NRO0). NAO entregue. Gate no Switch: log
+  stage=3/3 + sink ON + submits>0 dead=0 + present normal =
+  GPU ligada; falha nomeia estagio e jogo segue CPU;
+  gs_gpu_off = CPU forcado sem bringup.
+- 23/12/2026 log z721 gate: stage2a clear OK, stage2b copy-only
+  timeout 500ms na fila do present; copy pendurado envenenou os
+  presents seguintes (staging fence timeout, fallback FAILED,
+  tela preta/comandos travados) mesmo com tiers OFF. Correcao:
+  bringup E sink em device+queue PROPRIOS (own_device; fault
+  morre no device do sink, present intacto), DkCopyBuf tight
+  rowLength/imageHeight=0 (padrao present provado) em seed/
+  readback/tex/bringup. Gate inalterado: tier so apos stage3/3,
+  falha = CPU com present vivo. Build threaded -O3 + sink -O2,
+  ar 74, relink libdeko3d, elf2nro --nacp, strings device
+  proprio/stage2b no ELF, test_gif rc0. Build
+  entrega-jogo/urban-gpu-gate2.nro sha256 6de7d184 (90726456 B).
+  NAO entregue. Gate Switch: stage=3/3 + sink ON submits>0
+  dead=0 = GPU desenhando; stage<3 = CPU e present NORMAL
+  (sem tela preta) prova isolamento.
+
+## urban-gpu-rt2: clamp region + seed/merge nas bboxes (23/12/2026)
+- Log 02rt (rt): present 50/100/150, GPU2% CPU98%, submits=1155
+  tris=23028 tex_kb=0, seed/readback 2,58GB, hits=0,
+  mat=inval=epoch_seed~1155, refuse_small=146068,
+  refuse_tier=1179493, merge_us=65,6s seed_us=14,3s.
+  Diagnostico provado: classifier garante blend identidade,
+  T3 so T4/T8 tfx<=1, T2 so CT32 => TierGate/BlendReal~0;
+  SpriteAlign<=prims T2 (diverted-div_tier3=13896) => >=98%
+  do refuse_tier era ClampMode REGION_REPEAT (wms/wmt>1).
+  Aceito era ~20 tris bbox uniao fullscreen: seed+merge
+  640x448 cor+depth por batch, e recusa seguinte materializava
+  +invalidava o epoch (hits=0).
+- Correcoes (23d4382+448bbbc): mode2 REGION_CLAMP e mode3
+  REGION_REPEAT no plano+shader (MIN/MAX bits 4/14/24/34,
+  gpu_wrap_axis == WrapAxis CPU, teste exaustivo; regiao fora
+  da textura recusa ClampMode), contadores refuse separados
+  batches/prims no log, seed/dirty/readback/merge/hit so nas
+  bboxes dos tris (listas de retangulos), worth sobre area
+  util, zwrite exige seed depth nos subrects (merge sem seed
+  devolvia lixo no Z nao coberto), cache decode textura LRU8,
+  wrap fora da chave de textura. HUD software, watchdog,
+  fallback replay, golden intactos.
+- Prova: test_gif+test_gpu_classifier+test_gpu_sink_plan rc0,
+  golden_crc D1195719, sink Switch compila+linka, sync ur_novo
+  diff vazio, threaded -O3 + sink -O2, ar 74, relink manual
+  libdeko3d (nao debug), elf2nro --nacp, strings refuse_clamp
+  no ELF. Build entrega-jogo/urban-gpu-rt2.nro sha256 0d1f0aeb
+  (90714168 B). NAO entregue, aguardando revisao IA.
+- Gate log esperado: refuse_clamp~0, refuse_tier despenca,
+  batches/tris sobem (T3 texturizado, tex_kb>0), hits>0,
+  mat<<batches (def_batches/mat alto), seed_kb/readback_kb
+  por tris muito menores, merge_us/submit despenca; dead=0.
+
+## urban-gpu-rt3: teto textura 1024 (23/12/2026)
+- Log z1hu (rt2): present 50/75/100, refuse_clamp=0 (clamp
+  region pegou), mas refuse_tex=416464, tex_kb=0, seed/readback
+  1,87GB, submits=837 tris=16668 (so sprite const), hits=0,
+  mat=inval=837, merge_us=41,9s. Diverted T3=571351 prims,
+  fallback_replay 416761 batches/571690 prims: batch ~1 tri
+  (clamp_reg muda por prim, state_key quebra).
+- Causa provada: tex0_2 do combate = T4 tw=9 th=10 = atlas
+  512x1024; teto do sink era 512x512 => TexTooBig em tudo.
+  TW/TH GS <=10, teto 1024x1024 cobre toda textura GS.
+- Correcao (99a4b03): kGpuTexMax 1024x1024 (staging tex
+  4MB/slot, tex_image 1024x1024), contadores
+  refuse_textoobig/refuse_texpsm batches/prims separados,
+  cache decode LRU com teto de bytes (2M px) alem de 8
+  entradas, teste validate 512x1024 T4 e 1024x1024 aceitos.
+  Risco declarado: decode 512k texels + upload 2MB por troca
+  de textura/barreira que limpa cache (tex_dec/tex_up no log
+  decidem); merge/readback por materializacao segue custo
+  (present le VRAM), RT->present direto e o degrau seguinte.
+- Prova: test_gpu_sink_plan rc0 (novo), golden D1195719
+  (binario anterior; constante so afeta validate),
+  classifier/test_gif nao rebuildados (maquina disputada,
+  ASan compile morto), sync ur_novo diff vazio, threaded -O3
+  + sink -O2 Switch (devkitpro do backup, VM restart apagou
+  /opt), ar 74 sem duplicata, relink libdeko3d, elf2nro
+  --nacp, strings refuse_textoobig no ELF, NRO0.
+  Build entrega-jogo/urban-gpu-rt3.nro sha256 482ab69b
+  (90746936 B). NAO entregue, aguardando revisao IA.
+- Gate log esperado: refuse_textoobig=0, tex_kb>0,
+  batches/tris sobem ordens de magnitude (T3 texturizado),
+  hits>0, mat<<batches, tex_dec/tex_up baixos vs batches,
+  seed/readback por tri despenca, dead=0, barra/HUD intactos,
+  present mesmo clock vs 50/75/100.
+
+## urban-gpu-rt4: const fora, alias, P0 FWD, Texture First (23/12/2026)
+- Log bqtd (rt3): present 50/150/251 (rt2 50/75/100), retangulo
+  preto direita + personagem translucido, fps caiu. present=300:
+  diverted=5474 prims TODOS T2 sprite const (tiras 64x448 clear),
+  div_tier=0/5474/0, submits=551 tris=10948 (~20/batch), strips=
+  1094 (subrects colapsam p/ regiao: soma==area), seed 1,22GB +
+  readback 1,23GB, merge_us=27,4s (~50ms/materialize), seed_us=
+  4,7s, hits=0 mat=inval=551 epoch_seed=547, tex_kb=0, refuse_*=0,
+  flush_xfer=472 flush_cpuprim=52, clock cpu1581/gpu460, tfeed41s.
+- Causa fps provada: desvio roubava exatamente a familia que a
+  CPU ja faz barata (const_fill por pagina em bandas; const_fill=
+  0 no log porque desvio vem antes) e pagava seed+readback+merge
+  fullscreen cor+depth pixel-a-pixel swizzle por batch. Merge
+  ~87ns/px + seed ~16ns/px > raster CPU (tri ~52, sprite ~26
+  ns/px): area grande nao salva ratio; epoch nunca sobrevive a
+  barreira xfer/cpuprim (hits=0), residency nao amortiza.
+- Causa artefato (construcao): tiras de clear fbp==zbp com
+  zwrite (seed 2 retangulos fullscreen = cor+depth). Merge de
+  depth depois do de cor nas mesmas paginas sobrescreve cor com
+  Z: preto onde Z=0 e geometria seguinte rejeitada/translucida.
+  CPU pipe/const_fill tratam alias por pagina/pixel; sink nao
+  tinha guarda. Recusa FbZAlias contada (paginas da bbox do
+  plano; layout real fbp0/zbp210 passa), replay CPU.
+- Correcao (1bfd11d): sprite const nunca desvia (core nem
+  captura, contador const_cpu; worth tier2 sem textura=false de
+  defesa), worth_gpu so batch >=64 tris e >=8192px uteis (area
+  sozinha fora; continuacao hit/dirty residente segue), alias
+  acima. HUD software, fallback replay, watchdog intactos.
+- P0 encaminhamento (GPT): survey OFF zerava family/eligible no
+  log e nao provava classifier->batch->submit do texturizado.
+  Contadores sempre ligados com tier ON (family/eligible/reject/
+  submit por tier) + linha GS-FWD. Host: T3 eligible32=
+  diverted32=submit_prims32, T2 texop5, const4 CPU. T3 zero no
+  present=300 do bqtd era cena (tri_tme=11484, pre-combate;
+  stats so present300) e rt2 ja tinha diverted T3=571351: nao
+  era quebra de encaminhamento, era falta de contador.
+- P1 Texture First (GPT): texturizado nunca executou no Switch
+  (tex_kb=0 rt2/rt3). Gate stage4 upload textura+fence, depois
+  bind+quad amostrado+readback verificado, no bringup isolado
+  (retorno 3 so com textura; falha=2 tiers OFF) e no init do
+  sink nos recursos reais. Nunca bind textura recusada/perdida
+  (cache sumiu = kill contado, nao amostra tex_image velha);
+  LRU pin textura pendente e ja subida (fence/epoch); troca de
+  chave de epoch limpa cache de textura (merge pode ter escrito
+  a regiao do decode inteiro, feedback amostrado nao cobre).
+- Gemini timeline: readback/fence fora do caminho quente pelo
+  corte de desvio (const+worth); materialize segue so em
+  barreira real, epoch mantido em Materialize; telemetria
+  wait_n/mat_us/epoch no GS-GPU-SINK, refuse_alias, const_cpu.
+- Prova: test_gif rc0 golden D1195719, test_gpu_classifier rc0
+  (equivalencia pixel CPU/modelo/replay/sem-sink, P0 acima),
+  test_gpu_sink_plan rc0 (worth/const/alias novos), compilados
+  -O1 host. Sync ur_novo diff vazio, threaded -O3 + sink -O2
+  Switch (devkitpro backup), ar 74 sem duplicata dos trocados,
+  relink manual libdeko3d (nao debug), elf2nro --nacp, NRO0,
+  strings GS-FWD/const_cpu/refuse_alias/stage4a/stage4b/wait_n/
+  mat_us no ELF.
+- Build entrega-jogo/urban-gpu-rt4.nro sha256 6dad13e4
+  (90722360 B). NAO entregue, aguardando revisao IA.
+- Gate log esperado: stage4a/stage4b ok antes de tiers ON;
+  GS-FWD fam_sprconst>0 const_cpu~=fam_sprconst div_tier T2 so
+  texop, elig_tier3/div_tier3/submit_tier3 provam caminho T3 ou
+  rej_* nomeia o bloqueio; refuse_alias conta clear alias;
+  seed/readback/merge por present despencam vs bqtd, hits/mat
+  e wait_n/mat_us mostram timeline; present mesmo clock volta
+  p/ faixa CPU 50/75/100 ou melhor, sem retangulo preto.
+
+## urban-gpu-rt5 salto: segmento + cobertura + residente + direct (23/12/2026)
+- Log qhgu (rt4): present 50/75/150, elig_tier3=927279,
+  div=701284, submit_tier3=444 prims=28987, replay=672297,
+  flush_state=514235 (batch ~1,3 prim: clamp_reg do atlas e
+  afins na state_key quebravam quase toda prim), refuse_small=
+  515682, sink submits=255 tris=28798 tex_kb=1044480 (4MB x255,
+  tex_hit=0: barreira/replay limpava cache+epoch), seed 22MB
+  readback 23MB. rej_texfmt=603921 rej_feedback=530226
+  rej_blendeq=333279; rej_state/fpsm/z ~389k = sprite tex HUD
+  (software, intocado).
+- 1 Cobertura: GpuSegState por prim (clamp/alpha/test/atest/z/
+  scissor/tfx/tcc/fogcol/tex1) fora da state_key; sink agrupa
+  runs de mesmo segmento em draws com uniform proprio (seed
+  sequencial entre segmentos: seed posterior nao apaga draw
+  anterior), replay/modelo restauram por prim. Blend real de
+  tri dual-source (+-1 LSB, C=DstAlpha fora), texfmt tri todo
+  formato texel_rgba (CT/T8H/T4H c/ CLUT snapshot), feedback
+  de tri decide no sink (footprint x dirty/bbox; cruzou =
+  refuse_feedback + materializa + replay). worth recalibrado
+  (32 tris/8192px, 16/32768, 256 denso). Cache textura com
+  hash de conteudo da fonte: sobrevive barreira/epoch, nunca
+  hit velho (upload 4MB/submit morre se conteudo nao muda).
+- 2 Readback zero: barreira CpuPrim/Xfer com paginas tocadas
+  (FB/Z bbox + footprint amostrado; src/dst do xfer) disjuntas
+  do epoch NAO materializa (barrier_skip); VSync nao
+  materializa. Materialize so barreira real que toca o epoch,
+  present fallback, troca de chave, flag off.
+- 3 Present direto: RT->swapchain via presentImageView do
+  recomp (callback), gate no sink (epoch=frame apresentado,
+  draw GPU no epoch, seed da regiao nao coberta da VRAM,
+  fence watchdog 100ms); HUD CPU no frame invalida epoch ->
+  fallback materialize+scanout com HUD. Exige RT no device do
+  present: default ON apos bringup stage3, arquivo
+  gs_gpu_direct_present_off volta device proprio sem direct;
+  gs_gpu_off desliga tudo. GS-DIRECT + direct/barrier_skip/
+  refuse_feedback no GS-GPU-SINK.
+- Prova host: test_gpu_classifier rc0 (segmento clamp/alpha/
+  atest por prim submits=3, blend real, CT32, feedback
+  disjunto: modelo==CPU==replay; tier stream idem),
+  test_gpu_sink_plan rc0 (worth/hash/footprint), ASan/UBSan
+  nos dois, test_gif golden D1195719 rc0. Sync ur_novo diff
+  vazio; threaded -O3 + sink -O2 Switch, ar 74, relink manual
+  libdeko3d, elf2nro --nacp, strings GS-DIRECT/direct_present/
+  barrier_skip/refuse_feedback no ELF.
+- Build entrega-jogo/urban-gpu-rt5.nro sha256 82fbde5a
+  (90734648 B). NAO entregue, aguardando revisao IA.
+- Gate log esperado: boot direct_present=1; GS-FWD elig/div/
+  submit_tier3 sobem (maioria do combate), replay despenca,
+  refuse_small ~0, tex_hit>0 tex_kb/submit despenca,
+  barrier_skip>0 readback_kb/present ~0 no combate, direct=
+  ok/fallback e GS-DIRECT provam present sem scanout (fallback
+  nomeado quando HUD CPU no frame), HUD 100%, sem artefato,
+  present mesmo clock melhor que 50/75/150.
+
+## urban-gpu-rt6: feedback acumula, ordem copia, touch sem alloc (23/12/2026)
+- Log 5dyj (rt5): present 33/150/251 mediana enganosa; Victor
+  fps caiu + bug visual. GS-FWD present=1200: elig/div tier3=
+  21682, submit_tier3=0, replay=21682, refuse_small=21490
+  prims=21682 (batch de 1 prim), GS-DIRECT ausente, clock
+  1581/460.
+- Causa submit zero: gate flushava a CADA prim feedback
+  (dec.feedback no flush) -> batch 1 prim -> worth_gpu recusa
+  SmallBatch em tudo. Correcao: batch guarda feedback-ness,
+  quebra so na mudanca (feedback acumula entre si, separado
+  das limpas). Feedback com footprint cruzando bbox segue
+  recusando no sink e replayando em batch (correto, barato);
+  submit GPU vem das prims nao-feedback (rt4: 444 submits).
+- Bug visual: tri desviado nao materializava copia pendente
+  diferida (sprite ja fazia) -> copia flushava depois do tri
+  = ordem invertida. flush_pending_copy antes do divert tri.
+- Fps: cpu_prim_touch alocava vector por prim CPU; agora so
+  calcula com batch pendente ou epoch dirty (resident_dirty).
+- Prova host -O1: test_gpu_classifier rc0 (40 prims feedback
+  = 1 batch replay, VRAM identica CPU/modelo/replay),
+  test_gpu_sink_plan rc0, test_gif rc0, golden D1195719.
+  Sync ur_novo, threaded -O3 + sink -O2, ar 74, relink
+  libdeko3d, elf2nro --nacp, strings GS-FWD/GS-DIRECT no ELF.
+- Build entrega-jogo/urban-gpu-rt6.nro sha256 98a3bcab
+  (90767416 B). NAO entregue, aguardando revisao IA.
+- Gate log: refuse_small despenca, replay em batches grandes,
+  submit_tier3>0 no combate nao-feedback, sem bug visual,
+  present mesmo clock melhor que rt5 na tela (p95, nao mediana).
+
+## urban-gpu-rt7: sprite maioria GPU, crop textura, ordem replay (23/12/2026)
+- Log 4hrq (rt6, present=1500, clock 1581/460): present
+  33/75/251, Victor fps baixo + bug visual. Combate 1200->1500:
+  fam_blend +94160, fam_sprtex +66976, fam_sprother +27687;
+  div tier3 +74559, submit prims +50952, replay +23607,
+  refuse_small +17716 batches (~1,3 prim), tex_dec +752
+  tex_up +776 tex_hit +40 tex_kb +3,18GB (upload 4MB/submit),
+  merge +413ms, submit_us +1011ms, GS-DIRECT ausente
+  (display CT16S fbp140: gate psm CT32 nunca chama direct;
+  direct=0/2). spr_px 1,05B, tspr ~10ms/present.
+- Diagnostico sprite: sprite_fast=425880 = rej_state=rej_z
+  exatos: zte=0/zmsk=1 com zpsm Z16 + scanmsk/dthe (CPU
+  ignora) bloqueavam sprite sem depth; texfmt CT24/indexado,
+  blend 0x44 e FRAME CT24/CT16S fora. rt7: T2 sprite qualquer
+  formato texel_rgba + blend dual + tfx qualquer (shader ==
+  apply_tfx) + FRAME CT32/CT24/CT16/CT16S seed/merge por PSM
+  (CT24 preserva alfa, CT16 expand16/pack16 exato); Z so
+  bloqueia com depth (zwrite/teste!=ALWAYS, so Z24); sprite
+  CT24 alfa FF no decode (caminhos CPU) vs tri TEXA; UV
+  escalado exato por pixel no shader (passo truncado +
+  VSpanAcc fechado, int32, varying de pixel), fim do
+  SpriteAlign 1:1. Sprite const segue CPU (const_fill).
+- Feedback/small: footprint do crop amostrado (nao textura
+  inteira) com stride/altura do dono; batch pequeno aceito
+  com dirty residente (recusar custava materialize+replay+
+  invalidar); worth recalibrado; seg cap 32->64; batch sprite
+  teto 2048 prims (quad=2 tris estourava plano e replayava).
+- Textura: crop decode/upload = uniao amostrada quantizada
+  64 (shader subtrai offset), hash so paginas do crop, chave
+  sem tfx/tcc/cbp, CLUT so entradas usadas (T4 16/T8 256),
+  cache 24 entradas/4Mpx. tex_kb/submit tem que despencar.
+- Bug visual/ordem: recusa do sink materializa SEMPRE antes
+  do replay (touch disjunto pulava e merge sobrescrevia o
+  replay); replay restaura frame_psm/fbmsk/fba reais (era
+  CT32 forcado); load CLUT com cbp sobre dirty residente
+  materializa antes (paleta velha); seed/merge via scratch
+  cacheado (staging uncached ~87ns/px).
+- Direct present: gate exige epoch CT32 = frame exibido;
+  display CT16S/HUD segue materialize+scanout (seguro, sem
+  frame sem HUD). GS-DIRECT so com display CT32.
+- Prova host: test_gpu_classifier + test_gpu_sink_plan rc0
+  (stream com sprite CT24 escalado blend tfx3 FRAME CT24,
+  sprite T4 FRAME CT16S sem depth, tri tfx3: modelo==CPU==
+  replay), test_gif rc0, golden_crc D1195719. Sink Switch
+  compila+linka (build_deko3d_sink_switch, libdeko3d), shader
+  regenerado uam. NRO rt7 pendente relink no recomp (revisao
+  IA do pai antes de entregar; NAO entregue ao Victor).
+- Gate log esperado: elig/div tier2 sobe (sprtex/sprother),
+  rej_texfmt/state/fpsm/z despencam, refuse_small/replay
+  despencam, tex_kb/submit << 4MB tex_hit sobe, submit_prims
+  maioria, HUD 100% sem artefato, present mesmo clock melhor
+  na tela (p95). Se bug visual: comparar refuse_feedback,
+  direct fallback e HUD antes de culpar cobertura.
+- NRO rt7 gerado (23/12/2026, relink no recomp): sync ur_novo
+  diff vazio, threaded -O3 + sink -O2 Switch, ar 74, relink
+  manual libdeko3d (nao debug), elf2nro --nacp, NRO0, strings
+  GS-FWD/GS-DIRECT no ELF; test_gif+test_gpu_classifier+
+  test_gpu_sink_plan rc0 host ASan/UBSan, golden D1195719.
+  Build entrega-jogo/urban-gpu-rt7.nro sha256 02f98cf3
+  (90738744 B). NAO entregue ao Victor.
+
+## rt8 (24/12/2026) — 2 epochs, atlas, barreira fina, estados gratis
+
+- Diagnostico: rt7 nao testada; log rt6 4hrq present 33/75/251
+  clock 1581/460 fps baixo+bug. Auditoria rt8 achou latentes:
+  B1 rect list colapsava p/ uniao >cap e merge da uniao podia
+  escrever lixo RT nos gaps; B2 sprite desviava sem supported
+  e zpsm invalido com zte ALWAYS desenhava prim CPU pulada;
+  B3 touch impreciso (xfer dsay/page_h, cpu_prim y>>5 todo
+  PSM, CLUT desalinhado cruza pagina); B6 scratch.assign
+  zerava 4MB por flush/materialize, direct seed uncached.
+- Cortes: B1 nunca colapsa (lista exata, merge adjacente area
+  igual, readback exato em chunks rt8_rbchunks); B2
+  supported_mask puro no gate sprite/const + zpsm valido se
+  zte||!zmsk; B3 touch write/read com retangulo/PSM exatos
+  (prim footprint amostrado, xfer ssax/dsay, CLUT cbp+2);
+  B6 scratch resize sem zerar, direct seed via scratch,
+  batch clear limpa espelhos.
+- Estrutural: 2 epochs RT residentes (cena CT32 + copy/HUD
+  CT16S alternam sem materializar; evict do outro slot,
+  fallback 1 epoch se 2o RT nao aloca; rt8_ep2 hits/evicts).
+  Atlas multi-textura 1024x1024 shelf (sem flush por troca,
+  slot residente nao re-sobe rt8_atlas resets/skips; shader
+  intacto via pad=crop-slot). Barreira/recusa fina: dirty que
+  cruza leitura/escrita materializa KEEP, escrita subtrai do
+  valid (rt8_bkeep/rt8_subpx) — HUD CPU nao mata epoch nem
+  forca re-seed fullscreen. Feedback dirty-only materializa
+  keep e aceita (rt8_fbmat); auto-feedback segue recusa.
+  Xfer disjunto nao mata residencia; cruzando materializa
+  keep+subtrai dst (sem copy GPU nesta pilha).
+- Estados: FBA/DATE/AA1/FIX elegiveis (CPU ignora, bit
+  contado; strict segue fora), FBMSK byte-mask via color
+  write mask (parcial recusa), atest fail dual-pass por prim
+  (FbOnly/RgbOnly/ZbOnly, funcao invertida, rt8_dual),
+  Z16/Z16S exato se z_vmax<=0xFFFF (seed/merge read/write_px),
+  C=DstAlpha com FRAME CT24 = FIX128 (dst alfa CPU 0x80).
+  Recusados com motivo: PABE/COLCLAMP=0 (CPU pula a prim,
+  desenhar mudaria imagem), C=DstAlpha CT32/CT16 e beta
+  1+C/128 (sem fator fixed-function), Z32/ZTST NEVER.
+  Sprite const residente so com epoch vivo/dirty (frio =
+  const_fill CPU, sem repetir rt3), seed-skip quad opaco.
+  Copia fullscreen de poucos sprites nao desvia (B5: linear/
+  defer CPU ganha do decode+upload). Hash de textura memo
+  por geracao de escrita (rt8_hash skip/full).
+- Direct present2: epoch de qualquer slot == buffer exibido
+  CT32/CT16/CT16S, seed do fora-do-valido da VRAM (HUD
+  subtraido repoe no seed, nunca frame sem HUD); nunca epoch
+  de outro buffer no lugar do DISPFB (rt8_dskip psm/epoch).
+  WriteVram/Initialize/Reset invalidam epoch (keep deixava
+  valid stale). B4: HUD CT16 blend +-1 LSB pre-pack16 contado
+  (rt8_ct16blend); ping-pong epoch resolvido pelos 2 RTs.
+  Split parcial de feedback e sprite params SSBO ficam fora:
+  interface bool por batch duplicaria desenho no replay;
+  SSBO exige redesign shader/atributo (risco > ganho agora).
+- Prova host: test_gif rc0, golden_crc D1195719,
+  test_gpu_classifier + test_gpu_sink_plan rc0 ASan/UBSan
+  (modelo==CPU==replay incl. atest fail/fbmsk; rt8_pure
+  fbmsk/atest-invert/subtract/atlas/subtract_write_pages).
+  Sink Switch compila+linka libdeko3d. NAO entregue ao Victor.
+- Gate log (mesmo clock/cena, tela manda): submit_prims
+  maioria, refuse_feedback so auto-feedback, rt8_fbmat>0,
+  barrier_skip+bkeep sobem, inval/keychg despencam,
+  rt8_ep2 hits>>evicts, rt8_atlas resets~0, tex_kb/submit
+  cai, rt8_hash skip>>full, mat/readback/merge caem,
+  direct ok com psm do DISPFB ou dskip contado, HUD 100%,
+  barra especial segmentada, sem artefato. Mediana nao prova.
+- NRO rt8 gerado (24/12/2026, relink no recomp): sync ur_novo
+  diff vazio, threaded/present -O3 + sink -O2 Switch, ar 74,
+  relink manual libdeko3d (nao debug), elf2nro --nacp, NRO0,
+  strings GS-FWD rt8/GS-GPU-SINK rt8_*/GS-DIRECT rt8 no ELF;
+  test_gif+test_gpu_classifier+test_gpu_sink_plan rc0 host
+  ASan/UBSan, golden D1195719. Build
+  entrega-jogo/urban-gpu-rt8.nro sha256 90f754fc
+  (90759224 B). NAO entregue ao Victor.
+
+## rt9 (24/12/2026) — direct FRAME/CT24, feedback exato parcial, atlas LRU
+
+- Diagnostico provado (log tf5o rt8, tela branca, GPU 48,5%
+  768MHz, present 100/150/150): GS-DIRECT fbp=140 fbw=10
+  psm=10 (CT16S) direct=784/2 — DISPFB 140 e ZBP depth alias,
+  nunca exibivel; direct rt8 rodava antes da logica disp_is_z
+  do scanout CPU (FRAME 0/210 CT24) e so aceitava CT32/16/16S,
+  nunca a cena CT24. Maioria GPU ok (submit_prims tier3
+  131.480, replay=85, refuse_feedback=0), mas mat=2473
+  (fbmat=2431), readback 5,4GB, merge+rb ~64s, tex_kb 9,9GB,
+  tex_up=42366>submits, atlas resets=294, hash memo 1/45829.
+- Direct rt9: gpu_direct_choose puro — DISPFB 16-bit == ZBP
+  ativo nunca apresenta; apresenta epoch do FRAME ctx
+  (fbp/fbw/psm nao-zbp, CT24 aceito, seed strips CT24 da VRAM
+  alfa 0x80) ou fallback scanout CPU. Contadores
+  direct_frame/direct_skip_z/direct_skip_incomplete no
+  GS-DIRECT rt9 (+disp_fbp/psm, cand) e rt9_* no GS-GPU-SINK.
+  Flag gs_gpu_direct_present_off intacta. HUD nao tocado.
+- Materialize: feedback/barreira comparavam INTERVALOS de
+  paginas (gaps de stride inventados) — quase tudo cruzava.
+  rt9 paginas EXATAS (gpu_rect_pages/footprint_page_list);
+  feedback materializa SO dirty rects que cruzam o footprint
+  (parcial, resto segue dirty/residente, rt9_fbpartial/
+  fbexact_skip). Ordem/equivalencia: decode le footprint ja
+  mergeado; auto-feedback segue recusa.
+- Textura: atlas 2048x1024 (working set nao cabia em
+  1024x1024) + evict LRU de slot nao-protegido em vez de
+  reset total (rt9_atlas_evict; chave evictada some, nunca
+  bind velho). Hash memo por pagina escrita (page_write_gen
+  512) em vez de gen global que todo materialize derrubava;
+  escrita desconhecida (barreira sem touch/legado) invalida
+  tudo. CLUT segue na chave (so entradas usadas).
+- Prova host: test_gif rc0, golden_crc D1195719,
+  test_gpu_classifier rc0, test_gpu_sink_plan rc0 + ASan/UBSan
+  (rt9_pure: disp_is_z nao apresenta 140, apresenta FRAME
+  CT24 ou fallback; paginas exatas; atlas LRU). Sync ur_novo
+  diff vazio, threaded -O3 + sink -O2 Switch (build/switch),
+  ar 74, relink manual libdeko3d (nao debug), elf2nro --nacp,
+  NRO0, strings GS-DIRECT rt9/rt9_* no ELF. Eden nao rodado
+  (MemAvailable <4,5GB na sessao).
+- Gate log (mesmo clock/cena, tela manda): direct_frame>0,
+  GS-DIRECT fbp!=140 (FRAME 0/210 psm=1), submit_prims
+  maioria, replay baixo, readback_kb e tex_kb por present
+  despencando vs tf5o, rt9_fbexact_skip>0, rt8_hash skip>>full,
+  atlas resets~0, HUD 100%, barra especial segmentada, zero
+  artefato, present vs 100/150/150. Riscos p/ revisao: FRAME
+  ctx pode ser o buffer em desenho (paridade com scanout CPU
+  que apresentava o mesmo candidato; held so existia p/
+  0/CT32), alfa CT24 0x80 no present, atlas/staging maior
+  (tex 8MB, staging ~12MB/slot), evict de slot com draw em
+  fila (ordem da mesma queue protege).
+- NRO rt9 gerado (24/12/2026): entrega-jogo/urban-gpu-rt9.nro
+  sha256 f3fc398e (90771512 B). NAO entregue ao Victor;
+  revisao IA do pai antes.
+
+## rt10 (24/12/2026) — crash combate kgtk, tetos cmdbuf/listas
+
+- Log kgtk (rt9 no Switch): present 25/100/150, tela melhor
+  que rt8 mas muitos bugs de imagem, crash ao entrar no
+  combate. Ponto cego: ultimo GS-GPU-SINK/GS-FWD em
+  present=300 (diag %300); crash no primeiro trabalho de
+  combate sem contador. Present300: submit 96,8% GPU,
+  direct CT24=0 (skip_incomplete=107, direct nunca pegou no
+  combate), fbpartial=368/fbexact_skip=0, atlas evict=388 de
+  tex_up=397 (thrash 98%), hash memo 1/1020, agregado
+  52 segs/submit (cap 64), readback 712MB, mat_us 5,25s.
+- Hipoteses ranqueadas (2 auditorias read-only + codigo):
+  H1 overflow cmdbuf 64KB sem guarda (flush strips/tex/segs,
+  materialize chunk so por area, direct seed sem teto);
+  H2 listas dirty/valid sem teto (gpu_rects_add ignora cap)
+  -> O(n^2) com bboxes 3D do combate; H3 direct CT24
+  estreando no combate; H4 evict atlas de slot em voo +
+  slot encolhido no evict; pending copy escrevia VRAM sem
+  barreira do sink (valid/memo stale, merge sobrescreve).
+- Correcoes rt10 (pilha completa, sem mudar semantica):
+  cmd slot 64KB->256KB; segs/submit 64->32; chunk
+  materialize por area E contagem (128 rects,
+  gpu_rect_chunk_end puro); seed strips coalesce exato +
+  teto 1024 (fallback uniao(need)-uniao(valid), gap e VRAM
+  autoridade); direct seed coalesce + teto 128 idem;
+  subrects>32 colapsa p/ regiao forcando seed cor/depth
+  (merge de regiao sem seed mergeava gap com lixo RT);
+  listas dirty/valid >256: materializa keep + clear_valid
+  (re-seed da VRAM) antes do feedback; atlas evict nao
+  encolhe slot (upload usa dims do crop do TexEntry) e
+  protege chaves dos ultimos flushes (recent_texes);
+  flush_pending_copy faz barreira fina touch2 (write=dst,
+  read=src) antes de executar; diag GS-* a cada 30 presents
+  (era 300); telemetria rt10_maxsegs/maxstrips/maxtex/
+  maxchunk/maxdirty/maxvalid/listmat/evictprot.
+  Backend Read/Write/Reset ja tinha barreira (conferido).
+  HUD intocado, fallback CPU + watchdog intactos.
+- Prova host: test_gpu_sink_plan rc0 (rt10_pure: chunk
+  contagem 2000 rects, coalesce exato, atlas sem encolher,
+  teto listas), test_gpu_classifier rc0, test_gif rc0
+  golden D1195719. Sync ur_novo diff vazio, threaded -O3 +
+  sink -O2, ar 74, relink libdeko3d nao-debug, elf2nro
+  --nacp, NRO0, strings GS-DIRECT/GS-FWD rt10 no ELF.
+  Eden nao rodado (memoria apertada na sessao).
+- Gate log (mesmo clock/cena, tela manda): entrar combate
+  sem crash, HUD 100%, barra segmentada, zero artefato,
+  submit maioria, rt10_max* abaixo dos tetos (segs<=32,
+  chunk<=128, listas<=256+listmat), direct exato ou
+  fallback contado sem fbp=140, present vs 25/100/150.
+  Riscos p/ revisao: materialize+clear_valid frequente pode
+  custar seed; recent_texes pode forcar reset atlas;
+  diag %30 aumenta log.
+- NRO rt10 gerado (24/12/2026): entrega-jogo/urban-gpu-rt10.nro
+  sha256 f935f181 (90775608 B). NAO entregue ao Victor;
+  revisao IA do pai antes.
+- Adendo rt10 (2a auditoria): barreira Full ANTES das copies
+  de seed/atlas/direct (copy 2D x draw anterior), paginas
+  exatas normalizadas &511 (wrap VRAM 512), alloc atlas
+  transacional, direct prefere epoch ativo e seed alfa FF.
+  NRO rt10 final sha256 56872bf3 (90775608 B), substitui o
+  f935f181 acima. NAO entregue; revisao IA antes.
+- rt10b (bloqueio GPT): fallback >128 regioes NAO colapsa
+  p/ uniao (gap valid/dirty semeado com VRAM velha ou gap
+  sem seed no direct). gpu_rect_minus_list exato sempre;
+  seed direct e copies do flush em chunks por contagem
+  (128) E bytes estimados de cmd (gpu_cmd_estimate_bytes,
+  budget 192KB < slot 256KB; copy 256B, draw 1KB, overhead
+  8KB). Flush fragmentado: copies em pre-submits chunkados
+  + fence, principal so draws, sync apos main (staging).
+  Telemetria rt10b_dchunks/prechunks/maxcmd. Teste
+  fragmentado checkerboard >128 valid: cobertura exata
+  pixel a pixel sem tocar valid, chunks dentro do budget.
+  Prova: test_gpu_sink_plan rc0 + ASan/UBSan, classifier
+  rc0, test_gif rc0 golden D1195719, sink Switch linka,
+  sync ur_novo diff vazio, threaded -O3 + sink -O2, ar 74,
+  relink libdeko3d nao-debug, elf2nro --nacp, strings
+  rt10b_* no ELF. NRO rt10b sha256 3dff3d4f (90775608 B)
+  substitui rt10 em entrega-jogo/urban-gpu-rt10.nro.
+  NAO entregue; revisao IA do pai antes. Gate log:
+  rt10b_maxcmd<=196608, chunk<=128, sem crash combate,
+  HUD 100%, zero artefato/gap, present vs 25/100/150.
+- rt11 (24/12/2026, log 77lx rt10b present 33/150/250, crash
+  combate liberado, muito bug visual, ordem Joao: tudo numa
+  build revisado 100% commitada): seed com ztest (merge nao
+  devolve lixo RT), spill tbp0%32 + wrap 511 paginas exatas,
+  PABE/COLCLAMP por segmento, scissor uniao, textura antes
+  do ClampMode, crop margem 1 texel, T8/T4 tbw impar fora,
+  atlas split free-slot + recent 3 flushes, sonda blend dual
+  C>128 no bringup (recusa contada se falhar), direct nunca
+  epoch alias 140 + telemetria attempt/none/prepare/cb/no_cb
+  + fallback GS-DIRECT a cada 30, refuse_fine materializa
+  footprint+bbox antes do replay. Auditoria separada achou 3
+  bloqueadores e foram corrigidos (rt11b): direct so epoch
+  fresco (ativo ou dirty novo; HUD so no 140 = fallback),
+  cronologia A-B-A (materializa anterior na troca se dirty
+  cruza; dirty_seq=ultima escrita; barreira fina ordenada),
+  refuse_fine propaga falha (Dead, sem replay sobre VRAM
+  velha), materialize_all para na 1a falha, Z merge clamp
+  (round 2^24 & mascara virava 0). GPU%: rt11_gpu_busy_us_est
+  latencia submit->fence (teto ocupacao; % = busy/wall entre
+  2 amostras do log). Cutscene fatia0+PIX na arvore recomp
+  (sem commit la): ver relatorio do agente; TUs ps2_ipu.c +
+  ps2_ipu_native compiladas nesta build.
+- Prova rt11: test_gpu_sink_plan rc0 (rt11_pure), classifier
+  rc0, test_gif rc0 golden D1195719 (-O1 host; ASan nao rodou
+  nesta sessao), sink Switch compila+linka, sync ur_novo,
+  threaded -O3 + sink/ipu -O2, ar 74, relink libdeko3d
+  nao-debug, elf2nro --nacp, NRO0, strings GS-DIRECT rt11 +
+  rt11_gpu_busy no NRO. Eden nao rodado.
+- NRO rt11: entrega-jogo/urban-gpu-rt11.nro sha256 fbb2c412 (relink com TUs cutscene ps2_runtime/ps2_memory/ps2_ipu_glue; MOVIE-END no NRO)
+  (90775608 B). NAO entregue; revisao IA do pai antes (GPT
+  libera/bloqueia, Claude 14:10, Gemini sem repo). Gate log
+  mesmo clock/cena: direct_frame>0 sem fbp140, HUD 100%,
+  barra segmentada, zero artefato, submit maioria, replay/
+  readback/tex caindo vs 77lx, rt11_dual_c128 ok=1,
+  present vs 33/150/250, tela manda. Filme: served nao morre
+  no PIX, census IPU no log.
+- rt11 revisao GPT (24/12/2026): bloqueada por cutscene sem
+  commit, sem ASan, sem Eden. Resposta: snapshot da cutscene
+  commitado em recomp-cutscene/ipu/ (ps2_ipu.c Apache-2.0 +
+  native_mpeg2 MIT + licencas + README; census ps2_runtime/
+  ps2_memory descrito, fora do snapshot). ASan+UBSan -O1 host:
+  test_gpu_classifier rc0, test_gpu_sink_plan rc0 (rt11_pure),
+  test_gif rc0 golden D1195719 (2 UBSan pre-existentes no teste,
+  left shift negativo linhas 1470/1471), test_ipu_native_dup e
+  resync rc0. Eden NAO rodado: MemAvailable ~0,8-1,3GB na VM
+  (Eden precisa ~5GB), sem ffmpeg; prova visual segue pendente.
+  NRO regenerado do ELF rt11 (elf2nro --nacp): sha256
+  fbb2c412078595c778cb23ea39dae152b71ffe505a459d7e775617ebead0fab7
+  (90767416 B, NRO0, strings GS-DIRECT rt11 + MOVIE-END),
+  identico ao commitado em 520b57d. NAO entregue; revisao IA
+  do pai decide libera/bloqueia.
+
+## rt12 (24/12/2026) — direct psmflex, cobertura GPU, filme honesto
+
+Log tpv6: present 33/100/250 ms, direct só 117/1230, TODOS os
+fails rt11_direct_nokey=1113 (empty/zepoch=0). Causa: choice
+FRAME 0/CT32 (psm0) vs epoch da cena 0/CT24 (psm1) — a chave
+fbp+fbw+psm exata nunca casava. Correção rt12: busca do epoch
+em 2 passadas (psm exato primeiro, depois família CT32<->CT24,
+mesmo endereçamento ct32_word e mesmo RT RGBA8; CT16/CT16S
+NÃO são família, swizzle difere), seed lendo VRAM com o
+frame_psm do EPOCH, telemetria rt12_direct_psmflex /
+rt12_direct_nofbw (fbw divergente segue recusando: stride
+diferente = layout diferente). Nunca alias fbp=140/depth,
+frescor rt11b mantido. Epoch residente CT32<->CT24 NÃO
+compartilhado: semântica de alfa (seed 0x80, merge preserva
+byte) difere — flex só no direct, onde alfa é forçado FF.
+
+Cobertura: (a) texfmt T8/T4 com tbw ímpar/<2 liberado com
+prova host (footprint = superconjunto das páginas lidas,
+decode = texel_rgba; split rt12_texfmt_unknown/odd_tbw);
+(b) feedback snapshot exato: textura == próprio frame
+(tbp0=fbp*32, tbw=fbw, psm família) e crop disjunto do
+retângulo escrito e sem hit no Z => aceita
+(rt12_feedback_snapshot), cruzamento real segue recusando;
+(c) worth_gpu frio mais permissivo (região>=8192+8tris,
+>=4096+16, >=16384+4) pra epoch nascer e direct engatar;
+(d) blend real C>128 segue recusando contado — sonda provou
+clamp de out1.a em [0,1], alternativa exata (cópia do destino
++ shader) não implementada por risco. Fence: rt11_gpu_busy
+estourava (1,4e16) somando fence_ts de slot sem submit;
+agora ts válido por slot + cap pelo timeout +
+rt12_fence_ts_invalid.
+
+Filme: worker IPU tenta core3+prioridade 0x2A no Switch
+(rc no census), TEMP-DIAG só com PS2_IPU_TEMP_DIAG=1, scan de
+start code byte-wise com skip provado equivalente, census
+honesto shown_frames=csc_mb/1120 e drop real, MOVIE-END 1x
+por geração, CSC byte-aligned fast path, FNV opt-in
+(PS2_IPU_FNV=1), PIX tol exige ndiff<=128 além de diff<=1.
+
+Provas host -O1 rc0: test_gpu_sink_plan (rt12_pure),
+test_gpu_classifier, test_gif (golden D1195719),
+test_ipu_native_dup, test_ipu_native_resync; ASan/UBSan
+sink_plan + resync rc0. Sem Eden (memória). Build Switch:
+threaded/present -O3, sink/ipu/native/decoder -O2, ar 74
+objetos, relink libdeko3d (não-debug), elf2nro --nacp.
+NRO entrega-jogo/urban-gpu-rt12.nro sha256
+84abf594423fb21aef817183e15cdab67342660e4537ccf2fad40ed334b3d192
+(90759224 B, NRO0, strings GS-DIRECT/GS-FWD rt12/MOVIE-END).
+NAO entregue; revisão IA do pai decide.
+
+Gate do próximo log (mesmo clock/cena, tela manda):
+direct_frame maioria, nokey~0, psmflex>0, HUD 100%, zero
+artefato, submit maioria real, replay/readback caindo,
+gpu_busy são, present vs 33/100/250, filme served% subindo
+com shown_frames/drop honestos e worker core3 rc ok.
+
+## rt12b (24/12/2026) — bloqueio revisão rt12: direct epoch fresco
+
+Revisão bloqueou a rt12 (fedfd11): em direct_present_prepare2
+a busca em 2 passadas (psm exato primeiro, família CT32/CT24
+depois) fazia epoch exato stale/velho no mesmo fbp vencer o
+epoch flex (CT24) mais novo — pixel velho silencioso, sem
+fallback (o frescor rt11b só rodava DEPOIS da escolha, e
+exato velho mas dirty passava nele). Correção: escolha única
+pura gpu_direct_epoch_pick (gpu_sink_plan.hpp) entre todos os
+candidatos fbp+fbw (exato ou família CT32/CT24; CT16/CT16S só
+exato, nunca flex; alias Z 16-bit fbp==zbp nunca, e não
+bloqueia o outro slot; fbw divergente conta nofbw e não casa)
+pelo mais fresco: seq da última escrita maior vence, empate
+ativo depois exato. Frescor rt11b virou filtro ANTES da
+escolha (não-ativo sem dirty novo = stale fora; sem dirty e
+sem valid = vazio fora; ambos stale = fallback scanout CPU).
+Detalhe: o sink passa last_draw_seq_ novo (não dirty_seq_
+cru, que zera no materialize — epoch ativo materializado,
+conteúdo mais novo já mergeado com valid mantido, perderia
+pra dirty velho do outro epoch; entre dirty os dois seqs
+ordenam igual). Seed segue lendo VRAM com frame_psm do epoch
+ESCOLHIDO. Telemetria rt12b_direct_fresh conta quando a
+escolha difere da busca exato-primeiro antiga; nokey agora só
+sem candidato fbp+fbw+compat (stale conta empty, alias conta
+zepoch/skip_z).
+
+Prova host pura test_rt12b_pure: exato stale vs flex novo,
+exato velho dirty vs flex novo, flex stale/velho vs exato
+novo (choice CT32 e CT24), ambos stale = fallback, ativo
+materializado vence dirty velho, CT16 fora do flex, alias
+140/Z bloqueado sem bloquear o outro, fbw divergente,
+empate de seq, epochs_=1. Host -O1 rc0: test_gpu_sink_plan
+(rt12b_pure), test_gpu_classifier, test_gif golden D1195719;
+ASan+UBSan sink_plan rc0. Sem Eden (memória, como rt12).
+Build Switch mesmo caminho rt12: sync ur_novo diff vazio,
+threaded -O3 + sink -O2, ar 74 objetos, relink libdeko3d
+(não-debug), elf2nro --nacp. NRO entrega-jogo/urban-gpu-rt12.nro
+NOVO sha256
+e493e29e8368c4a7b97cccab007edf2739c9eb5f24b1fd2afba04e3225599bbf
+(90759224 B, NRO0, strings GS-DIRECT/rt12b_direct_fresh/
+MOVIE-END; substitui o 84abf594 da rt12 bloqueada).
+NÃO entregue; revisão IA do pai decide libera/bloqueia.
+
+Gate do próximo log (mesmo clock/cena, tela manda): igual ao
+da rt12 + rt12b_direct_fresh>0 prova que o conserto engatou
+sem pixel velho (HUD 100%, zero artefato), direct_frame
+maioria, nokey~0, psmflex>0, present vs 33/100/250.
+
+## rt12c (24/12/2026) — auditorias: refuse+touch, premul, census, classe blend, direct outro epoch
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+
+1. [ALTA] refuse_fine descartava touch_hint/touch_write/
+touch_read sem usar: recusa comum nao materializava dirty
+que cruza a leitura do prim CPU/xfer seguinte, escrita nao
+subtraia valid nem registrava memo, merge sobrescrevia o
+prim. Correcao: capturar touch antes de limpar e fundir via
+helper puro gpu_refuse_touch_plan (gpu_sink_plan.hpp):
+materializacao parcial = footprint u bbox u touch_read u
+touch_write (paginas &511, teto 512), subtract_valid_all(
+bbox_wr u touch_write) (registra memo por pagina dentro).
+Telemetria rt12c_refuse_touch/paginas. Teste: dirty so no
+touch_read entra; touch_write entra no subtract; wrap; teto.
+2. Premul clamp: out0.rgb=Src*(base+k*C/128)/255 em RT UNORM
+clampa fora de [0,1] antes do blend; nocivo so com termo dst
+de sinal oposto (premul<0/beta>0 ou premul>1/beta<0), resto
+o clamp final absorve. gs_alpha_premul_unsafe (alpha.hpp)
+recusa contado no classificador (kRejBlendEq, survey
+premul_px/prims/alpha_reg) e no plano (recusa PremulClamp,
+rt12c_premul/alpha_reg). Dominio C>128 com fator dual segue
+da sonda estagio5 (ja provou clamp de out1.a: dual C>128
+recusado contado, alpha 0x44 incluso). Modelo host com clamp
+out0/out1 exaustivo A/B/C/D x FIX x As x Src x Dst contra
+gs_alpha_blend_eq: suportado fora do dominio dual = +-1 LSB
+sempre; conjunto explicito (sup=361 premul_ref=54 dual=94 na
+grade do teste). Sonda estagio5 ganhou probe2 (clamp out0>1:
+dst255 src200 As255 -> 145 sem clamp, 255 com) e pixels
+logados rt12c_probe_px=probe1/probe2.
+3. Census filme: ps2_ipu_native_pictures devolvia
+g_dec_pictures (reset zera) e delta u64 cur-base underflowava
+(drop astronomico). Agora devolve g_cum_pics cumulativo
+monotonico + delta clampado em st_format. Snapshot
+recomp-cutscene sincronizado com a arvore recomp.
+4. state_key por classe blend (0 sem/identidade, 1 dual
+C>128, 2 outro real): recusa dual nao arrasta batch inteiro.
+Contador rt12c_dual_refused_prims/colateral (colateral ~0
+prova isolamento; stream sintetico alternando identidade/
+dual fragmentou submits 4->18 no teste -- sink agrega pend
+entre batches, gate confere flush_state/refuse_small).
+5. Direct com dirty do outro epoch cruzando o frame exibido:
+predicado puro gpu_direct_other_dirty_crosses (paginas
+exatas cor/Z); se cruza, materializa os dois em ordem
+cronologica antes do seed e forca re-seed do frame da VRAM,
+falha = fallback scanout. rt12c_direct_other_mat conta.
+
+Mantidos: HUD intocado, golden D1195719, fallback/watchdog,
+nunca alias140, blend C>128 recusado (sonda), NVDEC fora.
+Host -O1 rc0: test_gpu_sink_plan (rt12c_pure), test_gpu_
+classifier, test_gif golden, test_ipu_native_dup/resync,
+sintaxe ps2_ipu.c; ASan+UBSan sink_plan rc0. Sem Eden
+(memoria). Build Switch: sync ur_novo diff vazio, threaded
+-O3 + sink/ipu/native -O2, ar 74 objetos, relink libdeko3d,
+elf2nro --nacp. NRO entrega-jogo/urban-gpu-rt12.nro NOVO
+sha256 e5f6c3a9d83827f8e4be538b9c844e1be1eea2eb8eb24b4d539d57937284277b
+(90796088 B, NRO0, strings rt12c_/MOVIE-END/GS-DIRECT;
+substitui e493e29e da rt12b).
+
+Gate do proximo log (mesmo clock/cena, tela manda): igual ao
+da rt12b + rt12c_probe_px logado (esperado clamp: probe1
+~127, probe2 255, dual segue recusado), rt12c_dual_
+colateral~0, refuse_premul/survey premul so equacao nociva,
+rt12c_refuse_touch>0 sem artefato, rt12c_direct_other_mat
+sem frame velho, census drop sao (sem underflow), HUD 100%,
+zero artefato, direct maioria, present vs 33/100/250.
+
+## rt13 (24/12/2026) — log tbb2 piorou: touch linear com gaps
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+Log rt12 tbb2 present 33/250/250 vs rt11 tpv6 33/100/250,
+mesmo com clock MAIOR (1785/768 vs 1581/460). Diagnostico:
+1. Touch do rt12c entrava como intervalo LINEAR de paginas
+(rect_pages first..last cell) incluindo gaps de stride
+(fbw=10, bbox estreito ~5x paginas reais): refuse_mat
+1642 vs 77, fbpartial 1309 vs 7, subpx 248M vs 25M,
+readback 1.115GB vs 0.881, merge 6.70s vs 5.72. Mesmo erro
+de gap que a rt9 tirou do materialize. Correcao:
+rect_page_ranges exato por linha de pagina (cpu_prim_touch +
+xfer) e wr exato coalescido no refuse_fine.
+2. state_key por classe blend separava 0/2 sem ganho
+(colateral ja 0): batches 11257->22876, segs dobrou.
+Correcao: so classe 1 (dual C>128) separa; 0/2 dividem
+batch (alpha por segmento no sink).
+3. Direct 322/1200 e diluicao: presents 1-796 pre-GPU sem
+epoch (submits=0, nokey=796); gameplay 322/404=79.7%
+direct. psmflex=0 porque epoch cena era exato CT32.
+Telemetria rt13_nokey=noepoch/wrongkey/wrongpsm.
+Mantidos: HUD, golden D1195719, fallback/watchdog, dual
+C>128 recusado (probe 0xff7f7f7f/0xffffffff, 612876 prims
+replay = maior recusa restante, multipass proximo degrau),
+tex thrash (tex_up 16550, evict 2268) sem mudanca nesta
+pilha. Host -O1 rc0 test_gpu_sink_plan (rt13_pure),
+test_gpu_classifier, test_gif; ASan+UBSan sink_plan rc0.
+Sem Eden (memoria). Revisao independente read-only LIBERA.
+Build Switch: sync ur_novo diff vazio, threaded -O3 +
+sink -O2 (devkitpro do backup, /opt sumiu), ar 74, relink
+libdeko3d nao-debug, elf2nro --nacp. NRO
+entrega-jogo/urban-gpu-rt13.nro sha256
+952ab2b35634b1fef897cb71c51bf6687b5577f909881655fa3f83685cb95373
+(90767416 B, strings rt13_nokey no ELF).
+Gate proximo log (mesmo clock/cena, tela manda): p95 voltar
+<=100, refuse_mat/fbpartial/subpx despencando, batches
+caindo, direct gameplay >=80%, rt13_nokey noepoch so
+pre-GPU, HUD 100%, barra segmentada, zero artefato.
+
+## rt13 bloqueio GPT (24/12/2026) — rect_page_ranges sem teste
+
+GPT bloqueou teste controlado da rt13: a correcao central
+(rect_page_ranges exato por linha de pagina) nao tinha teste
+proprio, so rt13_pure do nokey class. Resposta: teste novo
+test_rt13_rect_page_ranges em tests/test_gpu_sink_plan.cpp com
+oraculo independente pixel a pixel (uniao dos ranges ==
+conjunto exato de paginas tocadas, sem gap de stride e sem
+pagina faltando): caso tbb2 (bbox 64px fbw=10: exato 14
+paginas vs linear 131, gap pagina 5 fora), fullscreen
+contiguo [0,140), append FB+Z, spill base%32!=0, geometrias
+CT32/CT24/CT16/CT16S/T8/T4/Z32/Z16/Z16S, clip negativo,
+degenerado 1px, subconjunto do rect_pages linear e varredura
+deterministica 400 casos vs oraculo. ASan+UBSan -O1
+-fno-sanitize-recover=all: test_gpu_sink_plan rc0
+(rt13_rect_page_ranges OK) e test_gpu_classifier rc0.
+Sem mudanca de codigo de producao, NRO rt13 952ab2b3 segue o
+mesmo, NAO entregue; revisao IA do pai decide libera/bloqueia.
+
+## rt14 (24/12/2026) — log ssnl: GPU 5% CPU 95%, direct ok
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+Log rt13 ssnl present 33/250/251, CPU 1581 GPU 460 MEM 1600,
+foto Horizon CPU 95% GPU 5%. Direct 535/1380 acumulado e
+dilicao pre-GPU (nokey 845/0/0); gameplay direct ~78%.
+Gargalo e vai-e-volta CPU<->GPU ~10,4MB/present: tex upload
+5,89MB/p (38,2 up/p, 35,7 dec/p, dec/up=0,95), readback
+3,26MB/p, seed 1,29MB/p; mat 20,8/p (flush_mat ~11,8 +
+refuse_mat ~7,4), submit_us 27,9ms/p, wait 7,1ms/p.
+Diagnostico em 3 auditorias read-only:
+1. Atlas resetava como caminho normal (resets=689, 37,6
+uploads e 5,94MB por reset): protecao recent 3 flushes
+protegia 43 chaves > working set 38/p, alloc_evict so
+reusava 1 slot que coubesse, fragmentos nunca coalesciam,
+cache decode teto 24 entradas. Correcao: protege SO pend
+(copies/draws mesma fila em ordem, present nunca amostra
+tex_image), coalesce_free de free adjacentes, evict
+best-fit teto 2x, cache decode 128 entradas mantendo
+4M px, telemetria rt14_atlas_coal/fail=prot/nofit.
+2. CLUT disparava materialize_all ~12/p comparando cbp com
+faixa inteira FB/Z (160 paginas), mesmo batch vazio.
+Correcao: overlap exato cbp+2 x bbox batch (rect_page_ranges
+FB+Z) ou resident_overlaps; touch de leitura; barreira
+parcial materializa so dirty que cruza o touch (CpuPrim/
+Xfer/Materialize com touch; Materialize sem touch segue
+full). Telemetria rt14_clut_mat=flush/skip,
+rt14_barrier_partial/pages.
+3. Dual C>128 conhecido-recusado (sonda clamp) pagava
+plano+refuse_fine 189 batches/p; refuse_small 583/p segue
+correto (aceitar explodiria textura). Correcao: sonda=0
+nao desvia dual (CPU direto, rt14_dual_cpu), wait_fence
+pula redundante (22/60 waits/p, rt14_fence_skip),
+subtract_write_pages uma passada exata. Nao habilitar
+dual, nao baixar worth_gpu, nao subir agg/anel.
+Revisao independente BLOQUEOU a primeira versao: parcial
+cross-epoch A-B-A (epoch velho mantem rect stale que
+mergeia depois por cima do merge novo). Correcao:
+materialize_partial_ordered com guard
+gpu_partial_cross_guard nos 3 sites parciais (barreira,
+refuse_fine, feedback): novo parcial + dirty cruzado ->
+velho FULL antes, contador rt14_cross_full.
+Host -O1 rc0 sink_plan (rt14_pure: atlas pend/coalesce/
+best-fit/oraculo 2000 ops sem sobreposicao, paginas wrap,
+fence, subtract vs oraculo pixel, cross guard),
+classifier (rt14_dual_clut: sonda 0 CPU pixel igual,
+CLUT skip/flush exato), gif golden D1195719;
+ASan+UBSan sink_plan/classifier rc0. Sem Eden (memoria).
+Build Switch: sync ur_novo diff vazio, threaded -O3 +
+sink -O2 (devkitpro restaurado do backup 2x, VM restart
+apagou /opt e matou 1 build), ar 74, relink libdeko3d
+nao-debug, elf2nro --nacp, NRO0, strings rt14 no ELF.
+NRO entrega-jogo/urban-gpu-rt14.nro sha256
+21bff0923dc45d09dd086d8d2b2ce48c514481d2e43829418b53c89d0807d74b
+(90767416 B).
+Gate proximo log (mesmo clock/cena, tela manda): combate
+sem crash, HUD 100%, barra segmentada, zero artefato,
+direct gameplay alto, resets/present <<1,
+skips/(skips+up) >>10%, tex_dec/tex_up e MB tex/p caindo,
+mat/readback/flush caindo, refuse_blendreal e
+dual_refused ~0 sem replay total subir, rt14_cross_full
+medido, present p95/p99 vs 33/250/251.
+
+## rt15 (24/12/2026) — log dn1d: p95 250->150, reset segue
+
+NAO entregue; revisao IA do pai decide libera/bloqueia.
+Log rt14 dn1d present 33/150/250, CPU 1581 GPU 460 MEM 1600,
+direct 198/1710 acumulado (1380 pre-GPU); gameplay ~330
+presents, direct 60%. rt14 corrigiu decode (tex_dec 1,2/p),
+agregacao (submits 3,6/p) e mat (7,9/p), mas nao o reset do
+atlas: resets=306 = fail_prot160+fail_nofit146, ~0,93/p, cada
+reset re-sobe ~37 texturas (tex_up 34,9/p, tex 5,45MB/p,
+skips 15,9%). mat_us 16,3ms/p (merge 80%), seed 1,14MB/p,
+subpx ~110% do frame/p, inval 0,64/p, direct noepoch.
+Diagnostico em 3 auditorias read-only:
+1. Atlas: alloc_evict so reusava 1 slot >= crop; fragmento em
+L nao coalesce; na falha sink flushava o pend e resetava
+incondicional sem retry. Correcao: alloc_evict_multi (libera
+vitima LRU nao-protegida, coalesce, retry; budget 4 vitimas
+com pend vivo p/ nao evictar todos os nao-protegidos no
+fail_prot), flush+retry sem protecao antes do reset (reset
+so crop>atlas), telemetria rt15_multi/retry/texcopy/barrier.
+2. Epoch limpo morria: prim CPU sem batch/dirty nao setava
+touch e barrier(CpuPrim) invalidava os 2 epochs (direct
+noepoch, epoch_seed 0,59/p). Correcao: resident_valid
+append-only (ABI) com valid nao-vazio; core calcula touch
+tambem com epoch valido, barreira parcial so subtrai wr.
+3. Touch FB+Z incondicional em write subtraia valid cor+depth
+(ciclo seed->mat->subtract). Correcao: touch exato por plano
+(Z write so sem zmsk, Z read so zte+ztst!=ALWAYS, FB write
+so sem fbmsk total, FB read blend/pabe/fbmsk/atest-fail).
+4. Merge/seed: branch PSM fora do loop (CT32 direto, CT24
+preserva byte alto, CT16 pack/expand), z24 quantize double
+sem lround (oraculo vs lround; float +0.5 some acima 2^23).
+Revisao independente LIBEROU (multi/flush-retry seguro mesma
+fila, protegido intacto, touch sem omissao, seed/merge bit a
+bit, ABI append-only); ressalvas aplicadas: budget vitimas,
+resident_valid so valid nao-vazio. Host -O1 rc0 sink_plan
+(rt15_pure multi-oraculo 2000 ops + z24), classifier, gif
+golden D1195719; ASan+UBSan sink_plan rc0. Sem Eden.
+Build Switch: sync ur_novo diff vazio, threaded -O3 + sink
+-O2 (devkitpro do backup), ar 74, relink libdeko3d
+nao-debug, elf2nro --nacp, HOMEBREW, strings rt15 no ELF.
+NRO entrega-jogo/urban-gpu-rt15.nro sha256
+67c7db5b70651d14b86f5ab39b009227f8d39fa91b0233c6986d87c4c8d44485
+(90771512 B).
+Gate proximo log (mesmo clock/cena, tela manda): resets ~0,
+tex_up/p e tex MB/p caindo vs 34,9/5,45, mat/subpx caindo,
+direct gameplay subindo vs 60%, inval/epoch_seed caindo,
+present vs 33/150/250 sem regressao p50, HUD 100%, barra
+segmentada, zero artefato. rt14_atlas_fail agora conta
+tentativa resgatada pelo multi, nao reset.
+
+## rt16 (24/12/2026) — log 57kd: rt15 cumpriu, trocou reset por thrash
+
+Gameplay presents 840->1200 (~151ms/present, clock
+1581/460/1600), direct gameplay 78% (731 inclui 450 idle;
+p50 25 e idle, gameplay p50 33, p95 250, fila GS 7-8/8).
+rt15: resets 306->0, inval 192->1, epoch 351->3, direct
+60->78%. Mas WS ciclico ~1,85Mpx/p = atlas 2048x1024 inteiro
+re-subido/present: tex_up 41,8/p, tex 7,24MB/p, evict~upload,
+multi 32,6 vitimas/p (max 67), retry 2,46/p, split 31,4/p.
+LRU em loop ciclico maior que o atlas e a pior politica.
+Sink ~49ms/p: submit 32,7 + mat 16,2 (merge 12,1, seed 6,2,
+texcopy 2,1); mat 12,1/p barreira fina; subpx 639k/p=2,23x
+frame (subtract por celula de pagina 64x32); seed 1,33MB/p,
+readback 2,20MB/p. BUG classify: classify_calls so contava
+em survey.note() (survey ON) => OFF pagava 2 steady_clock/
+prim e classify_us x64. Sprite feedback ~338 prims/p no
+combate recusava batch inteiro sem ser plano-consciente.
+
+Pilha rt16 (NAO entregue): atlas 2048x2048 (+8MiB imagem;
+staging tex mantido no teto rt15 8MiB/slot com chunk de
+upload no add_plan + guard kill, crop max 4MiB cabe sozinho;
+falha alloc atlas = init false contado, CPU intacto);
+telemetria ocupacao atlas (slots/px vivos, livres, maior
+free); fix classify sampling (contador sempre, note() nao
+conta); subtract valid por retangulo exato bbox n scissor
+por plano (GpuWriteRect FB/Z, familia CT32/CT24 casa, Z24
+nao casa CT24; sem casamento = celula antiga; particao por
+fonte no refuse_fine p/ escrita alheia na mesma pagina nao
+ficar stale; ABI append-only set_barrier_touch3); merge/
+seed CT32/CT24/Z24 por pares/bloco 8x8 (col32 par =
+palavras consecutivas; CT24/Z24 preservam byte alto, CT16
+intacto; direct alfa FF por pares); feedback plano-
+consciente (hit FB so recusa se escreve cor, hit Z so se
+escreve Z; escrita derivada dos segmentos c/ fbmsk e
+dual-pass atest FbOnly/ZbOnly/RgbOnly, NEVER/ALWAYS;
+snapshot decode apos materializar footprint e antes do
+draw == CPU se fonte nao muda no batch; telemetria do
+ultimo recusado fbp/tbp0/psm/bbox/crop); submit fatiado
+strips/verts/encode; gsl 4096->6144 (cauda rt16 nao
+trunca).
+
+Provas: host -O1 test_gpu_sink_plan rc0 (oraculos novos:
+ciclico 56 chaves velho up/r=56 novo=0, subtract exato
+pixel vs celula/CT16/wrap/alias, pares bit a bit vs
+ct32_word, feedback planos/decisao), test_gpu_classifier
+rc0 (classify_calls=130 survey OFF e ON), test_gif rc0
+golden D1195719; ASan+UBSan sink_plan+classifier rc0.
+Revisao do diff relendo: bloqueadores achados/corrigidos =
+particao subtract por fonte, pend_texes tex-only clear,
+snapshot com z_hit sem escrita Z, gsl truncando cauda,
+gsl sem ';' (build Switch pegou). Build Switch: devkitpro
+restaurado do backup, sync ur_novo diff vazio, threaded
+-O3 + sink -O2, ar 74, relink libdeko3d nao-debug (1o
+link pegou libdeko3dd do dir Debug, refeito), elf2nro
+--nacp, NRO0/HOMEBREW, strings rt16 no ELF. Eden nao
+rodado (MemAvailable <1GB). NRO
+entrega-jogo/urban-gpu-rt16.nro sha256 52f249f3
+(90791992 B), NAO entregue.
+
+Gate proximo log (mesmo clock/cena): tex_up/p<10,
+evict/retry ~0, subpx/mat/submit caindo, direct gameplay
+>=78%, HUD 100%, zero artefato, tela manda.
+
+## rt16b (24/12/2026) — bloqueador revisao rt16: subtract exato ignorava alias wrap &511
+
+Revisao achou: xfer dsay=1664 fbw=10 CT32 rect {0,1664,64,1696}
+casa base/fbw/psm do epoch, mas pagina fisica 52*10=520&511=8
+= celula epoch x512-576 y0-32; subtract exato subtraia so o
+rect (total=0) e o valid seguia cobrindo a celula = stale.
+Correcao minima em gpu_draw.hpp: rect casado so e exato dentro
+do ciclo canonico sem alias do plano
+(gpu_write_rect_exact_for_plane = matches + x1<=fbw*64 e toda
+pagina row*fbw+col<512, teste por pagina; base wrap segue
+exato porque (base+p)&511 e bijecao p/ p<512; T8/T4 nunca
+exato). Fora do ciclo cai no nao-casado: celula inteira &511
+nos dois planos. Extra simetrico: paginas de rect exato ainda
+subtraem celula valid nao-canonica (col>=fbw ou pagina>=512)
+que aliasa a mesma pagina fisica. Vale cpu-prim/refuse/xfer:
+todos funilam em subtract_write_exact via subtract_valid_all.
+Nota: teto y1<=ph*(512/gcd(fbw,512)) NAO bastava (fbw10 daria
+8192 e o caso dsay1664 passaria exato); o teste por pagina
+row*fbw+col<512 e o ciclo sem alias de verdade.
+
+Teste host novo em test_rt16_pure: caso dsay1664/fbw10
+(exact=0, total=2048, celula 512,0 fora, vizinhas intactas,
+depth intacto e variante zbp=8 perdendo celula Z, rect Z fora
+do ciclo), fronteiras do ciclo (pagina 510 exato, 512 nao,
+x>fbw*64 nao, straddle nao), valid nao-canonico aliasado por
+rect exato, varredura wrap fbw{1,3,10,16,32} x base{0,210,510}
+x dsay{0,416,1600,1632,1664,2048} x dsax{0,fbw*64-64,fbw*64}
+com oraculo por celula. Provas: host -O1 test_gpu_sink_plan
+rc0, test_gpu_classifier rc0, test_gif rc0 golden D1195719;
+ASan+UBSan sink_plan rc0. Build Switch mesmo padrao rt16:
+sync ur_novo diff vazio, threaded -O3 + sink -O2, ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp, HOMEBREW/NRO0,
+strings rt16 no ELF. Eden nao rodado (MemAvailable ~0,4-1GB
+< 4,5GB). NRO entrega-jogo/urban-gpu-rt16.nro sha256
+62352322710a0dbaa9871bb414024e40d7bfd67f8437e16990d30bc15a7d37ad
+(90791992 B), substitui o 52f249f3, NAO entregue ao Joao.
+
+## rt17 (24/12/2026) — log rhv4: medir/hipotese/delta/validar (visao GPT)
+
+Log rhv4 rt16b present 33/250/251 direct 166, clock
+1581/460/1600. Janela comparavel 180 presents desde inicio
+direct: 143,1ms/present vs rt15 149,7 (-4,4%), direct ~78%,
+submit_prims/p igual (cena mesma). rt16 cumpriu textura
+(tex_up 44,9->22,0/p, mat 17,5->12,1ms/p) mas replay
+348->507/p, refuse_small 7->185 prims/p, refuse_mat
+198->1037 prims/p: ganho trocou de bolso. Sink contabiliza
+~1/3 do frame; ~90ms/p do GS worker invisiveis
+(plan/add_plan/barrier/refuse/direct sem timer).
+Atlas rhv4: vivo 51%, free 13%, NAO REPRESENTADO 35%
+(vaos de shelf), snapshots free=0 evictando vivo;
+evict~tex_up, decode acerta 95,6% -- residencia, nao decode.
+
+Hipotese verificavel: fragmentacao shelf + fatia invisivel
+sao o teto; delta minimo sem tocar shader/HUD/fallback:
+1. Atlas guillotine/free-rect best-fit, split sempre
+   representado, invariante live+free==total.
+2. Timers inclusivos por batch plan/add/refuse/barrier/
+   direct (aninhados, dupla contagem declarada) +
+   histograma refuse_small + censo imagens/variantes
+   (imagem+params) p/ decidir cache-imagem vs paleta-shader
+   e threshold small com dado.
+Revisao independente BLOQUEOU 1a versao: sentinel best-fit
+(score negativo de exact-fit anulava best-fit); corrigido
+INT64_MAX + teste exact-fit + censo com break/params_key.
+Host -O1 sink_plan/classifier/gif rc0 golden D1195719;
+ASan+UBSan sink_plan rc0. Eden nao rodado.
+Gate proximo log (mesmo clock/cena, janela 180 desde
+direct, tela manda): tex_up/p<10, evict/multi/retry ~0,
+unrepresented=0, rt17_us somando a fatia invisivel,
+ms/present caindo >=15 sem replay subir, direct>=78%,
+HUD 100%, barra segmentada, zero artefato.
+
+Build rt17 (24/12/2026, aprovacao Joao "aprovo sempre"):
+devkitpro restaurado do backup p/ /opt, sync ur_novo diff
+vazio (3 arquivos rt17), threaded -O3 + sink -O2, ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp, HOMEBREW/NRO0,
+strings rt17_us/rt17_img no ELF. Host fresco -O1
+sink_plan/classifier/gif rc0, ASan+UBSan sink_plan rc0.
+Revisao independente read-only LIBERA (oraculo 3x4000 ops
+ASan: zero overlap, protegido nunca evictado, invariante
+live+free; format_stats 176=176; ressalvas: censo polui
+add_us, hist conta tris, check protegido do teste vazio).
+NRO entrega-jogo/urban-gpu-rt17.nro sha256
+44469e196fcd6f7e23a3f7882e86ea3cdc3f41bc3d7bcfa7a6815901dc01a7ba
+(90791992 B), NAO entregue ao Joao. Eden nao rodado.
+
+rt18 (24/12/2026, log rt17 q7yw present 33/250/251,
+direct229, clock1581/460/1600): janela GPU 270 presents
+135,0ms/p, direct74,4% (rt16b 143,2/77,8% -- gate >=15ms e
+direct>=78% NAO cumpridos; tex_up9,2/p<10 e unrepresented0
+cumpridos). Timers inclusivos: barrier56, add41, strips19
+ms/p; barrier_skip548/p, valid max668. Joao: textura
+piscando bugada. Causa atlas: multi-evict destrutivo
+queimava 4,03 vitimas/retry (evict9,3/p retry1,7/p com
+51% livre fragmentado) + retry sem protecao destruia WS.
+Pilha rt18: minus/subtract sem alocacao p/ disjunto,
+coalesce O(n log n) faixas, subtract skip por prefixo de
+paginas + coalesce valid>96, seed base+grown, barrier
+bitmap512+retorno cedo+guard lazy, hit amostra1/64, memo
+reverso/substitui/reusa foot, censo unordered_set,
+subrects saida cedo>32, atlas coalesce ordenacao + vitima
+adjacente rank0 + multi transacional rollback + retry
+protege prev_texes. Telemetria rt18=fast_skip/hit_sample/
+hash_words/adj_victim (hits nao comparavel rt17).
+Host sink_plan/classifier/gif rc0, ASan+UBSan rc0, oraculo
+rt18 minus/coalesce pixel + atlas rank>0 preserva vitimas.
+Revisao independente LIBERA teste controlado (oraculos
+proprios ASan; ressalva alloc_evict single sem adjacencia).
+Build: devkitpro backup, sync ur_novo, threaded-O3
+sink-O2, ar, relink libdeko3d, elf2nro HOMEBREW/NRO0,
+strings rt18=. NRO entrega-jogo/urban-gpu-rt18.nro sha256
+0e8b9b8f0029f396f49766cc783e55ae26bebb398c99d0ad684bca59366dd46c
+(90808376 B), NAO entregue. Eden nao rodado.
+Gate proximo log mesmo clock/cena, tela manda: flicker
+zero, evict/p<2 retry/p<0,2 tex_up/p<3, barrier/add/strips
+caindo vs 56/41/19, ms/p caindo, direct>=78%, HUD100%,
+barra segmentada, zero artefato. Se flicker persistir com
+evict~0: hipotese direct x scanout valid stale, A/B direct
+off.
+
+rt18b (24/12/2026, bloqueio GPT rt18): rollback do atlas
+transacional era incompleto -- snapshot depois do alloc_evict
+inicial deixava fail_*/coalesces/multi_max/shelf fora, e o
+teste de rollback so tinha vitimas protegidas (zero eviction
+real). Correcao: snapshot ANTES da primeira eviction cobrindo
+slots/clock/evictions/splits/coalesces/fail_protected/
+fail_no_fit/multi_victims/multi_max/adj_victims/shelf_x/y/h
+(multi_calls fora de proposito: a chamada aconteceu);
+rollback restaura tudo, sucesso intacto. Teste novo vitima
+NAO protegida: pedido 2048x512 protege 33/44, loop evicta
+11/22, falha, rollback ressuscita as duas e zera contadores;
+revisor provou que o teste FALHA no header antigo
+(fail_protected/multi_max vazando). Revisao independente
+LIBERA. Host sink_plan/classifier/gif rc0 golden D1195719,
+ASan+UBSan sink_plan rc0. Build: sync ur_novo (1 arquivo),
+threaded-O3 sink-O2, ar 74, relink libdeko3d nao-debug,
+elf2nro --nacp HOMEBREW/NRO0, strings rt18=. NRO
+entrega-jogo/urban-gpu-rt18.nro sha256
+c063955da6df51619170040214aaa375d3f10168191eb7c66a838cb2d8a6839a
+(90595384 B), NAO entregue. Eden nao rodado. Telemetria:
+fail_*/evictions/multi_* nao contam tentativa multi falha
+(so multi_calls); queda vs rt18 esperada, nao regressao.
+Gate proximo log igual rt18 (flicker zero, evict/p<2,
+retry/p<0,2, tex_up/p<3, barrier/add/strips caindo,
+direct>=78%, HUD100%, zero artefato, tela manda).
+
+rt19 (24/12/2026, Joao ainda ve textura piscando pos-rt18b;
+tres furos auditados, pilha unica, HUD/fallback/watchdog
+intocados, NVDEC fora):
+1. DIRECT x HELD STALE (hipotese principal): Present direct
+sucesso retornava cedo sem invalidar held/cache do scanout
+CPU; fallback exibia held velho (ate held_age>6, cinza sem
+teto) ou cache hit (!dirty_ pos-direct) pre-direct --
+alternancia direct atual x held/cache velho = piscando.
+Gate puro GpuPresentStaleGate: direct sucesso invalida
+held+cache contado (rt19_inv no GS-DIRECT); guards
+anti-cinza/preto do CPU puro intactos (held pos-direct
+vazio nao vira frame vazio no anti-cinza).
+2. ATLAS FRAME-SET: prev_texes sobrescrito a cada flush e
+1a alocacao protegia so pend (alloc single matava quente
+A/B). prev = uniao acumulada FIFO teto128 (re-uso move p/
+fim), 1a chamada protege pend u prev, find_peek sem bump
+nos loops chunk/flush, mesma protecao no LRU de decode,
+contador rt19_retry_unprotected (gate ~0).
+3. VALID STALE CROSS-EPOCH (mecanismo achado): draw GPU no
+ativo nao subtraia valid do outro nem materializava dirty
+dele cruzando o dst (so CPU/xfer subtrai os dois; A-B-A so
+dirty x dirty com os dois sujos). Outro limpo-valido sobre
+paginas escritas = valid stale, seed pula reposicao; outro
+dirty cruzando dst = seed/blend le VRAM velha e merge dele
+reverte gap. Gate conservador contado em add_plan pos-
+selecao de epoch: dirty cruzado materializa outro antes
+(rt19_cross_mat), valid cruzado subtrai paginas do dst do
+valid do outro (rt19_cross_valid_sub/px); telemetria
+rt19=retry_unprot/prev_texes/cross_mat/cross_sub/cross_px.
+Provas host: test_rt19_pure (trace direct->fallback sem
+held/cache; atlas A/B single-fit sem prev mata quente, com
+pend u prev mata frio; FIFO/find_peek; tabela cross +
+subtract valid fullscreen), sink_plan/classifier/gif rc0
+golden D1195719, ASan+UBSan sink_plan rc0. Revisao
+read-only do diff na mesma sessao (spawn indisponivel na
+profundidade): LIBERA com ressalvas -- protecao 128 pode
+forcar flush-retry (contador prova), gate cross pode
+materializar outro em alternancia cena/HUD (contador
+prova custo), cinza pos-direct renova held com o cinza
+atual (verdade da VRAM materializada, nao stale).
+Build: devkitpro restaurado backup, sync ur_novo 4
+arquivos diff vazio, threaded -O3 + sink -O2, ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp HOMEBREW/NRO0,
+strings rt19=/rt19_inv no ELF. NRO
+entrega-jogo/urban-gpu-rt19.nro sha256
+330ab0250cbd394aaa495a05ced7630cee794682a0b59d0cad616735c9975e59
+(90812472 B), NAO entregue ao Joao. Eden nao rodado.
+Gate proximo log (mesmo clock/cena, tela manda): flicker
+zero, direct>=78%, evict/p<2, retry desprotegido ~0,
+tex_up/p<3, HUD 100%, barra segmentada, zero artefato.
+
+rt20 (24/12/2026, log 03b0 present33/250/250 direct537/1110
+gameplay=48%, video: camadas somem independentes -- cenario
+sem HUD 55%, completo 31%, so personagens 9%, so chao 6%;
+personagens sempre, overlay sempre): rt19 removeu mascara
+sem reduzir fallback. Causas: (1) filtro frescor rt11b
+bloqueava epoch fbp0 nao-ativo materializado com valid
+(empty/stale +556) = metade fallback scanout meio-desenho;
+(2) direct apagava held (341 inv) e fallback sem guard
+renovava held/cache com frame incompleto; (3) prev128
+saturado, retry_unprot 2875/2878=99,9%. Correcao pilha:
+pick aceita nao-ativo com valid (seed repoe gaps VRAM,
+seq ordena, vazio fora); held pos-direct vira guard stale
+(nao apaga, nunca frame normal/cache) + guard
+content_collapsed (nz amostrado cai >50% vs held, teto
+12) nao renova; cap prev 128->32; auditoria: colapso
+run_subs forca seed cor/depth (gaps valid sem seed =
+lixo RT), barrier final direct sempre (valid fullscreen
+sem barrier pos-draw). Provas: sink_plan -O1 rc0 +
+ASan/UBSan rc0 (pick solo nao-ativo, gate guard); make
+host ASan completo travou VM, nao rodado classifier/gif
+frescos. Build: restart VM apagou devkitpro/ninja,
+restaurado backup; cmake regen invalidou 9921 objs --
+compile manual sink/threaded, gcc-ar 74, vu1 relink
+manual, elf2nro --nacp HOMEBREW. NRO
+entrega-jogo/urban-gpu-rt20.nro sha256
+2226466e16014f05f5c981e6eba3fc22ab3b6eb70dfd06b97626a04d474e4bb3
+(73171000 B, menor que rt19 por relink/LTO -- conferir
+boot), NAO entregue. Eden nao rodado. Gate proximo log:
+direct>=78% (esperado ~100), cenario+HUD estaveis,
+retry_unprot caindo, evict/tex_up caindo, HUD100%,
+zero artefato, tela manda. Risco: epoch nao-ativo valid
+stale se touch CPU falhar; barrier final custo/present.
