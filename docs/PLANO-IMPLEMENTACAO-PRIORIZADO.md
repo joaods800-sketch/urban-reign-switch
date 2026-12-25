@@ -17,3 +17,6 @@ Ciclo obrigatório: inspecionar → hipótese → alteração isolada → compil
 8. Worker GS throughput/fila 8/8: tempo por estágio antes de paralelizar.
 9. Atlas/decode: provar rt29 no combate (texdec/decskip/victimhot) antes de novo delta.
 Meta 30fps estáveis só declarada com p95≤33ms em combate no Switch; 1080p interno só depois (decisão registrada), apresentação 1080p já.
+
+## Estado P0 (25/12/2026)
+P0 compreensão documental entregue; P0 de inventário de funções/sistemas guest NÃO fechado por falta de símbolos/desassembly no workspace — não declarar port fiel. P1 estabilidade bloqueado até: veredito tela rt29 + hipótese isolada da morte instantânea com reprodução. P2 desempenho segue só com gargalo medido e antes/depois mesma cena/clock.

@@ -34,3 +34,6 @@ EE produz chunks → fila GS (worker) → sink GPU/atlas/held → present direto
 
 ## Não compreendido (bloqueia declarar port fiel)
 Inventário de funções do executável; entidades/animação/física/IA; alocador guest; formato de fases/assets; VU0/VU1; áudio funcional; save; causa da morte instantânea no combate (rt26–rt28b).
+
+## Atualização P0 (25/12/2026)
+Inventário executável, sistemas e hardware-uso-real entregues (INVENTARIO-EXECUTAVEL.md, SISTEMAS-JOGO.md, HARDWARE-USO-REAL.md). P0 fechou: PCs guest observados sem símbolo, SCISSOR implementado (correção), VU0/scratchpad/interrupts com 0 menções em src+recomp. Segue bloqueando P1: causa morte instantânea, veredito tela rt29, inventário de funções guest, sistemas guest caixa-preta, áudio/save.
