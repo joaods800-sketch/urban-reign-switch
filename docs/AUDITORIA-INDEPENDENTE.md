@@ -18,3 +18,14 @@ Formato: evidência · arquivos · reprodução · gravidade · causa · correç
 - Desempenho 30fps: BLOQUEADO (100–176ms medidos).
 - Áudio/cutscene/save: BLOQUEADO (sem evidência funcional completa).
 - Processo/gates: APROVADO COM RESSALVAS (plano prevenção + revisão GPT bloqueando de verdade).
+
+## Etapas P1+P2 (25/12/2026, sem veredito do João)
+- P1 watchdog TLS: APROVADO COM RESSALVAS — invariante violado
+  provado por check_thread_tls (rc1→rc0), correção isolada;
+  causa da morte instantânea NÃO provada, estabilidade BLOQUEADO
+  até sessão longa na tela. Detalhe: P1-ESTABILIDADE-MORTE-INSTANTANEA.md.
+- P2 páginas bitset: APROVADO COM RESSALVAS — equivalência por
+  oráculo, host 7,1→2,4µs/chamada; gargalo dominante
+  (seed/rb/merge ~20–25ms/present, worker 8/8) quantificado e
+  NÃO atacado, desempenho BLOQUEADO até A/B na tela.
+  Detalhe: P2-DESEMPENHO-GARGALO.md.

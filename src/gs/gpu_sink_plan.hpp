@@ -241,6 +241,41 @@ inline void gpu_rect_pages(GpuRect r, uint32_t base, uint32_t fbw,
       out.push_back((base + uint32_t(row) * w + uint32_t(col)) &
                     511u);
 }
+// P2: mesmo conjunto de gpu_rect_pages, acumulado em bitset de
+// 512 paginas (VRAM inteira) sem alocacao/duplicatas; a lista
+// ordenada unica sai por iteracao de bits, identica a
+// sort+unique do vetor. Materialize chamava vetor+sort a cada
+// merge (~13,5/present no dg6p). Oraculo: test_p2_pages_bitset.
+struct GpuPageBitset {
+  uint64_t bits[8] = {};
+  void add_rect(GpuRect r, uint32_t base, uint32_t fbw,
+                uint32_t psm) {
+    if (r.empty()) return;
+    const int ph = gpu_page_h(psm);
+    const uint32_t w = std::max<uint32_t>(1, fbw);
+    const int x0 = std::max(0, r.x0), y0 = std::max(0, r.y0);
+    const int c0 = x0 >> 6, c1 = (std::max(x0 + 1, r.x1) - 1) >> 6;
+    const int r0 = y0 / ph, r1 = (std::max(y0 + 1, r.y1) - 1) / ph;
+    for (int row = r0; row <= r1; ++row)
+      for (int col = c0; col <= c1; ++col) {
+        const uint32_t pg =
+            (base + uint32_t(row) * w + uint32_t(col)) & 511u;
+        bits[pg >> 6] |= 1ull << (pg & 63u);
+      }
+  }
+  std::vector<uint32_t> to_sorted() const {
+    std::vector<uint32_t> out;
+    for (int i = 0; i < 8; ++i) {
+      uint64_t b = bits[i];
+      while (b) {
+        const int k = __builtin_ctzll(b);
+        out.push_back(uint32_t(i * 64 + k));
+        b &= b - 1;
+      }
+    }
+    return out;
+  }
+};
 // `pages` ordenado sem duplicatas (footprint): r cruza alguma?
 inline bool gpu_rect_hits_pages(GpuRect r, uint32_t base,
                                 uint32_t fbw, uint32_t psm,

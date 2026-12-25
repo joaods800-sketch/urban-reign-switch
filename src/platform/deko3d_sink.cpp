@@ -3410,14 +3410,14 @@ bool Deko3dSink::Impl::materialize_slot(
   // Escrita do merge registrada por pagina (memo rt9 so cai
   // p/ textura cujo footprint cruza o que foi mergeado).
   {
-    std::vector<uint32_t> written;
+    // P2: bitset de 512 paginas, mesma lista ordenada unica do
+    // vetor+sort+unique, sem duplicatas nem sort por merge.
+    GpuPageBitset written_bits;
     for (const GpuRect& r : rects_c)
-      gpu_rect_pages(r, rt.fbp, rt.fbw, rt.frame_psm, written);
+      written_bits.add_rect(r, rt.fbp, rt.fbw, rt.frame_psm);
     for (const GpuRect& r : rects_z)
-      gpu_rect_pages(r, rt.zbp, rt.fbw, rt.zpsm, written);
-    std::sort(written.begin(), written.end());
-    written.erase(std::unique(written.begin(), written.end()),
-                  written.end());
+      written_bits.add_rect(r, rt.zbp, rt.fbw, rt.zpsm);
+    const std::vector<uint32_t> written = written_bits.to_sorted();
     note_write_pages(written);
     // rt21b: merge escreveu VRAM -- valid do OUTRO epoch sobre
     // essas paginas vira stale (seed seguinte pularia a

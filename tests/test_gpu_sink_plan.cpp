@@ -3692,7 +3692,34 @@ static void test_rt29_pure() {
               "pin 320, HUD coalesce/classe0 OK\n");
 }
 
+static void test_p2_pages_bitset() {
+  // Oraculo: bitset == vetor+sort+unique de gpu_rect_pages,
+  // incl. wrap 511, psm 16 (page_h 64), rect vazio/negativo.
+  struct Case { GpuRect r; uint32_t base, fbw, psm; };
+  const Case cases[] = {
+      {{0, 0, 640, 448}, 0, 10, sw::PSMCT24},
+      {{0, 0, 640, 448}, 500, 10, sw::PSMZ24},
+      {{17, 9, 333, 201}, 140, 10, sw::PSMCT32},
+      {{0, 0, 128, 128}, 280, 2, sw::PSMCT16},
+      {{-50, -20, 70, 40}, 0, 10, sw::PSMCT24},
+      {{10, 10, 10, 10}, 0, 10, sw::PSMCT24},
+      {{600, 400, 704, 512}, 511, 11, sw::PSMZ24},
+  };
+  GpuPageBitset bits;
+  std::vector<uint32_t> want;
+  for (const Case& c : cases) {
+    bits.add_rect(c.r, c.base, c.fbw, c.psm);
+    gpu_rect_pages(c.r, c.base, c.fbw, c.psm, want);
+  }
+  std::sort(want.begin(), want.end());
+  want.erase(std::unique(want.begin(), want.end()), want.end());
+  CHECK(bits.to_sorted() == want);
+  CHECK(GpuPageBitset{}.to_sorted().empty());
+  std::printf("p2_pages_bitset: == vetor+sort+unique OK\n");
+}
+
 int main() {
+  test_p2_pages_bitset();
   test_blend_algebra();
   test_texture_decode();
   test_sprite_and_batch();
