@@ -70,6 +70,9 @@ struct GsNovoBackendStats {
   uint64_t rt23_held_shown = 0, rt23_snapshots = 0;
   uint64_t rt23_stale_live = 0;
   uint64_t rt23_snap_invalid = 0;  // rt23b: snapshot pulado
+  // rt24: idade do held GPU ao mostrar (presents desde o
+  // snapshot); HUD de dano velho = idade alta na janela.
+  uint64_t rt24_held_age_sum = 0, rt24_held_age_max = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -367,6 +370,11 @@ class GsNovoBackend final : public GSRasterBackend {
             }
           } else if (pmode23 == GpuDirectPresentMode::Held) {
             ++stats_.rt23_held_shown;
+            const uint64_t age24 = gpu_held_age_presents(
+                stats_.present_count, held_gate_.snap_present);
+            stats_.rt24_held_age_sum += age24;
+            if (age24 > stats_.rt24_held_age_max)
+              stats_.rt24_held_age_max = age24;
           }
           if (choice.cand >= 0) ++stats_.direct_frame;
           stats_.last_presented_fbp = choice.fbp;
@@ -1289,7 +1297,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt23c win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt24 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1298,7 +1306,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "pacing_ms avg=%llu max=%llu hist16/33/50/100/250/big="
       "%llu/%llu/%llu/%llu/%llu/%llu disp=%u/%u frame=%u/%u,%u/%u "
       "zbp=%u/%u held_age=%u "
-      "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu\n",
+      "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
+      "rt24_held_age=%llu/%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1347,7 +1356,9 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(stats_.rt23_stale_live -
                            rt23_prev_stale_),
       (unsigned long long)(stats_.rt23_snap_invalid -
-                           rt23_prev_snapinv_));
+                           rt23_prev_snapinv_),
+      (unsigned long long)stats_.rt24_held_age_sum,
+      (unsigned long long)stats_.rt24_held_age_max);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);

@@ -2375,3 +2375,63 @@ entrega-jogo/urban-gpu-rt23c.nro sha256
 Gate proximo log: passar present30 com GS-LOGFULL rt23c,
 boot ate combate, flicker zero, direct>=78% gameplay,
 rt23 draw~held snap~complete stale~0 snapinv=0, HUD100%.
+
+rt24 (25/12/2026, log sepu rt23c travou em combate + HUD
+dano esquisito, NAO entregue): log inteiro -- boot v30.1,
+clocks 1785/768/1600, direct 30/30 desde ~p900, ultima
+janela p1170 65,44s draw6/complete24/held6/snap24/stale0/
+snapinv0 pacing avg95 max128 cauda250, GS-LOGFULL gpu_proxy
+78 atlas4096 occ95 alloc_fail0 reupload0 refuse feedback
+27/14000 errors 1021:1255, heartbeat para 67,57 vsync1778
+gsQueue7/9552 gs_q27=7/8, INPUT present_n congela 1716
+latencia 628->730ms, EE ate 82,13 frame_last1782 spin95%.
+Travamento, nao crash: fence sink tem watchdog 100ms e
+mataria contado -- espera eterna so em chamada sem timeout
+(acquire swapchain sem API, publish/drain CV, mutex) ou
+loop CPU do worker; rt22 rasp tem assinatura parecida no
+fim (present1290, heartbeat para 73,8, EE spin) = nao e
+so do held. Correcao pilha: (1) present direct espera fence
+do ULTIMO present com teto 250ms (sem early seq-2) e so
+adquire com gate puro gpu_present_acquire_decision; estourou
+= fila morta nomeada + fallback framebuffer, nunca acquire
+em fila travada (staging idem 250ms). (2) Publish/Drain CV
+com wait_for 1s + GS-WATCHDOG rt24 nomeando pending/
+completed/worker_stage(Op)/chunk/exec_age (chunk nunca
+descartado). (3) wait_fence decisao pura + rt24_fence_
+timeouts, snap/held wait ms/max contados. (4) HUD dano:
+held refresca strips CPU (frame-valid do epoch, HUD
+small/refuse na VRAM pos-snapshot) semeando VRAM->held com
+gate puro <=1/4 frame e <=64 strips; strip grande
+(feedback/cena) pula contado hud_skipped/seen, cena held
+intacta, valid nao promovido, HUD vida/especial intocados.
+Contadores rt24= no GS-LOGFULL/GS-GPU-SINK + rt24_held_age
+sum/max no GS-PRESENT rt24. Arquivos recomp fora do
+snapshot: ps2_switch_present.cpp, gs_threaded_backend.cpp/.h
+(declarado, sem commit la). Provas: test_rt24_pure (fence
+nunca completa, HUD strip x cena, acquire, idade, fbw),
+sink_plan/classifier/gif rc0 golden D1195719, ASan+UBSan
+sink_plan rc0, 5 TUs Switch -Wformat -Werror=format rc0
+(threaded -O3, sink -O2, present/frontend/main -Og; ABI
+header threaded: frontend+main recompilados), sync ur_novo
+4 arquivos diff vazio, ar fresco 74 build/switch (NUNCA
+gsnull), relink libdeko3d nao-debug, elf2nro --nacp, gate
+strings v30.1=2 GS-GPU=20 GS-PRESENT rt24=1 GS-LOGFULL
+rt24=1 GS-WATCHDOG rt24=2 rt24=fenceto=2 v13=0 HOMEBREW/
+NRO0. NRO entrega-jogo/urban-gpu-rt24.nro sha256
+0dd3841926ca14cec77f3209e03a1e4c67e5233fb5a2d9621d291d3482a43187
+(90841144 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/held). Ressalvas:
+acquire residual sem timeout se compositor nao liberar
+imagem com fence done (watchdog nomeia stage); HUD GPU no
+pend nao refresca -- hud_px=0 com HUD ainda esquisito nomeia
+essa variavel; publish watchdog nomeia mas nao descarta
+chunk. Gate proximo log (mesmo clock/cena, tela manda):
+sem travar minutos em combate, pisca zero/quase, HUD dano
+correto + vida 100% + especial segmentada, direct janela
+>=78%, stale/snapinv~0, fenceto nomeado se ocorrer, pacing
+sem cauda 250 recorrente, hud refresh>0 se HUD CPU. Como
+ler: GS-WATCHDOG stage=8(Present) exec_age crescendo =
+worker preso no present/acquire; stage outro = op nomeado;
+fenceto>0 = GPU/fila morreu e fallback assumiu; hud
+skip alto/seen grande = strip de cena, refresh nao e o
+caminho do HUD.

@@ -2856,6 +2856,66 @@ static void test_rt23_pure() {
               "chave/fallback OK\n");
 }
 
+// rt24 (log sepu: trava em combate + HUD dano esquisito):
+// fence que nunca completa mata contado (fallback CPU, nunca
+// espera eterna); HUD CPU que muda entre snapshot e held so
+// refresca strip pequena; strip de cena/feedback nao semeia
+// VRAM velha sobre held; acquire so com fence do ultimo
+// present done; idade do held sem underflow.
+static void test_rt24_pure() {
+  using namespace ur::gs;
+  // Fence: ok dentro do teto, timeout e lento matam.
+  CHECK(gpu_fence_wait_decision(true, 1500, 100000000ll) ==
+        GpuFenceWaitDecision::Ok);
+  CHECK(gpu_fence_wait_decision(false, 100000, 100000000ll) ==
+        GpuFenceWaitDecision::TimeoutKill);
+  CHECK(gpu_fence_wait_decision(true, 100001, 100000000ll) ==
+        GpuFenceWaitDecision::SlowKill);
+  CHECK(gpu_fence_wait_decision(true, 999999, 0) ==
+        GpuFenceWaitDecision::Ok);
+  // HUD refresh: strip de HUD (ex. silhueta dano 120x80)
+  // refresca; cena inteira/feedback nao; fragmentado demais
+  // nao; zero nao.
+  const int64_t frame = 640 * 448;
+  CHECK(gpu_held_hud_refresh_ok(120 * 80, frame, 3));
+  CHECK(gpu_held_hud_refresh_ok(frame / 4, frame, 64));
+  CHECK(!gpu_held_hud_refresh_ok(frame / 4 + 1, frame, 3));
+  CHECK(!gpu_held_hud_refresh_ok(frame, frame, 1));
+  CHECK(!gpu_held_hud_refresh_ok(1000, frame, 65));
+  CHECK(!gpu_held_hud_refresh_ok(0, frame, 0));
+  CHECK(!gpu_held_hud_refresh_ok(1000, 0, 1));
+  // Trace HUD muda entre fases: snapshot completo (HUD A),
+  // desenho com HUD B na strip CPU -> held + refresh da
+  // strip; cena fora da strip segue snapshot (gate held).
+  {
+    GpuHeldFrameGate g;
+    g.note_snapshot(100, 0, 10, 0, 640, 448);
+    CHECK(g.decide(true, 101, 0, 10, 0, 640, 448) ==
+          GpuDirectPresentMode::Held);
+    CHECK(gpu_held_hud_refresh_ok(96 * 64, frame, 2));
+    // fbw muda no meio: held nao serve, refresh nao arma.
+    CHECK(g.decide(true, 101, 0, 8, 0, 640, 448) ==
+          GpuDirectPresentMode::Live);
+    // Idade estoura: Live, nunca congela HUD/cena.
+    CHECK(g.decide(true, 104, 0, 10, 0, 640, 448) ==
+          GpuDirectPresentMode::Live);
+  }
+  // Acquire: so com fila viva e fence do ultimo present done.
+  CHECK(gpu_present_acquire_decision(false, true) ==
+        GpuPresentAcquireDecision::Acquire);
+  CHECK(gpu_present_acquire_decision(false, false) ==
+        GpuPresentAcquireDecision::SkipFenceTimeout);
+  CHECK(gpu_present_acquire_decision(true, true) ==
+        GpuPresentAcquireDecision::SkipDead);
+  // Idade: normal, zero e relogio quebrado saturado.
+  CHECK(gpu_held_age_presents(103, 100) == 3);
+  CHECK(gpu_held_age_presents(100, 100) == 0);
+  CHECK(gpu_held_age_presents(99, 100) ==
+        GpuHeldFrameGate::kMaxAgePresents + 1);
+  std::printf("rt24_pure: fence timeout/HUD strip/acquire/"
+              "idade OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2901,6 +2961,7 @@ int main() {
   test_rt21c_pure();
   test_rt22_pure();
   test_rt23_pure();
+  test_rt24_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

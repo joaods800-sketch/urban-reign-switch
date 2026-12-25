@@ -2110,6 +2110,66 @@ struct GpuHeldFrameGate {
   }
 };
 
+// rt24 (log sepu rt23c: present para ~1170, heartbeat para
+// 67,57s gsQueue 7/8, EE spin 95% frame_last congelado; HUD de
+// dano ao corpo esquisito com pisca quase zero): toda espera
+// do caminho snapshot/held/fence/acquire tem teto e fallback
+// nomeado, e o held recebe refresh SO das strips CPU (HUD
+// small/refuse escrito na VRAM depois do snapshot, valid
+// subtraido) sem tocar a cena held. Helpers puros abaixo sao
+// a decisao; sink/present so executam e contam.
+enum class GpuFenceWaitDecision : int {
+  Ok = 0, TimeoutKill = 1, SlowKill = 2
+};
+inline constexpr GpuFenceWaitDecision gpu_fence_wait_decision(
+    bool success, uint64_t elapsed_us, int64_t timeout_ns) {
+  if (!success) return GpuFenceWaitDecision::TimeoutKill;
+  if (timeout_ns > 0 &&
+      elapsed_us > uint64_t(timeout_ns / 1000))
+    return GpuFenceWaitDecision::SlowKill;
+  return GpuFenceWaitDecision::Ok;
+}
+// Refresh HUD no held: strips = frame - valid do epoch (area
+// que a CPU escreveu depois do snapshot). So area pequena
+// (HUD), nunca cena: strip grande = subtract/feedback da cena
+// inteira, semear VRAM velha sobre o held reintroduziria o
+// pisca/artefato. Teto 1/4 do frame e 64 strips (1 chunk).
+inline constexpr int64_t kGpuHeldHudRefreshMaxFracDen = 4;
+inline constexpr size_t kGpuHeldHudRefreshMaxStrips = 64;
+inline constexpr bool gpu_held_hud_refresh_ok(
+    int64_t strip_px, int64_t frame_px, size_t strip_count) {
+  return strip_px > 0 && frame_px > 0 &&
+         strip_count > 0 &&
+         strip_count <= kGpuHeldHudRefreshMaxStrips &&
+         strip_px * kGpuHeldHudRefreshMaxFracDen <= frame_px;
+}
+// Acquire da swapchain nao tem API de timeout (deko3d): so
+// adquire com o fence do ULTIMO present ja sinalizado dentro
+// do teto curto; fence estourado = fila morta declarada e
+// fallback framebuffer, nunca acquire numa fila travada
+// (worker preso no acquire = fila GS cheia 7/8, main presa no
+// publish, EE girando -- assinatura do log sepu).
+enum class GpuPresentAcquireDecision : int {
+  Acquire = 0, SkipDead = 1, SkipFenceTimeout = 2
+};
+inline constexpr GpuPresentAcquireDecision
+gpu_present_acquire_decision(bool queue_dead,
+                             bool last_fence_done) {
+  if (queue_dead) return GpuPresentAcquireDecision::SkipDead;
+  if (!last_fence_done)
+    return GpuPresentAcquireDecision::SkipFenceTimeout;
+  return GpuPresentAcquireDecision::Acquire;
+}
+// Idade do held em presents (telemetria rt24; gate segue
+// kMaxAgePresents). present < snap = relogio quebrado, idade
+// saturada no teto+1 p/ o log nomear, nunca underflow.
+inline constexpr uint64_t gpu_held_age_presents(
+    uint64_t present, uint64_t snap_present) {
+  return present >= snap_present
+             ? present - snap_present
+             : GpuHeldFrameGate::kMaxAgePresents + 1;
+}
+
 // Seed direct epoch nao-ativo valid-only (furo 5): gaps
 // semeados da VRAM nao viram valid permanente (camada que
 // chega depois repoe no proximo direct); gap >=7/8 do frame

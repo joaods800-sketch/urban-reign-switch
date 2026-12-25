@@ -237,6 +237,16 @@ struct Deko3dSinkStats {
   uint64_t rt23_held_snapshots = 0, rt23_held_presents = 0;
   uint64_t rt23_held_copy_us = 0, rt23_held_alloc_ok = 0;
   uint64_t rt23_snap_skipped = 0;
+  // rt24: travamento sepu + HUD dano no held. fence_timeouts
+  // nomeia watchdog; snap/held wait ms/max; hud refresh =
+  // strips CPU (HUD) semeadas VRAM->held no present held,
+  // skipped = strip grande demais (cena, nao HUD).
+  uint64_t rt24_fence_timeouts = 0;
+  uint64_t rt24_snap_wait_us = 0, rt24_snap_wait_max_us = 0;
+  uint64_t rt24_held_wait_us = 0, rt24_held_wait_max_us = 0;
+  uint64_t rt24_hud_refresh = 0, rt24_hud_strips = 0;
+  uint64_t rt24_hud_px = 0, rt24_hud_skipped = 0;
+  uint64_t rt24_hud_strip_px_seen = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
