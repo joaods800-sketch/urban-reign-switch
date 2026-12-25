@@ -63,6 +63,12 @@ struct GsNovoBackendStats {
   uint64_t rt21_to_non_direct = 0, rt21_direct_gated = 0;
   uint64_t rt21_parity_frame = 0, rt21_suspect_not_adopted = 0;
   uint64_t rt21_held_guard_shown = 0;
+  // rt23: fase do present direct (desenho=parcial x
+  // completa), held GPU mostrado, snapshot tirado e desenho
+  // sem held valido (Live parcial contado, gate do proximo log).
+  uint64_t rt23_phase_drawing = 0, rt23_phase_complete = 0;
+  uint64_t rt23_held_shown = 0, rt23_snapshots = 0;
+  uint64_t rt23_stale_live = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -77,7 +83,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);  // invalida epoch
     vram_.clear(0);
     stats_ = GsNovoBackendStats{};
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_gate_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     gif_capture_.clear();
     has_vsync_ = false;
     latest_dispfb1_ = 0;
@@ -94,7 +100,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.reset_stats();
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);
     vram_.clear(0);
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_gate_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     dirty_ = true;
   }
 
@@ -300,12 +306,26 @@ class GsNovoBackend final : public GSRasterBackend {
         stats_.rt21_direct_gated = direct_hyst_.gated;
         // Cai p/ fallback/held estavel neste present.
       } else {
-        core_.flush_gpu_batch(GpuFlushReason::StateChange);
+        // rt23: fase decide o conteudo, nao so a fonte. Fase
+        // de desenho = RT parcial: apresenta held GPU do
+        // ultimo frame completo; fase completa tira snapshot.
+        if (drawing_phase) ++stats_.rt23_phase_drawing;
+        else ++stats_.rt23_phase_complete;
+        const GpuDirectPresentMode pmode23 = held_gate_.decide(
+            drawing_phase, stats_.present_count, choice.fbp,
+            choice.psm, int(w), int(h));
+        if (drawing_phase &&
+            pmode23 == GpuDirectPresentMode::Live)
+          ++stats_.rt23_stale_live;
+        // Held nao toca o epoch vivo: sem flush do agregado
+        // parcial (pend segue p/ o frame que esta nascendo).
+        if (pmode23 != GpuDirectPresentMode::Held)
+          core_.flush_gpu_batch(GpuFlushReason::StateChange);
         alignas(16) unsigned char view_buf[256];
         const bool prepared =
-            core_.gpu_sink()->direct_present_prepare2(
+            core_.gpu_sink()->direct_present_prepare3(
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
-                view_buf);
+                view_buf, pmode23);
         if (!prepared) {
           ++stats_.rt11_direct_prepare_fail;
           direct_hyst_.note_prepare_fail();  // rt21
@@ -331,6 +351,14 @@ class GsNovoBackend final : public GSRasterBackend {
           // outra cena expira mesmo em era longa de direct.
           if (!held_frame_.empty()) ++held_age_;
           note_source(GpuPresentSource::Direct);  // rt21
+          if (pmode23 == GpuDirectPresentMode::SnapshotLive) {
+            held_gate_.note_snapshot(stats_.present_count,
+                                     choice.fbp, choice.psm,
+                                     int(w), int(h));
+            ++stats_.rt23_snapshots;
+          } else if (pmode23 == GpuDirectPresentMode::Held) {
+            ++stats_.rt23_held_shown;
+          }
           if (choice.cand >= 0) ++stats_.direct_frame;
           stats_.last_presented_fbp = choice.fbp;
           stats_.last_presented_psm = choice.psm;
@@ -407,6 +435,9 @@ class GsNovoBackend final : public GSRasterBackend {
       std::fprintf(stderr, "%s", dl);
 #endif
     }
+    // rt23: present nao-direct invalida o held GPU (cena pode
+    // ter mudado no fallback; proximo completo re-snapshot).
+    held_gate_.invalidate();
     // Fallback: materializa RT na VRAM e scanout CPU (ordem).
     core_.flush_gpu_batch(GpuFlushReason::Materialize);
     core_.flush_pending_copy();
@@ -1215,6 +1246,7 @@ class GsNovoBackend final : public GSRasterBackend {
   GpuPresentStaleGate present_gate_;  // rt19 furo 1
   GpuPresentSourceTracker source_tracker_;  // rt21 alternancia
   GpuDirectHysteresis direct_hyst_;         // rt21 fase direct
+  GpuHeldFrameGate held_gate_;              // rt23 held completo
   // rt22 log completo: pacing do present (intervalo entre
   // Present() no GS worker) em histograma por janela de 30,
   // fontes direct/fallback/held/cache da janela e a linha
@@ -1228,6 +1260,9 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt22_prev_cache_ = 0, rt22_prev_suspect_ = 0;
   uint64_t rt22_prev_guard_ = 0, rt22_prev_parity_ = 0;
   uint64_t rt22_prev_prepare_fail_ = 0;
+  uint64_t rt23_prev_draw_ = 0, rt23_prev_complete_ = 0;
+  uint64_t rt23_prev_held_ = 0, rt23_prev_snap_ = 0;
+  uint64_t rt23_prev_stale_ = 0;
   void rt22_note_present_pacing() {
     const auto now = std::chrono::steady_clock::now();
     if (rt22_has_last_) {
@@ -1245,7 +1280,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt22 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt23 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1253,7 +1288,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "no_cb=%llu skip_z=%llu skip_incomplete=%llu "
       "pacing_ms avg=%llu max=%llu hist16/33/50/100/250/big="
       "%llu/%llu/%llu/%llu/%llu/%llu disp=%u/%u frame=%u/%u,%u/%u "
-      "zbp=%u/%u held_age=%u\n",
+      "zbp=%u/%u held_age=%u "
+      "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1290,7 +1326,17 @@ class GsNovoBackend final : public GSRasterBackend {
       stats_.last_present_fbp, stats_.last_present_psm,
       core_.active_fbp(0), core_.active_psm(0),
       core_.active_fbp(1), core_.active_psm(1),
-      core_.active_zbp(0), core_.active_zbp(1), held_age_);
+      core_.active_zbp(0), core_.active_zbp(1), held_age_,
+      (unsigned long long)(stats_.rt23_phase_drawing -
+                           rt23_prev_draw_),
+      (unsigned long long)(stats_.rt23_phase_complete -
+                           rt23_prev_complete_),
+      (unsigned long long)(stats_.rt23_held_shown -
+                           rt23_prev_held_),
+      (unsigned long long)(stats_.rt23_snapshots -
+                           rt23_prev_snap_),
+      (unsigned long long)(stats_.rt23_stale_live -
+                           rt23_prev_stale_));
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1317,6 +1363,11 @@ class GsNovoBackend final : public GSRasterBackend {
     rt22_prev_held_ = source_tracker_.held_shown;
     rt22_prev_cache_ = source_tracker_.cache_shown;
     rt22_prev_parity_ = stats_.rt21_parity_frame;
+    rt23_prev_draw_ = stats_.rt23_phase_drawing;
+    rt23_prev_complete_ = stats_.rt23_phase_complete;
+    rt23_prev_held_ = stats_.rt23_held_shown;
+    rt23_prev_snap_ = stats_.rt23_snapshots;
+    rt23_prev_stale_ = stats_.rt23_stale_live;
     rt22_prev_suspect_ = stats_.rt21_suspect_not_adopted;
     rt22_prev_guard_ = stats_.rt21_held_guard_shown;
     for (int i = 0; i < 6; ++i) rt22_hist_[i] = 0;

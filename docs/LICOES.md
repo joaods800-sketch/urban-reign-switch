@@ -2270,3 +2270,58 @@ replay) nao fonte; se alloc_fail seguir alto no 4096, WS
 >32MiB ou fragmentacao (frag%/maior livre decidem); se
 empty_rec=0 e empty seguir, recoverable nao armou
 (materialize keep nao passou) -- errors/refuse_win nomeiam.
+
+rt23 (25/12/2026, log rasp rt22 pisca persiste, NAO
+entregue): leitura do log inteiro -- direct 30/30 switches0
+gated0 desde ~p810 (fonte estavel, atlas alloc_fail0
+reupload0), mas empty_rec +15/janela com seed_full
++16800KB/janela (=15x1120KB frame integral 640x448: metade
+dos presents semeia VRAM inteira), feedback refuse
+16/janela x560 prims (rt16_fbref fbp140/CT16S amostando
+tbp0/CT24 crop704x512 fullscreen: copia p/ DISPFB recusada,
+replay CPU), frame/zbp alternando 0/210 x 140/140 nas
+janelas, cand direct alternando 0 x 2. Diagnostico: a
+alternancia e de FASE, nao de fonte -- present em fase de
+desenho (guest desenhando no FRAME alvo, DISPFB=copia)
+mostrava RT vivo parcial, present em fase de copia mostrava
+frame completo semeado da VRAM; histerese rt21 so gateava
+reentrada apos fallback (prev=direct liberava parcial
+sempre). Correcao pilha: held GPU do frame completo
+(GpuHeldFrameGate puro: snapshot na fase completa, held na
+fase de desenho, mesma chave fbp/psm/w/h, idade<=3 presents,
+fallback invalida, fora disso Live contado stale) + sink
+imagem held 1024x512 (alloc falho = Live rt22 contado, init
+nunca morre), snapshot RT->staging->held 1 cmdbuf/fence com
+watchdog, Held sem flush/seed/materialize do parcial,
+virtual prepare3 append-only fim da vtable, contadores
+GS-PRESENT rt23 rt23=draw/complete/held/snap/stale +
+GS-LOGFULL rt23 rt23_held=snap/held/copy_ms/alloc +
+GS-GPU-SINK rt23=. HUD/fallback/watchdog intocados, nada
+GPL. Provas: test_rt23_pure (trace C/D nunca parcial,
+idade/chave/fallback), sink_plan -O1 rc0 + ASan/UBSan rc0,
+classifier rc0, golden D1195719. Revisao adversarial na
+mesma sessao (sem spawn, profundidade): snapshot toda fase
+completa custa copia+fence (copy_ms no log decide otimizacao
+futura), fase completa mal-detectada snapshotaria parcial
+(contadores draw/complete provam a fase no proximo log),
+held velho teto 3 presents, callback/held mesma fila
+ordenada, archive duplicado 148 membros pegou relink velho
+rt22 no gate strings (rm+ar fresco 74 resolveu; gate
+strings salvou a entrega errada de novo). Build: devkitpro
+restaurado backup, sync ur_novo 5 arquivos diff vazio,
+threaded -O3 + sink -O2 em build/switch (NUNCA
+switch-gsnull), ar fresco 74, relink libdeko3d nao-debug
+(DEVKITPRO exportado), elf2nro --nacp, gate strings
+v30.1=2 GS-GPU=20 GS-PRESENT rt23=1 GS-LOGFULL rt23=1
+rt23_held=2 v13=0 HOMEBREW/NRO0. NRO
+entrega-jogo/urban-gpu-rt23.nro sha256
+72a1ef39c7614cea3c9f6612a58bdae276d6a10384dbc5b8ee30ec0ae40e94b4
+(90841144 B), NAO entregue ao Joao (pai revisa GPT antes).
+Gate proximo log (mesmo clock/cena, tela manda): flicker
+zero, direct>=78% gameplay, rt23 draw~held~15/janela
+snap~complete stale~0, rt23_held alloc=1 copy_ms pequeno
+vs pacing, empty_rec pode seguir (conteudo completo),
+HUD100%, zero artefato. Como ler: se draw=0 e pisca ficar,
+fase nao e a causa (conteudo seed/valid de outro tipo); se
+held=draw e pisca ficar, snapshot e parcial ou copia errada;
+se stale alto, held nao arma (fallback/idade/chave nomeiam).

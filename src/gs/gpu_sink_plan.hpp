@@ -2067,6 +2067,47 @@ struct GpuDirectHysteresis {
   void note_prepare_fail() { drawing_streak = 0; }
 };
 
+// rt23 (log rasp: direct 30/30 switches0 gated0 e pisca fica;
+// empty_rec 15/janela seed integral 1120KB = metade dos
+// presents, feedback refuse 16/janela x560 prims, frame/zbp
+// alternando 0/210 x 140/140 nas janelas): a alternancia nao
+// e de FONTE, e de FASE. Present em fase de desenho (guest
+// desenhando no FRAME alvo, DISPFB=copia 140) mostrava o RT
+// vivo parcial; present em fase de copia mostrava o frame
+// completo semeado da VRAM (empty_rec). A histerese rt21 so
+// gateava a REENTRADA apos fallback -- direct sustentado
+// (prev=direct) liberava o parcial sempre. Correcao: frame
+// completo vira snapshot held GPU; fase de desenho apresenta
+// o held (ultimo completo), nunca o parcial. Held so vale
+// mesma chave (fbp/psm/w/h), idade <=3 presents e sem
+// fallback no meio (fallback invalida: cena pode ter mudado);
+// fora disso Live contado (stale_live no backend), nunca
+// congela alem do teto.
+struct GpuHeldFrameGate {
+  bool valid = false;
+  uint64_t snap_present = 0;
+  uint32_t fbp = 0, psm = 0;
+  int w = 0, h = 0;
+  static constexpr uint64_t kMaxAgePresents = 3;
+  void reset() { valid = false; snap_present = 0; }
+  void invalidate() { valid = false; }
+  GpuDirectPresentMode decide(bool drawing_phase,
+                              uint64_t present, uint32_t f,
+                              uint32_t p, int ww, int hh) const {
+    if (!drawing_phase) return GpuDirectPresentMode::SnapshotLive;
+    if (valid && fbp == f && psm == p && w == ww && h == hh &&
+        present >= snap_present &&
+        present - snap_present <= kMaxAgePresents)
+      return GpuDirectPresentMode::Held;
+    return GpuDirectPresentMode::Live;
+  }
+  void note_snapshot(uint64_t present, uint32_t f, uint32_t p,
+                     int ww, int hh) {
+    valid = true; snap_present = present;
+    fbp = f; psm = p; w = ww; h = hh;
+  }
+};
+
 // Seed direct epoch nao-ativo valid-only (furo 5): gaps
 // semeados da VRAM nao viram valid permanente (camada que
 // chega depois repoe no proximo direct); gap >=7/8 do frame

@@ -878,6 +878,14 @@ struct GpuResidentState {
   }
 };
 
+// rt23: modo do direct present. Live = RT vivo (fase completa
+// ou sem held); SnapshotLive = RT vivo + copia p/ held GPU do
+// frame completo; Held = held GPU do ultimo frame completo
+// (fase de desenho: RT vivo e frame parcial, nunca vai a tela).
+enum class GpuDirectPresentMode : int {
+  Live = 0, SnapshotLive = 1, Held = 2
+};
+
 struct GpuDrawSink {
   virtual ~GpuDrawSink() = default;
   // Legado sincrono: true = materializado na VRAM ao retornar;
@@ -969,6 +977,15 @@ struct GpuDrawSink {
   // rt22 (append-only, fim da vtable): janela agregada de
   // log completo (delta+cumulativo+estado+erros).
   virtual int format_window(char*, int, uint64_t) { return 0; }
+  // rt23 (append-only, fim da vtable): direct present com
+  // held GPU do frame completo. Default: sem held (Held
+  // recusa -> fallback; SnapshotLive vira Live).
+  virtual bool direct_present_prepare3(
+      uint32_t fbp, uint32_t fbw, uint32_t psm, int w, int h,
+      void* view_out, GpuDirectPresentMode mode) {
+    if (mode == GpuDirectPresentMode::Held) return false;
+    return direct_present_prepare2(fbp, fbw, psm, w, h, view_out);
+  }
 };
 
 }  // namespace ur::gs

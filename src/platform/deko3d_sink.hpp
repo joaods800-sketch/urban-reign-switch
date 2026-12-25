@@ -231,6 +231,12 @@ struct Deko3dSinkStats {
   uint64_t rt22_protect_calls = 0;
   uint64_t rt22_pend_max = 0, rt22_tex_hit = 0, rt22_tex_miss = 0;
   uint64_t rt22_alloc_ok = 0, rt22_evict_px = 0;
+  // rt23: held GPU do frame completo (snapshot na fase de
+  // copia, apresentado na fase de desenho no lugar do RT
+  // parcial). alloc_ok=0 = held indisponivel, Live antigo.
+  uint64_t rt23_held_snapshots = 0, rt23_held_presents = 0;
+  uint64_t rt23_held_copy_us = 0, rt23_held_alloc_ok = 0;
+  uint64_t rt23_snap_skipped = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -304,6 +310,11 @@ class Deko3dSink final : public gs::GpuDrawSink {
   bool direct_present_prepare2(uint32_t fbp, uint32_t fbw,
                                uint32_t psm, int w, int h,
                                void* view_out) override;
+  bool direct_present_prepare3(uint32_t fbp, uint32_t fbw,
+                               uint32_t psm, int w, int h,
+                               void* view_out,
+                               gs::GpuDirectPresentMode mode)
+      override;
   bool resident_dirty() const override;
   bool resident_valid() const override;
   bool resident_overlaps(uint32_t lo, uint32_t hi) const override;

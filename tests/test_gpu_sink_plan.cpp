@@ -2779,6 +2779,71 @@ static void test_rt22_pure() {
               "hot/janela/erros OK\n");
 }
 
+static void test_rt23_pure() {
+  using Mode = GpuDirectPresentMode;
+  // Trace do log rasp: fase alterna completa/desenho; conteudo
+  // mostrado nunca e o parcial (id negativo), held repete o
+  // ultimo completo e completo novo atualiza.
+  {
+    GpuHeldFrameGate g;
+    int held_id = -1, shown[8];
+    const bool drawing[8] = {false, true, false, true,
+                             true, false, true, false};
+    int complete_id = 0;
+    for (int i = 0; i < 8; ++i) {
+      const Mode m = g.decide(drawing[i], uint64_t(i + 1), 0, 0,
+                              640, 448);
+      if (!drawing[i]) {
+        CHECK(m == Mode::SnapshotLive);
+        shown[i] = ++complete_id;
+        held_id = shown[i];
+        g.note_snapshot(uint64_t(i + 1), 0, 0, 640, 448);
+      } else if (m == Mode::Held) {
+        shown[i] = held_id;
+      } else {
+        shown[i] = -99;  // parcial: nao pode acontecer no trace
+      }
+    }
+    CHECK((shown[0] == 1 && shown[1] == 1 && shown[2] == 2 &&
+           shown[3] == 2 && shown[4] == 2 && shown[5] == 3 &&
+           shown[6] == 3 && shown[7] == 4));
+  }
+  // Sem snapshot: desenho cai Live (contado stale no backend);
+  // completa sempre SnapshotLive mesmo sem held.
+  {
+    GpuHeldFrameGate g;
+    CHECK(g.decide(true, 1, 0, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(false, 2, 0, 0, 640, 448) ==
+          Mode::SnapshotLive);
+  }
+  // Teto de idade: held vale ate 3 presents, depois Live
+  // (nunca congela); chave/dims diferentes nao reusam held.
+  {
+    GpuHeldFrameGate g;
+    g.note_snapshot(10, 0, 0, 640, 448);
+    CHECK(g.decide(true, 11, 0, 0, 640, 448) == Mode::Held);
+    CHECK(g.decide(true, 13, 0, 0, 640, 448) == Mode::Held);
+    CHECK(g.decide(true, 14, 0, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 140, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 0, 10, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 0, 0, 512, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 0, 0, 640, 224) == Mode::Live);
+  }
+  // Fallback invalida; reset tambem; snapshot novo rearma.
+  {
+    GpuHeldFrameGate g;
+    g.note_snapshot(5, 0, 0, 640, 448);
+    g.invalidate();
+    CHECK(g.decide(true, 6, 0, 0, 640, 448) == Mode::Live);
+    g.note_snapshot(7, 0, 0, 640, 448);
+    CHECK(g.decide(true, 8, 0, 0, 640, 448) == Mode::Held);
+    g.reset();
+    CHECK(g.decide(true, 9, 0, 0, 640, 448) == Mode::Live);
+  }
+  std::printf("rt23_pure: held completo x parcial/idade/"
+              "chave/fallback OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2823,6 +2888,7 @@ int main() {
   test_rt21b_pure();
   test_rt21c_pure();
   test_rt22_pure();
+  test_rt23_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();
