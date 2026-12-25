@@ -2288,8 +2288,27 @@ struct GpuHeldFrameGate {
   // desenho; ver gpu_held_stale_reason). Idade contada,
   // snapshot novo e a unica renovacao.
   static constexpr uint64_t kMaxAgePresents = 6;
-  void reset() { valid = false; snap_present = 0; }
-  void invalidate() { valid = false; }
+  // rt31 pisca (log z5ml rt30: stale nosnap 9-13/30 nas
+  // janelas pesadas de transicao, prepare_fail 6-8 nelas):
+  // UM present nao-direct (fallback/gated/prepare_fail)
+  // invalidava o held e os presents seguintes em fase de
+  // desenho mostravam o RT parcial (areas piscando) ate o
+  // proximo snapshot completo. Graca de 1 present: held
+  // sobrevive a um nao-direct isolado (chave+idade<=6 seguem
+  // gateando); 2o nao-direct consecutivo invalida (cena pode
+  // ter mudado de verdade; fallback preservado).
+  static constexpr int kNonDirectGrace = 1;
+  int nondirect_streak = 0;
+  void reset() { valid = false; snap_present = 0; nondirect_streak = 0; }
+  void invalidate() { valid = false; nondirect_streak = 0; }
+  // true = graca usada (held mantido); false = invalidado
+  // ou ja nao havia held.
+  bool note_nondirect() {
+    if (!valid) { nondirect_streak = 0; return false; }
+    if (++nondirect_streak <= kNonDirectGrace) return true;
+    invalidate();
+    return false;
+  }
   GpuDirectPresentMode decide(bool drawing_phase,
                               uint64_t present, uint32_t f,
                               uint32_t fw, uint32_t p, int ww,
@@ -2304,7 +2323,7 @@ struct GpuHeldFrameGate {
   }
   void note_snapshot(uint64_t present, uint32_t f, uint32_t fw,
                      uint32_t p, int ww, int hh) {
-    valid = true; snap_present = present;
+    valid = true; snap_present = present; nondirect_streak = 0;
     fbp = f; fbw = fw; psm = p; w = ww; h = hh;
   }
 };

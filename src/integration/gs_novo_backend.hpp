@@ -81,6 +81,9 @@ struct GsNovoBackendStats {
   // de desenho sem fase completa nomeada por janela --
   // streak > teto held (6) explica stale sem hipotese.
   uint64_t rt29_draw_streak = 0, rt29_draw_streak_max = 0;
+  // rt31 pisca: graca de 1 present nao-direct no held
+  // (grace=held mantido, graceinv=2o consecutivo invalidou).
+  uint64_t rt31_held_grace = 0, rt31_held_grace_inv = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -487,9 +490,15 @@ class GsNovoBackend final : public GSRasterBackend {
       std::fprintf(stderr, "%s", dl);
 #endif
     }
-    // rt23: present nao-direct invalida o held GPU (cena pode
+    // rt23+rt31: present nao-direct consome a graca do held
+    // (1 isolado mantem; 2o consecutivo invalida, cena pode
     // ter mudado no fallback; proximo completo re-snapshot).
-    held_gate_.invalidate();
+    if (held_gate_.valid) {
+      if (held_gate_.note_nondirect()) ++stats_.rt31_held_grace;
+      else ++stats_.rt31_held_grace_inv;
+    } else {
+      held_gate_.note_nondirect();
+    }
     // Fallback: materializa RT na VRAM e scanout CPU (ordem).
     core_.flush_gpu_batch(GpuFlushReason::Materialize);
     core_.flush_pending_copy();
@@ -1335,7 +1344,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt30 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt31 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1346,7 +1355,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "zbp=%u/%u held_age=%u "
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
-      "stale_win=%llu/%llu/%llu drawstreak_max=%llu\n",
+      "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
+      "rt31=grace%llu/graceinv%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1406,7 +1416,9 @@ class GsNovoBackend final : public GSRasterBackend {
                            rt28_prev_stale_nosnap_),
       (unsigned long long)(stats_.rt28_stale_key -
                            rt28_prev_stale_key_),
-      (unsigned long long)stats_.rt29_draw_streak_max);
+      (unsigned long long)stats_.rt29_draw_streak_max,
+      (unsigned long long)stats_.rt31_held_grace,
+      (unsigned long long)stats_.rt31_held_grace_inv);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);

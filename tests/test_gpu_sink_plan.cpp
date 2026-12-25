@@ -2871,6 +2871,57 @@ static void test_rt23_pure() {
 // refresca strip pequena; strip de cena/feedback nao semeia
 // VRAM velha sobre held; acquire so com fence do ultimo
 // present done; idade do held sem underflow.
+
+// rt31 pisca (log z5ml rt30: stale nosnap 9-13/30, prepare_
+// fail 6-8 nas janelas de transicao): 1 present nao-direct
+// isolado NAO invalida mais o held (antes: desenho seguinte
+// = Live parcial piscando); 2o consecutivo invalida (cena
+// pode ter mudado, fallback preservado); snapshot renova a
+// graca; idade/chave seguem gateando.
+static void test_rt31_pure() {
+  using Mode = GpuDirectPresentMode;
+  {
+    GpuHeldFrameGate g;
+    g.note_snapshot(100, 0, 10, 0, 640, 448);
+    CHECK(g.note_nondirect());  // prepare_fail isolado
+    CHECK(g.decide(true, 102, 0, 10, 0, 640, 448) == Mode::Held);
+    CHECK(!g.note_nondirect());  // 2o consecutivo invalida
+    CHECK(g.decide(true, 103, 0, 10, 0, 640, 448) == Mode::Live);
+    // Sem held: nao-direct nao arma nada.
+    CHECK(!g.note_nondirect());
+    CHECK(g.decide(true, 104, 0, 10, 0, 640, 448) == Mode::Live);
+    // Snapshot novo renova a graca.
+    g.note_snapshot(110, 0, 10, 0, 640, 448);
+    CHECK(g.note_nondirect());
+    CHECK(g.decide(true, 112, 0, 10, 0, 640, 448) == Mode::Held);
+    // Idade teto continua mesmo com graca sobrando.
+    CHECK(g.decide(true, 117, 0, 10, 0, 640, 448) == Mode::Live);
+    // Chave diferente continua Live.
+    CHECK(g.decide(true, 112, 140, 10, 0, 640, 448) ==
+          Mode::Live);
+    // invalidate/reset limpam streak.
+    g.invalidate();
+    g.note_snapshot(120, 0, 10, 0, 640, 448);
+    CHECK(g.note_nondirect());
+    g.reset();
+    CHECK(g.decide(true, 121, 0, 10, 0, 640, 448) == Mode::Live);
+  }
+  // Trace janela pesada z5ml simplificada: completa, fail,
+  // desenho x3, completa, gated, desenho: nunca parcial.
+  {
+    GpuHeldFrameGate g;
+    g.note_snapshot(1, 0, 10, 0, 640, 448);
+    CHECK(g.note_nondirect());
+    for (uint64_t i = 3; i <= 5; ++i)
+      CHECK(g.decide(true, i, 0, 10, 0, 640, 448) == Mode::Held);
+    g.note_snapshot(6, 0, 10, 0, 640, 448);
+    CHECK(g.note_nondirect());
+    CHECK(g.decide(true, 8, 0, 10, 0, 640, 448) == Mode::Held);
+  }
+  std::printf("rt31_pure: graca 1 nao-direct/2o invalida/"
+              "idade/chave OK\n");
+}
+
 static void test_rt24_pure() {
   using namespace ur::gs;
   // Fence: ok dentro do teto, timeout e lento matam.
@@ -3764,6 +3815,7 @@ int main() {
   test_rt21c_pure();
   test_rt22_pure();
   test_rt23_pure();
+  test_rt31_pure();
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();

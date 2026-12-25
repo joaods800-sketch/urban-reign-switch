@@ -1078,20 +1078,20 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu "
       "rt23=%llu/%llu/%llu/%llu/%llu "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt30=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt31=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu/%llu hotpin%llu victimhot%llu/%llu "
       "resetdefrag%llu refusethrash%llu variantevict%llu/%llu "
       "hudredraw%llu/%llu cpuskip%llu bounds%llu epochmis%llu "
       "hudskip_ovf%llu/px%llu/rect%llu/scene%llu "
       "hudscene%llu/%llupx snapblack%llu snapnz%llu/%llu "
       "matclip_savedkb%llu matpartial%llu "
-      "rt30hud=drop%llu/evict%llu/slice%llu/defer%llu "
+      "rt31hud=drop%llu/evict%llu/slice%llu/defer%llu "
       "epochmis_seq%llu/key%llu/inv%llu "
       "matclip%llu/matfull%llu/clippx%llu/totalpx%llu "
-      "rt30=retain_skip%llu/retain_fail%llu/restore%llu/"
+      "rt31=retain_skip%llu/retain_fail%llu/restore%llu/"
       "consume_ref%llu/consume_snap%llu/discard_epochmis%llu/"
       "discard_kill%llu/hudpend%llu "
-      "rt30x=decskip%llu/hotblocked%llu/hudcoal%llu/"
+      "rt31x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
@@ -1508,7 +1508,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt30 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt31 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1530,7 +1530,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "refuse_win=%s errors=%s state ready=%d dead=%d "
       "bringup=%d last_err=%s "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt30=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt31=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu hotpin%llu victimhot%llu resetdefrag%llu "
       "refusethrash%llu variantevict%llu hudredraw%llu/%llu "
       "cpuskip%llu bounds%llu epochmis%llu "

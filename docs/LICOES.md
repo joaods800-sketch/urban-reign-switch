@@ -3091,3 +3091,44 @@ Eden nao rodado (nao prova GPU/direct/held). Ressalvas:
 causa crash NAO comprovada, desempenho NAO resolvido,
 30fps bloqueado, nao declarar estavel/ganho Switch;
 tela do Joao mesmo clock/cena + gate rt30 decidem.
+
+## rt31 (25/12/2026, pisca-pisca; NAO entregue)
+Joao: "Vamos focar em resolver primeiro o pisca pisca";
+missao2 loading PAUSADA (instrumentacao preservada em
+build/tmp-rt31-missao2-pausada/, nao commitada). Auditoria
+log z5ml rt30: stale todo nosnap (11/118 janelas >=900,
+max 13/30, agrupado transicoes 990-1020/1650-1680/
+3450-3480), snapblack 23 em 6 janelas, prepare_fail 35 nas
+pesadas (817 cum, maioria boot), epochmis inv8 cum/2
+janelas, huddrop max 1213/janela. Causa provavel (codigo+
+log, NAO comprovada sem tela): 1 present nao-direct
+(fallback/gated/prepare_fail) invalidava held_gate_
+(gs_novo_backend) e os seguintes em fase de desenho
+mostravam RT parcial Live (stale nosnap) ate o proximo
+snapshot completo = areas piscando. Menor alteracao (UMA):
+graca de 1 present nao-direct no GpuHeldFrameGate
+(note_nondirect; 2o consecutivo invalida, chave+idade<=6
+seguem, fallback preservado), contadores rt31=grace/
+graceinv no GS-PRESENT, labels rt31 4 arquivos, gate
+check_rt31_log flicker (pesada: nosnap>2 ou snapblack>2
+falha). Provas: test_gpu_sink_plan ASan/UBSan rc0
+(rt31_pure trace z5ml), gate sintetico bom rc0/pisca rc1/
+log Joao rt30 rc1, golden D1195719, sync+manifest 38/38,
+5 TUs Switch -Wformat rc0 (threaded -O3 sink -O2 present
+-Og runtime/Audio base; runtime/Audio recompilados p/
+purgar objetos da instrumentacao missao2 pausada), archive
+74 objetos do build dir (extrair archive corrompe membros
+de basename duplicado Deci2/FileIO/RPC/System -- nao
+repetir), relink libdeko3d nao-debug, elf2nro --nacp,
+strings v30.1=2 v13=0 GS-GPU=20 GS-PRESENT rt31=1
+GS-LOGFULL rt31=1 GS-WATCHDOG rt31=24 GS-STAGE rt31=1
+rt31=grace=1 heartbeat=1 rt30=0 rt31-load=0 HOMEBREW=1.
+ELF bin/urban-gpu-rt31.elf sha256
+7cc14b9b23aa66d252b226a807c3147341c42c94d22770aa8e6e86c44a85da88
+(180666232 B). NRO entrega-jogo/urban-gpu-rt31.nro sha256
+e7b00bfaedda353d290af4f24ff10f0b9cf3a6faa994035e6e792bf6d8f0ea42
+(90935352 B), NAO entregue (pai revisa GPT antes). Eden
+nao rodado. Ressalvas: pisca NAO declarado resolvido sem
+tela do Joao mesmo clock/cena + gate rt31; risco da graca
+= held da cena anterior por ate idade 6 presents apos 1
+fallback isolado; desempenho/30fps seguem bloqueados.
