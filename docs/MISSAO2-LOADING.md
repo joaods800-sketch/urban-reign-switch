@@ -44,3 +44,23 @@ handler GS/flag B por segundo, estado stream CRI e invocação id1 no
 hang-diag de `ps2_runtime.cpp`. Bisect sem build alternativo: mesma
 rt30 com `gs_gpu_off` até a missão 2 separa sink/direct de EE/IOP/CRI.
 Nenhuma correção declarada sem gate PASS + tela de João.
+
+## Quit rt31 — mesma assinatura (log `0en4`, veredito João)
+
+João em 25/12/2026: Start depois Quit travou; áreas piscando
+continuam (equipe pisca, fora daqui). Log `0en4`: 137 s,
+gate `check_missao2_log.py` FAIL nomeado (cd_max=167,
+dma/gif/setter congelados, stale30 x48, AB9=127). Stage
+`avua`: pending=0, fila drenada. Mesma espera do loading
+missão 2: guest para de submeter GIF e gira; não é crash.
+
+## Instrumentação isolada (branch equipe-quit-missao2)
+
+Retomada da instrumentação pausada, sem tocar held/HUD:
+`ps2_runtime.cpp` com hang-diag rt31-load a cada 5 s com GIF
+congelado (wait_candidate flagB/CRI/id1, último GIF pc/ra,
+AB9, cri, id1 inv, áudio sdCb/remote) e `Audio.cpp` com
+contadores sceSdCallBack (sdCb>0 + sdCbFired=0 nomearia
+espera de callback). Só observação, nenhuma correção
+declarada. Merge com equipe pisca + revisão GPT antes de
+build; gate PASS + tela de João decidem.

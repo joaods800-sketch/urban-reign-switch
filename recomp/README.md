@@ -14,6 +14,12 @@ projeto novo:
   (watchdog rt24b publish/drain)
 - `runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h`
 - `src/urban/log.cpp/.h` (rt28: fsync critico + stage.txt)
+- `runtime/ps2xRuntime/src/lib/ps2_runtime.cpp` (equipe
+  quit/missao2: hang-diag rt32-load nomeando a espera
+  flagB/CRI/id1, so observacao)
+- `runtime/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp`
+  (equipe quit/missao2: contadores sceSdCallBack/sceSdRemote,
+  so observacao)
 
 Licença: estes arquivos são do recomp (GPL-3.0, ver LICENSE
 da árvore recomp); ficam segregados em `recomp/` e não fazem

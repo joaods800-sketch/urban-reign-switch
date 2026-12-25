@@ -3201,6 +3201,27 @@ inline constexpr bool gpu_snapshot_cell_black_reject(
   if (sampled == 0 || prev_sampled == 0) return false;
   return nz * 16 < sampled && prev_nz * 2 > prev_sampled;
 }
+// rt32 pisca (log 0en4 rt31, tela do Joao: areas piscando;
+// snapblack 1@930, 1@1350, 1@1380, 5@1410 com stale exp
+// 2@1380 e 9@1410): a rejeicao anti-preto protegia o held
+// mas o present snapblack exibia o RT vivo preto/parcial
+// (deko3d_sink devolvia rt_color) = flash preto provado por
+// codigo+log, e o snapshot nao renovado expirava o held
+// (idade>6) p/ stale exp/Live parcial nos presents de
+// desenho seguintes. UNICA mudanca rt32: present snapblack
+// mostra o HELD (mesma chave fbp/fbw/psm/w/h) em vez do RT
+// preto, teto de 6 snapblack seguidos desde o ultimo
+// snapshot aceito (fade/cena preta legitima aparece depois
+// do teto; idade do held NAO renova, gate de desenho segue
+// kMaxAgePresents=6; HUD intocado, fallback preservado).
+// Chave divergente/sem held/teto estourado = Live contado
+// (rt32snap=held/live no log), nunca held de outra cena.
+inline constexpr int kGpuSnapblackHeldMaxStreak = 6;
+inline constexpr bool gpu_snapblack_show_held(
+    bool held_valid, bool key_match, int streak) {
+  return held_valid && key_match && streak >= 0 &&
+         streak < kGpuSnapblackHeldMaxStreak;
+}
 // Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
 // dims divergentes = kill contado/fallback, nunca copy fora
 // do slot/atlas (GPU fault sem nome no log).

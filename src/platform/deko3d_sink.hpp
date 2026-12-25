@@ -295,6 +295,9 @@ struct Deko3dSinkStats {
   uint64_t rt28_mat_clip = 0, rt28_mat_full = 0;
   uint64_t rt28_mat_clip_px = 0, rt28_mat_total_px = 0;
   uint64_t rt28_snap_partial_reject = 0;
+  // rt32: present snapblack mostrou held (nao o RT preto)
+  // ou Live (chave divergente/teto de 6 seguidos).
+  uint64_t rt32_snapblack_held = 0, rt32_snapblack_live = 0;
   uint64_t rt28_snap_cell_min_pct = 100;
   // rt28b (bloqueio GPT rt28): skip do refresh descartava
   // hud_deferred no clear. Acumulador so consumido apos

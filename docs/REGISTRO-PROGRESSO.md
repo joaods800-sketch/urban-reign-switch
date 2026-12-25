@@ -12,3 +12,9 @@ Próxima tarefa prioritária: instrumentação mínima do loading missão2 (espe
 - Merge local `22028d9`: pisca rt31 `93a1dbb` (público `fb70a92`) + missão2 `80fd4a6` (`docs/MISSAO2-LOADING.md`, `tools/check_missao2_log.py`), sem tocar código do pisca.
 - Gates: `check_missao2_log.py` no z5ml = FAIL nomeado esperado (cd_max=202, dma/gif/setter congelados, stale30, AB9=127); `check_rt31_log.py` no z5ml = FAIL esperado (log rt30 sem labels/contadores rt31). Host ctest 21/21 após buildar `test_present_ring`; golden CRC D1195719.
 - Nenhuma build nova gerada, nada entregue, nenhuma correção declarada sem tela de João.
+
+## Merge rt32 pisca + quit/missão2 (25/12/2026)
+- Merge local `203f8f5` (pisca rt32 snapblack held) + `5c4246d` (quit/missão2 hang-diag), labels rt32 coerentes (hang-diag rt32-load, strings rt31=0).
+- Provas: test_gpu_sink_plan OK (rt31_pure + rt32_pure), golden D1195719; gates check_rt32/check_missao2 reprovam log rt31 0en4 nomeado como esperado.
+- Rebuild só build/switch: 5 TUs -Wformat -Werror=format rc0, archive 74, relink libdeko3d não-debug, elf2nro rc0. NRO 90943544 B sha256 0c87263e24d450b03ac03fc0d314b049d256ea519a472a778376776c08a718c6, NÃO entregue, aguardando revisão GPT.
+- Nenhuma correção declarada: pisca e quit/missão2 aguardam tela de João + gate rt32.

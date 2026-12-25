@@ -2922,6 +2922,46 @@ static void test_rt31_pure() {
               "idade/chave OK\n");
 }
 
+// rt32 pisca (log 0en4 rt31: snapblack5@1410, stale exp9;
+// graca rt31 nao resolveu a tela): present snapblack mostra
+// held mesma chave ate 6 seguidos, nunca RT preto; teto/
+// chave/sem-held = Live contado; snapshot aceito zera o
+// streak (sink); idade do held nao renova.
+static void test_rt32_pure() {
+  // Trace 1410: 5 snapblack seguidos -> held nos 5.
+  int streak = 0;
+  for (int i = 0; i < 5; ++i) {
+    CHECK(gpu_snapblack_show_held(true, true, streak));
+    ++streak;
+  }
+  CHECK(streak == 5);
+  // 6o ainda held, 7o (teto) Live: fade legitimo aparece.
+  CHECK(gpu_snapblack_show_held(true, true, streak));
+  ++streak;
+  CHECK(!gpu_snapblack_show_held(true, true, streak));
+  CHECK(kGpuSnapblackHeldMaxStreak == 6);
+  // Snapshot aceito zera (sink) e volta a segurar.
+  streak = 0;
+  CHECK(gpu_snapblack_show_held(true, true, streak));
+  // Chave divergente/sem held/streak quebrado: Live.
+  CHECK(!gpu_snapblack_show_held(true, false, 0));
+  CHECK(!gpu_snapblack_show_held(false, true, 0));
+  CHECK(!gpu_snapblack_show_held(true, true, -1));
+  // Rejeicao anti-preto intacta (global + celula).
+  CHECK(gpu_snapshot_black_reject(0, 4480, 4000, 4480));
+  CHECK(!gpu_snapshot_black_reject(4000, 4480, 4000, 4480));
+  CHECK(gpu_snapshot_cell_black_reject(0, 280, 200, 280));
+  CHECK(!gpu_snapshot_cell_black_reject(200, 280, 200, 280));
+  // Idade nao renova: held velho segue expirando no desenho.
+  using Mode = GpuDirectPresentMode;
+  GpuHeldFrameGate g;
+  g.note_snapshot(100, 0, 10, 0, 640, 448);
+  CHECK(g.decide(true, 106, 0, 10, 0, 640, 448) == Mode::Held);
+  CHECK(g.decide(true, 107, 0, 10, 0, 640, 448) == Mode::Live);
+  std::printf("rt32_pure: snapblack held teto6/chave/"
+              "idade-nao-renova OK\n");
+}
+
 static void test_rt24_pure() {
   using namespace ur::gs;
   // Fence: ok dentro do teto, timeout e lento matam.
@@ -3816,6 +3856,7 @@ int main() {
   test_rt22_pure();
   test_rt23_pure();
   test_rt31_pure();
+  test_rt32_pure();
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();

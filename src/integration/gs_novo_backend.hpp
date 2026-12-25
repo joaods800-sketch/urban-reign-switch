@@ -83,7 +83,7 @@ struct GsNovoBackendStats {
   uint64_t rt29_draw_streak = 0, rt29_draw_streak_max = 0;
   // rt31 pisca: graca de 1 present nao-direct no held
   // (grace=held mantido, graceinv=2o consecutivo invalidou).
-  uint64_t rt31_held_grace = 0, rt31_held_grace_inv = 0;
+  uint64_t rt32_held_grace = 0, rt32_held_grace_inv = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -494,8 +494,8 @@ class GsNovoBackend final : public GSRasterBackend {
     // (1 isolado mantem; 2o consecutivo invalida, cena pode
     // ter mudado no fallback; proximo completo re-snapshot).
     if (held_gate_.valid) {
-      if (held_gate_.note_nondirect()) ++stats_.rt31_held_grace;
-      else ++stats_.rt31_held_grace_inv;
+      if (held_gate_.note_nondirect()) ++stats_.rt32_held_grace;
+      else ++stats_.rt32_held_grace_inv;
     } else {
       held_gate_.note_nondirect();
     }
@@ -1344,7 +1344,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt31 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt32 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1356,7 +1356,7 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt31=grace%llu/graceinv%llu\n",
+      "rt32=grace%llu/graceinv%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1417,8 +1417,8 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(stats_.rt28_stale_key -
                            rt28_prev_stale_key_),
       (unsigned long long)stats_.rt29_draw_streak_max,
-      (unsigned long long)stats_.rt31_held_grace,
-      (unsigned long long)stats_.rt31_held_grace_inv);
+      (unsigned long long)stats_.rt32_held_grace,
+      (unsigned long long)stats_.rt32_held_grace_inv);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);

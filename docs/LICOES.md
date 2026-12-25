@@ -3132,3 +3132,47 @@ nao rodado. Ressalvas: pisca NAO declarado resolvido sem
 tela do Joao mesmo clock/cena + gate rt31; risco da graca
 = held da cena anterior por ate idade 6 presents apos 1
 fallback isolado; desempenho/30fps seguem bloqueados.
+
+## rt32 (25/12/2026, pisca snapblack; branch equipe-pisca-rt32, NAO entregue)
+Joao na rt31: areas piscando continuam. Log 0en4: gate rt31
+FAIL 3 janelas pesadas (930 nosnap8, 960 nosnap5, 1410
+snapblack5), grace/graceinv 5/5 (rajada pf+gated 4 e 7 fura
+a graca de 1), snapblack 1@930/1@1350/1@1380/5@1410 com
+stale exp 2@1380/9@1410, huddrop 1260/1081/555 so classe1/2
+(classe0=0 sempre, zero de 960+), stale exp30 de 1440+
+complete=0 cena parada/quit (outra equipe). Causa
+COMPROVADA codigo+log: rejeicao anti-preto protegia o held
+mas o present snapblack exibia o RT vivo preto/parcial
+(deko3d_sink devolvia rt_color) e o snapshot nao renovado
+expirava o held p/ stale exp/Live parcial. UNICA mudanca:
+present snapblack mostra held mesma chave ate 6 seguidos
+desde o ultimo snapshot aceito (gpu_snapblack_show_held;
+idade nao renova, fade aparece apos teto, chave divergente
+= Live contado rt32snap=held/live + rt32snap_win no
+GS-LOGFULL), labels rt32, gate check_rt32_log (pesada
+complete>0: nosnap>2 ou snaplive>2 falha; congelada
+complete=0 contada nomeada fora do flicker). HUD intocado,
+VRAM unica, fallback preservado, sem GPL. Detalhe/timeline/
+matriz em docs/PISCA-RT32.md. Provas: test_gpu_sink_plan
+ASan/UBSan rc0 (rt32_pure novo, rt31_pure preservado),
+golden D1195719, gate sintetico bom rc0/pisca rc1/
+congelado rc0/log 0en4 rc1, sync+manifest 38/38, 3 TUs
+Switch -Wformat -Werror=format rc0 (threaded -O3 sink -O2
+present -Og; devkitpro restaurado do backup apos restart
+da VM), archive fresco 74 objetos do build dir na ordem do
+build.ninja (sem extrair basename duplicado), relink
+libdeko3d nao-debug so build/switch, elf2nro --nacp,
+strings v30.1=2 GS-GPU=20 GS-PRESENT rt32=1 GS-LOGFULL
+rt32=1 GS-WATCHDOG rt32=24 GS-STAGE rt32=1 rt32=grace=1
+rt32snap=held=1 rt32snap_win=held=1 heartbeat=1 rt31=0
+rt32-load=0 HOMEBREW=1. ELF bin/urban-gpu-rt32.elf sha256
+28f70bbc4dfca523aaa6dc7e7ff14324b02c4b4c51fbbf846f3adad9cbfe9d95
+(180673880 B). NRO entrega-jogo/urban-gpu-rt32.nro sha256
+dd0be130ede61bcc77437cd32a7576c353c7822a654c7197f4556f76521a7526
+(90943544 B), NAO entregue (pai revisa GPT antes). Eden nao
+rodado. Ressalvas: pisca NAO declarado resolvido sem tela
+do Joao mesmo clock/cena + gate rt32; rajada nao-direct
+930/960 nao atacada (proximo experimento declarado se a
+tela seguir piscando na transicao); risco = held anterior
+por ate 6 snapblack seguidos em fade legitimo;
+desempenho/30fps seguem bloqueados.

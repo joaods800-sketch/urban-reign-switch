@@ -157,6 +157,9 @@ struct Deko3dSink::Impl {
   // snapshot aceito (tela preta com snapblack_win=0).
   uint64_t held_snap_cell_nz[16] = {};
   uint64_t held_snap_cell_sampled[16] = {};
+  // rt32: snapblack seguidos mostrando held desde o ultimo
+  // snapshot aceito (teto kGpuSnapblackHeldMaxStreak).
+  int snapblack_held_streak = 0;
   // rt28b: unico clear via settle nomeado (SinkDead);
   // devolve rects descartados p/ contador do chamador.
   uint64_t held_clear_tracking() {
@@ -169,6 +172,7 @@ struct Deko3dSink::Impl {
     held_cpu_dirty_rects.clear();
     held_cpu_dirty_overflow = false;
     held_snap_valid_rects.clear();
+    snapblack_held_streak = 0;
     return discarded;
   }
   DkMemBlock tex_mem = nullptr, desc_mem = nullptr;
@@ -288,6 +292,7 @@ struct Deko3dSink::Impl {
     uint64_t rt29_tex_dec = 0, rt29_hud_coalesced = 0;
     uint64_t rt29_hud_drop0 = 0, rt29_hud_drop1 = 0;
     uint64_t rt29_hud_drop2 = 0;
+    uint64_t rt32_snap_held = 0, rt32_snap_live = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1078,21 +1083,22 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu "
       "rt23=%llu/%llu/%llu/%llu/%llu "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt31=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt32=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu/%llu hotpin%llu victimhot%llu/%llu "
       "resetdefrag%llu refusethrash%llu variantevict%llu/%llu "
       "hudredraw%llu/%llu cpuskip%llu bounds%llu epochmis%llu "
       "hudskip_ovf%llu/px%llu/rect%llu/scene%llu "
       "hudscene%llu/%llupx snapblack%llu snapnz%llu/%llu "
       "matclip_savedkb%llu matpartial%llu "
-      "rt31hud=drop%llu/evict%llu/slice%llu/defer%llu "
+      "rt32hud=drop%llu/evict%llu/slice%llu/defer%llu "
       "epochmis_seq%llu/key%llu/inv%llu "
       "matclip%llu/matfull%llu/clippx%llu/totalpx%llu "
-      "rt31=retain_skip%llu/retain_fail%llu/restore%llu/"
+      "rt32=retain_skip%llu/retain_fail%llu/restore%llu/"
       "consume_ref%llu/consume_snap%llu/discard_epochmis%llu/"
       "discard_kill%llu/hudpend%llu "
-      "rt31x=decskip%llu/hotblocked%llu/hudcoal%llu/"
-      "huddrop0%llu/huddrop1%llu/huddrop2%llu",
+      "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
+      "huddrop0%llu/huddrop1%llu/huddrop2%llu "
+      "rt32snap=held%llu/live%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1375,7 +1381,9 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt29_hud_coalesced,
       (unsigned long long)s.rt29_hud_drop_class[0],
       (unsigned long long)s.rt29_hud_drop_class[1],
-      (unsigned long long)s.rt29_hud_drop_class[2]);
+      (unsigned long long)s.rt29_hud_drop_class[2],
+      (unsigned long long)s.rt32_snapblack_held,
+      (unsigned long long)s.rt32_snapblack_live);
 }
 
 
@@ -1450,6 +1458,8 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt29_hud_drop0 = s.rt29_hud_drop_class[0];
   cur.rt29_hud_drop1 = s.rt29_hud_drop_class[1];
   cur.rt29_hud_drop2 = s.rt29_hud_drop_class[2];
+  cur.rt32_snap_held = s.rt32_snapblack_held;
+  cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
     cur.refusals[i] = s.refusals[i];
     cur.refusal_prims[i] = s.refusal_prims[i];
@@ -1508,7 +1518,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt31 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt32 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1530,7 +1540,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "refuse_win=%s errors=%s state ready=%d dead=%d "
       "bringup=%d last_err=%s "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt31=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt32=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu hotpin%llu victimhot%llu resetdefrag%llu "
       "refusethrash%llu variantevict%llu hudredraw%llu/%llu "
       "cpuskip%llu bounds%llu epochmis%llu "
@@ -1544,7 +1554,8 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudsnapconsume_win%llu hudkilldiscard_win%llu "
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
-      "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu",
+      "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
+      "rt32snap_win=held%llu/live%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1715,7 +1726,9 @@ int Deko3dSink::format_window(char* buf, int size,
                             pr.rt29_hud_coalesced),
       (unsigned long long)d(cur.rt29_hud_drop0, pr.rt29_hud_drop0),
       (unsigned long long)d(cur.rt29_hud_drop1, pr.rt29_hud_drop1),
-      (unsigned long long)d(cur.rt29_hud_drop2, pr.rt29_hud_drop2));
+      (unsigned long long)d(cur.rt29_hud_drop2, pr.rt29_hud_drop2),
+      (unsigned long long)d(cur.rt32_snap_held, pr.rt32_snap_held),
+      (unsigned long long)d(cur.rt32_snap_live, pr.rt32_snap_live));
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -4909,9 +4922,26 @@ bool Deko3dSink::direct_present_prepare5(
                 .retained;
         im.stats.rt23_held_copy_us += us_since(t_snap);
         if (snap_state_out) *snap_state_out = 2;
-        // Held velho intacto; Live deste present segue abaixo.
+        // rt32: held velho intacto E exibido neste present
+        // (antes: RT vivo preto/parcial ia pra tela = flash;
+        // log 0en4 snapblack5@1410). Mesma chave + teto de
+        // 6 seguidos; fora disso Live contado. Idade do
+        // held nao renova (backend segue gateando desenho).
+        const bool show_held = gpu_snapblack_show_held(
+            im.held_valid,
+            im.held_fbp == fbp && im.held_fbw == fbw &&
+                im.held_psm == psm && im.held_w == w &&
+                im.held_h == h,
+            im.snapblack_held_streak);
         DkImageView view;
-        dkImageViewDefaults(&view, &im.rt_color_[slot_i]);
+        if (show_held) {
+          ++im.snapblack_held_streak;
+          ++im.stats.rt32_snapblack_held;
+          dkImageViewDefaults(&view, &im.held_image);
+        } else {
+          ++im.stats.rt32_snapblack_live;
+          dkImageViewDefaults(&view, &im.rt_color_[slot_i]);
+        }
         *static_cast<DkImageView*>(view_out) = view;
         ++im.stats.direct_presents;
         if (psmflex) ++im.stats.rt12_direct_psmflex;
@@ -4930,6 +4960,7 @@ bool Deko3dSink::direct_present_prepare5(
         im.held_snap_cell_sampled[c] = cell_sampled[c];
       }
       im.held_valid = true;
+      im.snapblack_held_streak = 0;  // rt32: snapshot novo zera
       im.held_fbp = fbp; im.held_fbw = fbw; im.held_psm = psm;
       im.held_w = w;
       im.held_h = h;
