@@ -1212,10 +1212,6 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt21c_prev_max,
       (unsigned long long)s.rt22_empty_recovered,
       (unsigned long long)s.rt22_seed_full_kb,
-      (unsigned long long)s.rt23_held_snapshots,
-      (unsigned long long)s.rt23_held_presents,
-      (unsigned long long)(s.rt23_held_copy_us / 1000),
-      (unsigned long long)s.rt23_held_alloc_ok,
       (unsigned long long)s.rt22_atlas_big_ok,
       (unsigned long long)s.rt22_atlas_big_fail,
       (unsigned long long)s.rt22_atlas_w,
@@ -1326,7 +1322,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt23b win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt23c win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1430,6 +1426,10 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)s.epoch2_hits,
       (unsigned long long)s.rt22_empty_recovered,
       (unsigned long long)s.rt22_seed_full_kb,
+      (unsigned long long)s.rt23_held_snapshots,
+      (unsigned long long)s.rt23_held_presents,
+      (unsigned long long)(s.rt23_held_copy_us / 1000),
+      (unsigned long long)s.rt23_held_alloc_ok,
       refuse_buf, err_buf, s.ready ? 1 : 0, s.dead ? 1 : 0,
       s.bringup, im.error ? im.error : "-");
   cur.valid = true;

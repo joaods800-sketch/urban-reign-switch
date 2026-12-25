@@ -2347,3 +2347,31 @@ entrega-jogo/urban-gpu-rt23b.nro sha256
 (90841144 B), NAO entregue ao Joao (pai revisa GPT antes).
 Gate proximo log: flicker zero, direct>=78% gameplay,
 rt23 draw~held snap~complete stale~0 snapinv=0, HUD100%.
+
+rt23c (25/12/2026, log xqhc rt23b fechou sozinho no boot,
+NAO entregue): log 388 linhas para apos GS-PRESENT rt23b
+present30, sem GS-LOGFULL, direct0/snap0 -- held/snapshot
+nem executaram. Causa: format_window ganhou na rt23 o
+trecho rt23_held=%llu/%llu/%llu/%llu sem os 4 argumentos;
+snprintf deslocou refuse_buf/err_buf p/ numeros e ready
+(inteiro) p/ refuse_win=%s, crash na 1a janela (present30),
+logo apos GS-PRESENT e antes de GS-LOGFULL. Mesmo padrao
+em format_stats: 4 args rt23 inseridos no meio deslocavam
+os valores rt22 (sem crash, telemetria errada). Correcao:
+args snapshots/presents/copy_ms/alloc_ok antes de
+refuse_buf no format_window, remocao dos 4 args do meio
+do format_stats, labels GS-PRESENT/GS-LOGFULL rt23c.
+Provas: sink -O2 e threaded -O3 com -Wformat
+-Werror=format -Wno-format-truncation rc0 (truncacao
+preexistente do banner threaded fora do gate), sink_plan/
+classifier/gif ASan/UBSan rc0, golden D1195719, ar
+fresco 74, relink build/switch
+libdeko3d nao-debug, elf2nro --nacp, gate strings
+v30.1=2 GS-GPU=20 GS-PRESENT rt23c=1 GS-LOGFULL rt23c=1
+rt23b=0 snapinv=1 v13=0. NRO
+entrega-jogo/urban-gpu-rt23c.nro sha256
+1bc84394ab875314d21cf69277f332f1906bfb58ae35ad43c8ad23520ff9d13f
+(90837048 B), NAO entregue ao Joao (pai revisa antes).
+Gate proximo log: passar present30 com GS-LOGFULL rt23c,
+boot ate combate, flicker zero, direct>=78% gameplay,
+rt23 draw~held snap~complete stale~0 snapinv=0, HUD100%.
