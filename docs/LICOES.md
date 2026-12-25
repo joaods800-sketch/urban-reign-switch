@@ -2964,3 +2964,84 @@ retain/failretain/restore>0, hudkilldiscard_win=0,
 epochmis_win seq<=1 key/inv0, stale0, pacing sem cauda;
 tela: HUD vida100%/especial segmentada sem piscar,
 cenario sem preto, combate minutos sem crash.
+
+## rt29 (25/12/2026, log dg6p rt28b degradacao tardia)
+Log inteiro (6577 linhas, present2100/184,9s, stage
+worker12/present3/pending8): heartbeat armado, zero
+stall/stream_dead/excecao, 3 queue_lock_contention 250ms,
+hudrefresh17-24, epochmis0, snapblack0; gate rt28b falhou.
+Provado: (1) tex_dec explode P1860+ p/ 1100-1500/janela
+(tex_up 42-156, tex_hit 1500->650-800) -- add_plan
+decodificava ANTES do atlas; residente subido nao precisa
+pixel (flush so le cache p/ nao-subido) e o miss do cache
+cap128 inundado de variantes pagava decode + expulsava WS
+do cache; gsw99%/gsQueue8/8/publish_wait crescente =
+worker saturado, present estica, fase desenho domina
+(draw26/complete4), held expira teto6 (stale exp9).
+(2) victimhot 60-94 so P2010+ (tex_kb37-43MB, reupload
+106-121, frag89-95%, largest_free90112<320x320) com
+resetdefrag=refusethrash=0: contencao rt26 nunca disparava
+porque alloc_evict (1o passo do multi) e o multi rank0
+expulsavam quente/grande sem o veto do assemble; pin
+131072px nao cobria o 320x320 (102400px) expulso @age105.
+(3) huddrop 11k/janela, hudpend=128 sempre, defer/restore
+2,8-3,6k: coleta cap128 sem coalescer, despejo sem nome
+por classe (vida/especial nao provaveis). Hipotese: qual
+efeito/cena inunda variantes P1860+ e se decode e a causa
+unica do pacing -- gate texdec/decskip + tela decidem;
+veredito da tela rt28b segue pendente, nenhuma correcao
+visual declarada. Correcao rt29: decode sob demanda
+(gpu_tex_decode_needed, atlas primeiro, recusa nao
+decodifica, decskip_win nomeado); veto quente/grande em
+alloc_evict+multi (hotblocked_win, falha limpa p/
+assemble/contencao reset-cooldown/recusa, nunca ping-pong;
+pin alinhado 65536px cap12/area intactos); HUD coalesce
+na coleta (contido/sobreposto/adjacente uniao sem
+desperdicio teto1/16, segmentos da especial fundem na
+faixa), classe0 nunca despejada/expulsa (drop0 contado p/
+gate), despejo por classe huddrop0/1/2+hudcoal; streak de
+desenho nomeado drawstreak_max (teto held6 intacto).
+Watchdog/quarentena/anti-thrash/held anti-preto/fallback/
+HUD vida100%/especial intactos; nada GPL novo.
+Auto-revisao adversarial: residente subido sem pixel no
+cache -- evict+realloc posterior decodifica no add (slot
+ausente), barreira reseta atlas+cache juntos, pend
+protegido em alloc/variant/cache; veto pode converter
+thrash em reset (1/cooldown1024 submits) ou recusa CPU
+(refusethrash gate<=10 nomeia, reset repetido <5 janelas
+falha no gate, reupload/tex_kb so estouram na janela do
+reset); variant evict_key segue podendo tirar variante
+velha quente nao-pinada (17-28/janela, nao e o driver);
+merge HUD copia gap da uniao do frame vivo (limitado:
+uniao<=soma ou faixa de barra gap<=32); classe0 x128
+nao-fundivel despeja contado e gate falha nomeado; streak
+e so telemetria, stale so cai se complete voltar.
+Provas: test_rt29_pure (decode flood1300=0, veto 320x320
+quente + alternativa fria, pin320, HUD coalesce/classe0
+sob inundacao4000) + suite sink_plan ASan/UBSan rc0
+(mecanica antiga de eviction agora com vitima fria
+age>192, expectativas HUD por cobertura), golden
+D1195719, gate tools/check_rt29_log.py FALHA no dg6p (sem
+labels rt29) e OK em sintetico bom, sync_recomp+check OK,
+manifest 38 sha256sum -c OK, 3 TUs Switch -Wformat
+-Werror=format rc0 (threaded/present/sink; truncacao
+historica declarada; devkitPro restaurado do backup
+devkita64 apos restart), ar fresco 74 build/switch (NUNCA
+gsnull), relink libdeko3d nao-debug, elf2nro --nacp,
+strings v30.1=2 v13=0 GS-GPU=20 GS-PRESENT rt29=1
+GS-LOGFULL rt29=1 GS-WATCHDOG rt29=24 GS-STAGE rt29=1
+rt29=hudgpu=2 heartbeat_armed=1 texdec/decskip/hotblocked/
+hudcoal/huddrop0/drawstreak=1 rt28b labels=0 HOMEBREW=1.
+NRO entrega-jogo/urban-gpu-rt29.nro sha256
+7dec46ecb72d7c74e73c6dbba32717c9ae13d4d874676978ed345a43ef65d2f0
+(90722360 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/held). Gate hardware
+tools/check_rt29_log.py + stage.txt mesmo clock/cena:
+heartbeat, sem stall_dead/stream_dead/excecao,
+direct>=24/30, texdec_win<=300 com decskip_win>0,
+victimhot=0 (hotblocked/resetdefrag nomeiam contencao,
+reset nao repete <5 janelas), huddrop0_win=0,
+huddrop_win<=2500, hudrefresh_win>0, stale0,
+drawstreak_max<=6, pacing avg<=50 max<=250; tela: HUD
+vida100%/especial segmentada sem piscar, cenario sem
+preto, combate minutos sem crash -- tela manda.

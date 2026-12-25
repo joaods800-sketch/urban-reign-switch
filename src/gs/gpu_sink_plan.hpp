@@ -1640,6 +1640,21 @@ struct GpuTexAtlasT {
   // depender so da ultima vitima da janela.
   uint64_t victim_hot_large = 0;
   uint64_t victim_age_min = ~0ull;
+  // rt29 (log dg6p rt28b): victimhot 60-94/janela tardia
+  // com resetdefrag=refusethrash=0 -- a contencao rt26
+  // nunca disparava porque alloc_evict (1o passo do multi)
+  // e o multi rank0 expulsavam quente/grande sem o veto
+  // que o assemble ja tinha. hot_blocked conta o veto:
+  // so vitima quente resta = falha limpa p/ assemble/
+  // contencao (reset defrag cooldown ou recusa CPU),
+  // nunca ping-pong. Fora do rollback: o veto aconteceu.
+  uint64_t hot_blocked = 0;
+  bool is_hot_large(const Slot& sl) const {
+    const uint64_t age = clock >= sl.last_use
+        ? clock - sl.last_use : 0;
+    return age <= kHotVictimAge &&
+           int64_t(sl.w) * int64_t(sl.h) >= kHotVictimMinPx;
+  }
   uint64_t assemble_calls = 0, assemble_ok = 0;
   uint64_t assemble_victims = 0;
   static constexpr uint64_t kHotVictimAge = 192;
@@ -1773,19 +1788,24 @@ struct GpuTexAtlasT {
     if (Slot* sl = alloc(key, w, h)) return sl;
     const int64_t need = int64_t(w) * h;
     Slot* best = nullptr; Slot* lru = nullptr;
-    bool any_fit = false;
+    bool any_fit = false, saw_hot = false;
     for (Slot& sl : slots) {
       if (sl.key == 0 || sl.w < w || sl.h < h) continue;
       any_fit = true;
       bool prot = sl.key == key;
       for (uint64_t k : protect) prot = prot || sl.key == k;
       if (prot) continue;
+      // rt29: quente/grande nunca e vitima aqui (veto do
+      // assemble valia so no retry; o 1o passo expulsava o
+      // 320x320@age105 do dg6p e a contencao nunca via).
+      if (is_hot_large(sl)) { saw_hot = true; continue; }
       if (!lru || sl.last_use < lru->last_use) lru = &sl;
       if (int64_t(sl.w) * sl.h <= 2 * need &&
           (!best || sl.last_use < best->last_use)) best = &sl;
     }
     if (!best) best = lru;
     if (!best) {
+      if (saw_hot) ++hot_blocked;
       if (any_fit) ++fail_protected; else ++fail_no_fit;
       return nullptr;
     }
@@ -1838,11 +1858,15 @@ struct GpuTexAtlasT {
       // flush-retry (q7yw retry 1,7/p, evict 9,3/p).
       Slot* victim = nullptr;
       int victim_rank = 3;
+      bool saw_hot = false;
       for (Slot& sl : slots) {
         if (sl.key == 0 || sl.key == key) continue;
         bool prot = false;
         for (uint64_t k : protect) prot = prot || sl.key == k;
         if (prot) continue;
+        // rt29: mesmo veto do assemble (quente/grande nao
+        // sai pelo multi rank0; contencao decide).
+        if (is_hot_large(sl)) { saw_hot = true; continue; }
         int rank = 2;
         for (const Slot& f : slots) {
           if (f.key != 0) continue;
@@ -1862,6 +1886,7 @@ struct GpuTexAtlasT {
           victim = &sl; victim_rank = rank;
         }
       }
+      if (!victim && saw_hot) ++hot_blocked;
       if (!victim || victims >= victim_budget) break;
       // rt18 flicker/thrash: com pend vivo (budget finito), so
       // evicta vitima que cria retangulo que CABE. Evictar
@@ -2491,7 +2516,10 @@ inline bool gpu_tex_protect_contains(
 // o working set inteiro: cap64/128 ja auto-derrotou), entra
 // em TODA tentativa incl. assemble. Sai o grande nao reusado
 // ha mais tempo.
-inline constexpr int64_t kGpuTexHotMinPx = 131072;
+// rt29: 131072 nao pinava o 320x320 (102400px) que o log
+// dg6p expulsava quente (victimhot conta >=65536px): pin
+// alinha com a classe contada, tetos cap12/area intactos.
+inline constexpr int64_t kGpuTexHotMinPx = 65536;
 inline constexpr size_t kGpuTexHotCap = 12;
 inline constexpr int64_t kGpuTexHotMaxPx = 2097152;
 struct GpuTexHotSet {
@@ -2842,27 +2870,82 @@ inline constexpr bool gpu_hud_rect_worse(GpuRect a, GpuRect b) {
 }
 struct GpuHudRedrawAccum {
   static constexpr size_t kCap = 128;
+  // rt29 (log dg6p: huddrop 11k/janela, hudpend=128 sempre,
+  // huddefer/restore 2,8-3,6k): coleta sem coalescer
+  // enchia o cap com subrect repetido/sobreposto de cena e
+  // o despejo nao tinha nome por classe -- nao dava p/
+  // provar que vida/especial (classe0) nunca caiam. Agora:
+  // coalesce na coleta (contido/contendo/sobreposto/
+  // adjacente com uniao sem desperdicio; classe0 mesma
+  // faixa funde segmentos da barra mesmo com gap pequeno,
+  // gap copia do frame vivo = fundo da barra), classe0
+  // nunca despejada nem expulsa (so funde; se nem fundir
+  // couber, drop classe0 contado p/ o gate falhar nomeado),
+  // despejo contado por classe.
   std::vector<GpuRect> rects;
   uint64_t dropped_rects = 0, dropped_px = 0;
   uint64_t evicted_rects = 0, contained_rects = 0;
+  uint64_t coalesced_rects = 0;
+  uint64_t dropped_class[3] = {};
+  uint64_t evicted_class[3] = {};
   void clear() { rects.clear(); }
+  static bool mergeable(GpuRect a, GpuRect b, GpuRect& u) {
+    u = a.united(b);
+    // Teto 1/16 do frame 640x448: uniao maior viraria
+    // "cena" no filtro do refresh e nunca refrescaria --
+    // pior que os rects pequenos separados. Classe0 (barra
+    // larga) funde acima do teto: slice aceita 1o ate 1/4.
+    if (u.area() <= a.area() + b.area() &&
+        (u.area() <= 17920 ||
+         gpu_hud_rect_priority_class(u) == 0)) return true;
+    // Barra segmentada: mesma faixa vertical, gap <=32px.
+    const bool same_band = a.y0 == b.y0 && a.y1 == b.y1;
+    const int gap = a.x1 <= b.x0 ? b.x0 - a.x1
+                    : b.x1 <= a.x0 ? a.x0 - b.x1 : 0;
+    const int64_t uw = int64_t(u.x1) - u.x0;
+    const int64_t uh = int64_t(u.y1) - u.y0;
+    return same_band && gap <= 32 && uh > 0 && uh <= 64 &&
+           uw >= 3 * uh;  // faixa de barra (segmentos fundem)
+  }
   void add(GpuRect r) {
     if (r.empty()) return;
-    for (const GpuRect& e : rects)
-      if (e.contains(r)) { ++contained_rects; return; }
+    for (;;) {
+      bool merged = false;
+      for (size_t i = 0; i < rects.size(); ++i) {
+        if (rects[i].contains(r)) { ++contained_rects; return; }
+        GpuRect u;
+        if (mergeable(rects[i], r, u)) {
+          r = u;
+          rects.erase(rects.begin() + int(i));
+          ++coalesced_rects;
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) break;
+    }
     if (rects.size() < kCap) { rects.push_back(r); return; }
-    size_t worst = 0;
-    for (size_t i = 1; i < rects.size(); ++i)
-      if (gpu_hud_rect_worse(rects[i], rects[worst])) worst = i;
-    if (gpu_hud_rect_worse(r, rects[worst]) ||
-        r.area() == rects[worst].area()) {
+    // Pior despejavel: classe0 nunca sai.
+    size_t worst = rects.size();
+    for (size_t i = 0; i < rects.size(); ++i) {
+      if (gpu_hud_rect_priority_class(rects[i]) == 0) continue;
+      if (worst == rects.size() ||
+          gpu_hud_rect_worse(rects[i], rects[worst])) worst = i;
+    }
+    const int rc = gpu_hud_rect_priority_class(r);
+    if (worst == rects.size() ||
+        gpu_hud_rect_worse(r, rects[worst]) ||
+        (rc != 0 && r.area() == rects[worst].area())) {
       ++dropped_rects;
       dropped_px += uint64_t(r.area());
+      ++dropped_class[rc];
       return;
     }
     ++evicted_rects;
     ++dropped_rects;
     dropped_px += uint64_t(rects[worst].area());
+    ++evicted_class[gpu_hud_rect_priority_class(rects[worst])];
+    ++dropped_class[gpu_hud_rect_priority_class(rects[worst])];
     rects[worst] = r;
   }
 };
@@ -2961,6 +3044,20 @@ inline GpuHudAccumSettle gpu_hud_accum_settle(
       break;
   }
   return out;
+}
+// rt29 decode sob demanda (log dg6p: tex_dec 1100-1500/
+// janela tardia x tex_up 42-156, tex_hit colapsa, gsw99%,
+// gsQueue 8/8, pacing 156-176ms, draw26/complete4): o
+// add_plan decodificava ANTES de olhar o atlas; textura
+// residente e ja subida nao precisa de pixel nenhum (o
+// flush so le o cache p/ slot nao-subido), mas o miss do
+// cache de decode (cap128/4Mpx, inundado de variantes)
+// pagava decode CPU e ainda expulsava o WS do cache.
+// Decisao pura: pixel so p/ slot ausente (vai alocar/subir)
+// ou residente nao-subido. Residente subido = bind direto.
+inline constexpr bool gpu_tex_decode_needed(bool slot_present,
+                                            bool slot_uploaded) {
+  return !slot_present || !slot_uploaded;
 }
 // rt28 epochmis (390v: epochmis=2 CUMULATIVO, 1 evento na
 // transicao p/ combate e outro, depois estavel): motivo

@@ -284,6 +284,10 @@ struct Deko3dSink::Impl {
     uint64_t rt28b_retain_skip = 0, rt28b_retain_fail = 0;
     uint64_t rt28b_restored = 0, rt28b_discard_epochmis = 0;
     uint64_t rt28b_consume_snap = 0, rt28b_discard_kill = 0;
+    uint64_t rt29_dec_skip = 0, rt29_hot_blocked = 0;
+    uint64_t rt29_tex_dec = 0, rt29_hud_coalesced = 0;
+    uint64_t rt29_hud_drop0 = 0, rt29_hud_drop1 = 0;
+    uint64_t rt29_hud_drop2 = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1074,19 +1078,21 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu "
       "rt23=%llu/%llu/%llu/%llu/%llu "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt28b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt29=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu/%llu hotpin%llu victimhot%llu/%llu "
       "resetdefrag%llu refusethrash%llu variantevict%llu/%llu "
       "hudredraw%llu/%llu cpuskip%llu bounds%llu epochmis%llu "
       "hudskip_ovf%llu/px%llu/rect%llu/scene%llu "
       "hudscene%llu/%llupx snapblack%llu snapnz%llu/%llu "
       "matclip_savedkb%llu matpartial%llu "
-      "rt28bhud=drop%llu/evict%llu/slice%llu/defer%llu "
+      "rt29hud=drop%llu/evict%llu/slice%llu/defer%llu "
       "epochmis_seq%llu/key%llu/inv%llu "
       "matclip%llu/matfull%llu/clippx%llu/totalpx%llu "
-      "rt28b=retain_skip%llu/retain_fail%llu/restore%llu/"
+      "rt29=retain_skip%llu/retain_fail%llu/restore%llu/"
       "consume_ref%llu/consume_snap%llu/discard_epochmis%llu/"
-      "discard_kill%llu/hudpend%llu",
+      "discard_kill%llu/hudpend%llu "
+      "rt29x=decskip%llu/hotblocked%llu/hudcoal%llu/"
+      "huddrop0%llu/huddrop1%llu/huddrop2%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1363,7 +1369,13 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt28b_hud_consumed_snapshot,
       (unsigned long long)s.rt28b_hud_discard_epochmis,
       (unsigned long long)s.rt28b_hud_discard_kill,
-      (unsigned long long)impl_->held_redraw.rects.size());
+      (unsigned long long)impl_->held_redraw.rects.size(),
+      (unsigned long long)s.rt29_dec_skip_resident,
+      (unsigned long long)s.rt29_hot_blocked,
+      (unsigned long long)s.rt29_hud_coalesced,
+      (unsigned long long)s.rt29_hud_drop_class[0],
+      (unsigned long long)s.rt29_hud_drop_class[1],
+      (unsigned long long)s.rt29_hud_drop_class[2]);
 }
 
 
@@ -1431,6 +1443,13 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt28b_discard_epochmis = s.rt28b_hud_discard_epochmis;
   cur.rt28b_consume_snap = s.rt28b_hud_consumed_snapshot;
   cur.rt28b_discard_kill = s.rt28b_hud_discard_kill;
+  cur.rt29_dec_skip = s.rt29_dec_skip_resident;
+  cur.rt29_hot_blocked = s.rt29_hot_blocked;
+  cur.rt29_tex_dec = s.tex_decodes;
+  cur.rt29_hud_coalesced = s.rt29_hud_coalesced;
+  cur.rt29_hud_drop0 = s.rt29_hud_drop_class[0];
+  cur.rt29_hud_drop1 = s.rt29_hud_drop_class[1];
+  cur.rt29_hud_drop2 = s.rt29_hud_drop_class[2];
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
     cur.refusals[i] = s.refusals[i];
     cur.refusal_prims[i] = s.refusal_prims[i];
@@ -1489,7 +1508,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt28b win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt29 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1511,7 +1530,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "refuse_win=%s errors=%s state ready=%d dead=%d "
       "bringup=%d last_err=%s "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt28b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt29=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu hotpin%llu victimhot%llu resetdefrag%llu "
       "refusethrash%llu variantevict%llu hudredraw%llu/%llu "
       "cpuskip%llu bounds%llu epochmis%llu "
@@ -1523,7 +1542,9 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudretain_win%llu hudfailretain_win%llu "
       "hudrestore_win%llu huddiscard_epochmis_win%llu "
       "hudsnapconsume_win%llu hudkilldiscard_win%llu "
-      "hudpend%llu",
+      "hudpend%llu texdec_win%llu decskip_win%llu "
+      "hotblocked_win%llu hudcoal_win%llu "
+      "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1685,7 +1706,16 @@ int Deko3dSink::format_window(char* buf, int size,
                             pr.rt28b_consume_snap),
       (unsigned long long)d(cur.rt28b_discard_kill,
                             pr.rt28b_discard_kill),
-      (unsigned long long)im.held_redraw.rects.size());
+      (unsigned long long)im.held_redraw.rects.size(),
+      (unsigned long long)d(cur.rt29_tex_dec, pr.rt29_tex_dec),
+      (unsigned long long)d(cur.rt29_dec_skip, pr.rt29_dec_skip),
+      (unsigned long long)d(cur.rt29_hot_blocked,
+                            pr.rt29_hot_blocked),
+      (unsigned long long)d(cur.rt29_hud_coalesced,
+                            pr.rt29_hud_coalesced),
+      (unsigned long long)d(cur.rt29_hud_drop0, pr.rt29_hud_drop0),
+      (unsigned long long)d(cur.rt29_hud_drop1, pr.rt29_hud_drop1),
+      (unsigned long long)d(cur.rt29_hud_drop2, pr.rt29_hud_drop2));
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -2195,55 +2225,13 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     if (!flush_aggregate()) return GpuSinkRefusal::Dead;
   }
 
-  // Textura: decode com cache (mesma chave = mesmo texel ate a
-  // proxima barreira que invalida). Upload no flush, idem cache.
+  // Textura: atlas primeiro, decode sob demanda com cache
+  // (rt29; mesma chave = mesmo texel ate a proxima barreira
+  // que invalida). Upload no flush le o cache.
   int tex_w = 1, tex_h = 1;
   if (plan.texture.present) {
     tex_w = plan.texture.width();
     tex_h = plan.texture.height();
-    if (TexEntry* e = tex_find(tkey)) {
-      ++tex_cache_hits;
-      e->last_use = ++tex_clock;
-    } else {
-      static const Clut kEmptyClut{};
-      ++stats.tex_decodes;
-      TexEntry ne;
-      ne.key = tkey;
-      ne.w = plan.texture.upload_w();
-      ne.h = plan.texture.upload_h();
-      ne.pixels = gpu_decode_texture(vram, plan.texture,
-                                     clut ? *clut : kEmptyClut);
-      ne.last_use = ++tex_clock;
-      tex_cache_px += ne.pixels.size();
-      tex_cache.push_back(std::move(ne));
-      // rt14: teto de entradas 24 -> 128. Working set do ssnl
-      // era ~38 uploads/present com tex_dec/tex_up=0,95: o teto
-      // de contagem forcava re-decode de quase tudo. Teto de
-      // bytes (4M px = 16MB) nao muda, RAM maxima igual.
-      // LRU nunca evicta textura do agregado pendente (flush
-      // precisa dos pixels p/ upload); residente ja subida no
-      // atlas pode sair do cache (bind usa o slot; se o slot
-      // evictar depois, re-decodifica sob demanda).
-      while (tex_cache.size() > 1 &&
-             (tex_cache.size() > 128 ||
-              tex_cache_px > 4u * 1024 * 1024)) {
-        size_t lru = tex_cache.size();
-        for (size_t i = 0; i < tex_cache.size(); ++i) {
-          const uint64_t k = tex_cache[i].key;
-          if (k == tkey) continue;
-          if (pend_has_tex(k)) continue;
-          // rt19: mesma protecao frame-set no LRU de decode.
-          if (gpu_tex_protect_contains(prev_texes, k)) continue;
-          if (hot_texes.contains(k)) continue;  // rt26 pin
-          if (lru == tex_cache.size() ||
-              tex_cache[i].last_use < tex_cache[lru].last_use)
-            lru = i;
-        }
-        if (lru == tex_cache.size()) break;  // so pins restam
-        tex_cache_px -= tex_cache[lru].pixels.size();
-        tex_cache.erase(tex_cache.begin() + int(lru));
-      }
-    }
     // rt26: teto de variantes por params antes de alocar
     // (live 441 p/ 239 params no log h5cb). Eviction dirigida
     // respeita pend/prev/hot; ponteiro de slot ainda nao existe.
@@ -2362,6 +2350,60 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                    int64_t(plan.texture.upload_w()) *
                        int64_t(plan.texture.upload_h()));
     stats.rt26_hot_pinned = hot_texes.items.size();
+    stats.rt29_hot_blocked = atlas.hot_blocked;
+    // rt29 decode sob demanda: residente subido nao precisa
+    // de pixel (flush so le cache p/ slot nao-subido); o
+    // decode incondicional pre-atlas custava 1100-1500
+    // decodes/janela tardia no dg6p (tex_up 42-156) e
+    // inundava o cache cap128 expulsando o WS. Recusa do
+    // atlas tambem nao decodifica mais (slot ja resolvido).
+    if (!gpu_tex_decode_needed(true, slot->uploaded)) {
+      ++stats.rt29_dec_skip_resident;
+    } else {
+    if (TexEntry* e = tex_find(tkey)) {
+      ++tex_cache_hits;
+      e->last_use = ++tex_clock;
+    } else {
+      static const Clut kEmptyClut{};
+      ++stats.tex_decodes;
+      TexEntry ne;
+      ne.key = tkey;
+      ne.w = plan.texture.upload_w();
+      ne.h = plan.texture.upload_h();
+      ne.pixels = gpu_decode_texture(vram, plan.texture,
+                                     clut ? *clut : kEmptyClut);
+      ne.last_use = ++tex_clock;
+      tex_cache_px += ne.pixels.size();
+      tex_cache.push_back(std::move(ne));
+      // rt14: teto de entradas 24 -> 128. Working set do ssnl
+      // era ~38 uploads/present com tex_dec/tex_up=0,95: o teto
+      // de contagem forcava re-decode de quase tudo. Teto de
+      // bytes (4M px = 16MB) nao muda, RAM maxima igual.
+      // LRU nunca evicta textura do agregado pendente (flush
+      // precisa dos pixels p/ upload); residente ja subida no
+      // atlas pode sair do cache (bind usa o slot; se o slot
+      // evictar depois, re-decodifica sob demanda).
+      while (tex_cache.size() > 1 &&
+             (tex_cache.size() > 128 ||
+              tex_cache_px > 4u * 1024 * 1024)) {
+        size_t lru = tex_cache.size();
+        for (size_t i = 0; i < tex_cache.size(); ++i) {
+          const uint64_t k = tex_cache[i].key;
+          if (k == tkey) continue;
+          if (pend_has_tex(k)) continue;
+          // rt19: mesma protecao frame-set no LRU de decode.
+          if (gpu_tex_protect_contains(prev_texes, k)) continue;
+          if (hot_texes.contains(k)) continue;  // rt26 pin
+          if (lru == tex_cache.size() ||
+              tex_cache[i].last_use < tex_cache[lru].last_use)
+            lru = i;
+        }
+        if (lru == tex_cache.size()) break;  // so pins restam
+        tex_cache_px -= tex_cache[lru].pixels.size();
+        tex_cache.erase(tex_cache.begin() + int(lru));
+      }
+    }
+    }
     tex_slot_x = slot->x;
     tex_slot_y = slot->y;
     // rt16 chunk de upload: staging tex tem teto rt15 (8MiB);
@@ -3105,6 +3147,13 @@ bool Deko3dSink::Impl::flush_aggregate() {
             held_redraw.dropped_rects - drop0;
         stats.rt28_hud_evicted +=
             held_redraw.evicted_rects - evict0;
+        // rt29: espelho cumulativo do acumulador (despejo
+        // por classe + coalescidos; settle tambem soma aqui
+        // na proxima coleta, cumulativo exato).
+        for (int ci = 0; ci < 3; ++ci)
+          stats.rt29_hud_drop_class[ci] =
+              held_redraw.dropped_class[ci];
+        stats.rt29_hud_coalesced = held_redraw.coalesced_rects;
       }
     }
   }

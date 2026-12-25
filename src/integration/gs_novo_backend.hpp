@@ -77,6 +77,10 @@ struct GsNovoBackendStats {
   // rt28b stale por motivo (390v stale1-13 sem motivo).
   uint64_t rt28_stale_expired = 0, rt28_stale_nosnap = 0;
   uint64_t rt28_stale_key = 0;
+  // rt29 (log dg6p draw26/complete4, stale exp9): rajada
+  // de desenho sem fase completa nomeada por janela --
+  // streak > teto held (6) explica stale sem hipotese.
+  uint64_t rt29_draw_streak = 0, rt29_draw_streak_max = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -317,8 +321,15 @@ class GsNovoBackend final : public GSRasterBackend {
         // rt23: fase decide o conteudo, nao so a fonte. Fase
         // de desenho = RT parcial: apresenta held GPU do
         // ultimo frame completo; fase completa tira snapshot.
-        if (drawing_phase) ++stats_.rt23_phase_drawing;
-        else ++stats_.rt23_phase_complete;
+        if (drawing_phase) {
+          ++stats_.rt23_phase_drawing;
+          if (++stats_.rt29_draw_streak >
+              stats_.rt29_draw_streak_max)
+            stats_.rt29_draw_streak_max = stats_.rt29_draw_streak;
+        } else {
+          ++stats_.rt23_phase_complete;
+          stats_.rt29_draw_streak = 0;
+        }
         const GpuDirectPresentMode pmode23 = held_gate_.decide(
             drawing_phase, stats_.present_count, choice.fbp,
             choice.fbw, choice.psm, int(w), int(h));
@@ -1324,7 +1335,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt28b win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt29 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1335,7 +1346,7 @@ class GsNovoBackend final : public GSRasterBackend {
       "zbp=%u/%u held_age=%u "
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
-      "stale_win=%llu/%llu/%llu\n",
+      "stale_win=%llu/%llu/%llu drawstreak_max=%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1394,7 +1405,8 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(stats_.rt28_stale_nosnap -
                            rt28_prev_stale_nosnap_),
       (unsigned long long)(stats_.rt28_stale_key -
-                           rt28_prev_stale_key_));
+                           rt28_prev_stale_key_),
+      (unsigned long long)stats_.rt29_draw_streak_max);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1431,6 +1443,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt28_prev_stale_exp_ = stats_.rt28_stale_expired;
     rt28_prev_stale_nosnap_ = stats_.rt28_stale_nosnap;
     rt28_prev_stale_key_ = stats_.rt28_stale_key;
+    stats_.rt29_draw_streak_max = stats_.rt29_draw_streak;
     rt22_prev_suspect_ = stats_.rt21_suspect_not_adopted;
     rt22_prev_guard_ = stats_.rt21_held_guard_shown;
     for (int i = 0; i < 6; ++i) rt22_hist_[i] = 0;

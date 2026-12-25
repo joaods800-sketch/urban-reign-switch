@@ -123,3 +123,20 @@ falha snapshot/fallback sem perda, aplicado/snapshot
 consome, descarte nomeado. Gate `tools/check_rt28b_log.py`:
 `huddefer_win>0` sem retain/failretain/restore = falha
 (perda silenciosa); `hudkilldiscard_win>0` = falha.
+
+## rt29 (log dg6p rt28b: degradacao tardia)
+Provado: tex_dec 1100-1500/janela x tex_up 42-156 (decode
+pre-atlas de residente subido), victimhot 60-94 com
+reset/refuse=0 (veto quente so existia no assemble;
+alloc_evict/multi expulsavam), huddrop 11k sem nome por
+classe, draw26/complete4 stale9 com gsQueue 8/8.
+Prevencao: decode sob demanda pos-atlas (decskip_win),
+veto quente em toda eviction LRU/multi (hotblocked_win,
+contencao reset-cooldown/recusa volta a disparar, pin
+65536px cobre 320x320), HUD coalescido na coleta com
+classe0 indespejavel e despejo por classe, drawstreak_max
+nomeado. Gate tools/check_rt29_log.py: texdec_win<=300,
+decskip_win>0, victimhot=0, huddrop0_win=0,
+huddrop_win<=2500, reset nao repete <5 janelas e
+reupload/tex_kb so estouram na janela do reset, stale0,
+pacing/direct como antes. Tela do Joao decide o resto.

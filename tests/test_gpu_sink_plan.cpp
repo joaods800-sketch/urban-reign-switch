@@ -657,6 +657,7 @@ static void test_rt9_pure() {
   GpuTexAtlas at;
   for (uint64_t k = 1; k <= 4; ++k)
     CHECK(at.alloc(k, 1024, 1024) != nullptr);
+  at.clock += 1000;  // rt29: vitimas frias p/ a mecanica
   CHECK(at.find(1) != nullptr);  // 1 vira MRU, 2 e LRU
   auto* sl = at.alloc_evict(5, 512, 512, std::vector<uint64_t>{});
   CHECK(sl != nullptr && !sl->uploaded && at.evictions == 1);
@@ -696,6 +697,7 @@ static void test_rt10_pure() {
   GpuTexAtlas at;
   for (uint64_t k = 1; k <= 4; ++k)
     CHECK(at.alloc(k, 1024, 1024) != nullptr);
+  at.clock += 1000;  // rt29 vitimas frias
   CHECK(at.find(1) != nullptr);
   auto* sl = at.alloc_evict(5, 512, 512, std::vector<uint64_t>{});
   CHECK(sl != nullptr && sl->w == 512 && sl->h == 512);
@@ -897,6 +899,7 @@ static void test_rt11_pure() {
     GpuTexAtlas at;
     for (uint64_t k = 1; k <= 4; ++k)
       CHECK(at.alloc(k, 1024, 1024) != nullptr);
+    at.clock += 1000;  // rt29 vitimas frias
     CHECK(at.find(1) != nullptr);
     auto* sl = at.alloc_evict(5, 512, 512, std::vector<uint64_t>{});
     CHECK(sl != nullptr && sl->w == 512);
@@ -1460,6 +1463,7 @@ static void test_rt14_pure() {
     GpuTexAtlas at;
     for (uint64_t k = 1; k <= 4; ++k)  // 1=pend, resto recente
       CHECK(at.alloc(k, 1024, 1024) != nullptr);
+    at.clock += 1000;  // rt29: recente mas frio (age>192)
     auto* sl = at.alloc_evict(5, 512, 512,
                               std::vector<uint64_t>{1});
     CHECK(sl != nullptr && at.find(1) != nullptr &&
@@ -1501,6 +1505,7 @@ static void test_rt14_pure() {
                                          true});
     at.slots.push_back(GpuTexAtlas::Slot{2, 1024, 0, 512, 512,
                                          100, true});
+    at.clock = 1000;  // rt29 vitimas frias
     at.shelf_x = 2048; at.shelf_y = 2048; at.shelf_h = 0;
     auto* sl = at.alloc_evict(3, 512, 512,
                               std::vector<uint64_t>{});
@@ -1619,6 +1624,7 @@ static void test_rt15_pure() {
     at.slots.push_back(GpuTexAtlas::Slot{2, 512, 0, 512, 512, 2, true});
     at.slots.push_back(GpuTexAtlas::Slot{3, 1024, 0, 512, 512, 3, true});
     at.slots.push_back(GpuTexAtlas::Slot{4, 1536, 0, 512, 512, 4, true});
+    at.clock = 1000;  // rt29 vitimas frias
     at.shelf_x = 2048; at.shelf_y = 2048; at.shelf_h = 0;
     auto* sl = at.alloc_evict_multi(9, 1024, 512,
                                     std::vector<uint64_t>{4});
@@ -1634,6 +1640,7 @@ static void test_rt15_pure() {
     CHECK(at.alloc_evict_multi(2, 512, 512,
                                std::vector<uint64_t>{1}) == nullptr);
     CHECK(at.find(1) != nullptr && at.multi_victims == 0);
+    at.clock += 1000;  // rt29: frio, eviction liberada
     auto* sl = at.alloc_evict_multi(2, 512, 512, {});
     CHECK(sl != nullptr && at.find(2) != nullptr);
   }
@@ -2285,6 +2292,7 @@ static void test_rt18_pure() {
     at.slots.push_back(GpuTexAtlas::Slot{22, 512, 0, 256, 256, 2, true});
     at.slots.push_back(GpuTexAtlas::Slot{44, 768, 0, 1280, 256, 3, true});
     at.slots.push_back(GpuTexAtlas::Slot{55, 0, 256, 2048, 1792, 4, true});
+    at.clock = 1000;  // rt29 vitimas frias
     // Pedido 512x256: free 256x256 + vizinho 11 (LRU mais velho
     // e adjacente) cabe; 22 protegido nao pode cair.
     auto* sl = at.alloc_evict_multi(33, 512, 256, {22, 44, 55});
@@ -2737,6 +2745,7 @@ static void test_rt22_pure() {
     GpuTexAtlas small;
     small.set_dims(256, 256);
     CHECK(small.alloc(7, 256, 256) != nullptr);
+    small.clock += 1000;  // rt29 vitima fria
     CHECK(small.alloc_evict_multi(8, 128, 128, {}) != nullptr);
     CHECK(small.last_victim_key == 7);
     CHECK(small.last_victim_w == 256);
@@ -3390,8 +3399,10 @@ static void test_rt28_pure() {
         for (int s = 0; s < 8; ++s)
           acc.add({20 + s * 28, 420, 44 + s * 28, 432});
     }
-    CHECK(acc.rects.size() == GpuHudRedrawAccum::kCap);
-    CHECK(acc.dropped_rects > 0);
+    // rt29 coalesce na coleta: cena sobreposta funde antes
+    // de despejar (dg6p huddrop 11k sem coalescer).
+    CHECK(acc.rects.size() <= GpuHudRedrawAccum::kCap);
+    CHECK(acc.coalesced_rects > 0);
     bool vida = false;
     for (const GpuRect& r : acc.rects)
       if (r == GpuRect{20, 20, 320, 40}) vida = true;
@@ -3401,7 +3412,12 @@ static void test_rt28_pure() {
         gpu_hud_refresh_slice(acc.rects, frame);
     CHECK(!sl.rects.empty() && sl.rects.size() <= 32);
     CHECK(sl.px > 0 && sl.px * 8 <= frame);
-    CHECK(sl.rects[0] == GpuRect({20, 20, 320, 40}));
+    // rt29: especial fundida (classe0 menor) pode vir
+    // antes; vida tem que estar NA fatia, nao adiada.
+    bool slice_vida = false;
+    for (const GpuRect& r : sl.rects)
+      if (r.contains({20, 20, 320, 40})) slice_vida = true;
+    CHECK(slice_vida);
     CHECK(sl.deferred_rects > 0);
     // Contido nao despeja nem duplica.
     GpuHudRedrawAccum a2;
@@ -3473,7 +3489,14 @@ static void test_rt28_pure() {
     CHECK(sl2.deferred.size() == 8);
     GpuHudRedrawAccum acc2;
     for (const GpuRect& r : sl2.deferred) acc2.add(r);
-    CHECK(acc2.rects.size() == 8);
+    // rt29: adjacentes fundem; cobertura total preservada.
+    CHECK(acc2.rects.size() <= 8);
+    for (const GpuRect& r : sl2.deferred) {
+      bool cov = false;
+      for (const GpuRect& e : acc2.rects)
+        if (e.contains(r)) cov = true;
+      CHECK(cov);
+    }
   }
   CHECK(!gpu_quarantine_drop_oldest(63));
   CHECK(gpu_quarantine_drop_oldest(64));
@@ -3488,7 +3511,8 @@ static void test_rt28b_pure() {
   using namespace ur::gs;
   const int64_t frame = 640 * 448;
   auto has = [](const GpuHudRedrawAccum& a, GpuRect r) {
-    for (const GpuRect& e : a.rects) if (e == r) return true;
+    // rt29 coalesce: pendencia = cobertura, nao igualdade.
+    for (const GpuRect& e : a.rects) if (e.contains(r)) return true;
     return false;
   };
   // Reproducao do defeito: lote > fatia gera adiados e o
@@ -3528,7 +3552,7 @@ static void test_rt28b_pure() {
         acc, GpuHudRefreshOutcome::Applied, sl.deferred);
     CHECK(ap.consumed == n1 && ap.restored ==
           sl.deferred.size());
-    CHECK(acc.rects.size() == sl.deferred.size());
+    CHECK(acc.rects.size() <= sl.deferred.size());
     for (const GpuRect& r : sl.deferred) CHECK(has(acc, r));
   }
   // Falha de snapshot (preto rejeitado/fence) e fallback:
@@ -3544,7 +3568,7 @@ static void test_rt28b_pure() {
     CHECK(st.consumed == 0 && st.discarded == 0);
     CHECK(has(acc, {20, 20, 320, 40}));
     CHECK(has(acc, {400, 420, 500, 436}));
-    CHECK(st.retained == 2);
+    CHECK(st.retained == acc.rects.size());
   }
   // Snapshot aceito consome nomeado; epochmis/sink morto
   // descartam nomeado (contagem devolvida, nunca silencio).
@@ -3554,7 +3578,7 @@ static void test_rt28b_pure() {
     acc.add({20, 420, 220, 432});
     const GpuHudAccumSettle st = gpu_hud_accum_settle(
         acc, GpuHudRefreshOutcome::SnapshotApplied, {});
-    CHECK(st.consumed == 2 && st.discarded == 0);
+    CHECK(st.consumed >= 1 && st.discarded == 0);
     CHECK(acc.rects.empty());
   }
   for (GpuHudRefreshOutcome o :
@@ -3564,7 +3588,7 @@ static void test_rt28b_pure() {
     acc.add({20, 20, 320, 40});
     const GpuHudAccumSettle st =
         gpu_hud_accum_settle(acc, o, {{400, 420, 500, 436}});
-    CHECK(st.discarded == 1 && st.consumed == 0);
+    CHECK(st.discarded >= 1 && st.consumed == 0);
     CHECK(acc.rects.empty());
   }
   // SceneOnly tambem e skip: cena pendente nao some.
@@ -3572,6 +3596,100 @@ static void test_rt28b_pure() {
         GpuHudSkipReason::SceneOnly);
   std::printf("rt28b_pure: skip/falha/fallback retem, "
               "aplicado/snapshot consome, descarte nomeado OK\n");
+}
+
+static void test_rt29_pure() {
+  using namespace ur::gs;
+  // Decode sob demanda (dg6p tex_dec 1100-1500 x tex_up
+  // 42-156): residente subido nao decodifica; ausente ou
+  // nao-subido decodifica. Inundacao de variantes residentes
+  // = 0 decodes (antes: 1 por miss do cache cap128).
+  CHECK(!gpu_tex_decode_needed(true, true));
+  CHECK(gpu_tex_decode_needed(true, false));
+  CHECK(gpu_tex_decode_needed(false, false));
+  {
+    int decodes = 0;
+    for (int i = 0; i < 1300; ++i)
+      if (gpu_tex_decode_needed(true, true)) ++decodes;
+    CHECK(decodes == 0);
+  }
+  // Veto de vitima quente no 1o passo (dg6p victimhot
+  // 60-94, reset/refuse=0): atlas cheio de 320x320 quentes
+  // (102400px, age baixa), pedido novo 320x320 pelo multi
+  // budget4 NAO expulsa quente; falha limpa + hot_blocked
+  // p/ assemble/contencao decidirem. Rollback intacto.
+  {
+    GpuTexAtlasT<1280, 640> atlas;  // 8 slots 320x320
+    for (uint64_t k = 1; k <= 8; ++k)
+      CHECK(atlas.alloc(k, 320, 320) != nullptr);
+    for (uint64_t k = 1; k <= 8; ++k)
+      CHECK(atlas.find(k) != nullptr);  // age ~0..7, quente
+    CHECK(atlas.alloc_evict_multi(9, 320, 320, {}, 4) ==
+          nullptr);
+    CHECK(atlas.victim_hot_large == 0);
+    CHECK(atlas.hot_blocked > 0);
+    for (uint64_t k = 1; k <= 8; ++k)
+      CHECK(atlas.find_peek(k) != nullptr);
+    // Alternativa fria vence: envelhece o slot 1 (clock
+    // avanca via finds nos outros) e o pedido entra sem
+    // tocar nos quentes.
+    for (int i = 0; i < 300; ++i) atlas.find(2);
+    CHECK(atlas.alloc_evict_multi(9, 320, 320, {}, 4) !=
+          nullptr);
+    CHECK(atlas.victim_hot_large == 0);
+    CHECK(atlas.find_peek(2) != nullptr);
+  }
+  // Pin cobre 320x320 (102400 >= novo minimo 65536).
+  {
+    GpuTexHotSet hot;
+    hot.note(7, 320 * 320);
+    CHECK(hot.contains(7));
+    hot.note(8, 128 * 128);  // 16384 < minimo: fora
+    CHECK(!hot.contains(8));
+  }
+  // HUD coalesce na coleta (dg6p huddrop 11k, pend=128):
+  // repetido/sobreposto/adjacente funde, segmentos da
+  // especial viram uma barra, classe0 nunca despejada sob
+  // inundacao de cena, despejo nomeado por classe.
+  {
+    GpuHudRedrawAccum acc;
+    acc.add({20, 20, 320, 40});  // vida classe0
+    for (int s = 0; s < 8; ++s)  // especial segmentada
+      acc.add({20 + s * 28, 420, 44 + s * 28, 432});
+    bool esp_bar = false;
+    for (const GpuRect& r : acc.rects)
+      if (r.y0 == 420 && r.x0 == 20 && r.x1 >= 240)
+        esp_bar = true;
+    CHECK(esp_bar);
+    const size_t n0 = acc.rects.size();
+    for (int i = 0; i < 500; ++i)  // mesmo rect de cena
+      acc.add({100, 100, 160, 140});
+    CHECK(acc.rects.size() == n0 + 1);
+    CHECK(acc.dropped_rects == 0);
+    // Inundacao distinta de cena: cap segura, vida/especial
+    // ficam, despejo so classe1/2 nomeado.
+    for (int i = 0; i < 4000; ++i)
+      acc.add({(i * 37) % 560, 60 + (i * 53) % 320,
+               (i * 37) % 560 + 48, 60 + (i * 53) % 320 + 36});
+    CHECK(acc.rects.size() <= GpuHudRedrawAccum::kCap);
+    CHECK(acc.dropped_class[0] == 0);
+    bool vida = false, esp = false;
+    for (const GpuRect& r : acc.rects) {
+      if (r.contains({20, 20, 320, 40})) vida = true;
+      if (r.contains({20, 420, 240, 432})) esp = true;
+    }
+    CHECK(vida && esp);
+    CHECK(acc.coalesced_rects > 0);
+    // Fatia prioriza classe0 mesmo sob inundacao.
+    const GpuHudRefreshSlice sl =
+        gpu_hud_refresh_slice(acc.rects, 640 * 448);
+    bool slice_vida = false;
+    for (const GpuRect& r : sl.rects)
+      if (r.contains({20, 20, 320, 40})) slice_vida = true;
+    CHECK(slice_vida);
+  }
+  std::printf("rt29_pure: decode sob demanda, veto quente, "
+              "pin 320, HUD coalesce/classe0 OK\n");
 }
 
 int main() {
@@ -3628,6 +3746,7 @@ int main() {
   test_rt27b_pure();
   test_rt28_pure();
   test_rt28b_pure();
+  test_rt29_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

@@ -307,6 +307,15 @@ struct Deko3dSinkStats {
   uint64_t rt28b_hud_consumed_snapshot = 0;
   uint64_t rt28b_hud_discard_epochmis = 0;
   uint64_t rt28b_hud_discard_kill = 0;
+  // rt29 (log dg6p rt28b, degradacao tardia): decode so
+  // sob demanda (residente subido nao decodifica), veto
+  // de vitima quente no alloc/multi (contencao rt26 volta
+  // a disparar), HUD coalescido na coleta com despejo por
+  // classe (classe0 vida/especial nunca cai sem nome).
+  uint64_t rt29_dec_skip_resident = 0;
+  uint64_t rt29_hot_blocked = 0;
+  uint64_t rt29_hud_drop_class[3] = {};
+  uint64_t rt29_hud_coalesced = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
