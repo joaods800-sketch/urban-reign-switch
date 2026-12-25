@@ -1101,6 +1101,17 @@ void GSThreadedBackend::Drain() const
 // parou, nao por que.
 void GSThreadedBackend::WatchdogLoop()
 {
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+    // P1 (auditoria morte instantanea): invariante rt24c vale p/
+    // TODAS as threads worker -- esta era a unica sem TLS init.
+    // TPIDR_EL0 nasce 0 no libnx; sleep/log/fsync/errno nesta
+    // thread sem bloco TLS = data abort silencioso sem log, a
+    // assinatura dos crashes w1g6/390v. Mesmo init do WorkerLoop
+    // (mesma criacao std::thread); tools/check_thread_tls.py
+    // trava regressao. NAO declarado correcao do crash: causa
+    // segue desconhecida ate sessao longa na tela do Joao.
+    ps2x::switch_tls::initWorkerThreadTls();
+#endif
     using Clock = std::chrono::steady_clock;
     auto msSince = [](Clock::time_point from, Clock::time_point to) {
         return uint64_t(std::chrono::duration_cast<
