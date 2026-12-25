@@ -2048,3 +2048,26 @@ NRO entrega-jogo/urban-gpu-rt20.nro sha256
 (73171000 B), NAO entregue. Eden nao rodado. Gate proximo
 log: direct>=78%, cenario+HUD estaveis sem flicker, cena
 nova nao presa no held, HUD100%, zero artefato, tela manda.
+
+rt20d (24/12/2026, crash boot log 0jes 16 linhas para apos
+gs worker): NAO era codigo rt20 -- NRO 9ac5d925 (73,1MB)
+foi relinkado no build dir ERRADO build/switch-gsnull
+(Release PS2X_GS_NULL_DEFAULT, binario v13 sem sink GPU:
+strings GS-GPU=0, sem bringup/deko init) em vez de
+build/switch (v30.1). cmake regen + relink manual trocou
+a arvore. Correcao rt20d: mesmo codigo 2fc6c01, sync
+ur_novo diff vazio, threaded -O3 + sink -O2 em
+build/switch, ar 74, relink libdeko3d nao-debug,
+elf2nro --nacp. NRO entrega-jogo/urban-gpu-rt20.nro
+sha256 f71159b860c587583699a51e1194e7a880a5e8a754b2b0992d5bc86bda76d036
+(90812472 B), NAO entregue. Host sink_plan -O1 rc0
+(rt20c_pure OK). Revisao independente LIBERA com gate
+reforcado, conferido: v30.1 presente, v13 ausente,
+GS-GPU strings=20, literal exclusivo rt20 "deko3d sink
+fence timeout (direct barrier" presente, .o mais novo
+que fonte, tamanho familia rt 90,5-90,8MB, sha != 9ac5d925.
+REGRA nova: todo NRO manual passa gate strings/tamanho
+antes de entregar; relink so em build/switch, nunca
+switch-gsnull. Gate proximo log: boot v30.1 + bringup +
+sink ON + test frame, depois direct>=78%, cenario+HUD
+estaveis sem flicker, HUD100%, zero artefato, tela manda.

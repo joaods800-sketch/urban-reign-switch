@@ -10,8 +10,16 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt20c NAO entregue; rt19 testada log 03b0 direct48% camadas somem)
+## Estado em 24/12/2026 (snapshot rt20d NAO entregue; rt20c crash boot era build dir errado)
 
+- **rt20d (snapshot 372ff09 local, NAO entregue)**: crash
+  boot da rt20c (log 0jes) nao era codigo -- NRO 9ac5d925
+  (73,1MB, v13 sem sink GPU) foi relinkado no build dir
+  errado switch-gsnull. Rebuild do mesmo codigo 2fc6c01 em
+  build/switch: NRO sha256 f71159b8 (90.812.472 B) fora do
+  repo, gate strings/tamanho conferido (v30.1, bringup,
+  sink ON, literal rt20, v13 ausente). Regra: relink so em
+  build/switch + gate antes de entregar.
 - **rt20c (snapshot 2fc6c01 local, NAO entregue)**: correcao
   do bloqueio GPT da rt20b -- content_collapsed vira funcao
   pura exigindo held_ok, black_uniform tambem exige held_ok,
