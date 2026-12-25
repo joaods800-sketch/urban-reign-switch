@@ -134,6 +134,7 @@ struct Deko3dSink::Impl {
   DkMemBlock held_mem = nullptr;
   DkImage held_image{};
   bool held_valid = false;
+  uint32_t held_fbp = 0, held_fbw = 0, held_psm = 0;  // rt23b
   int held_w = 0, held_h = 0;
   DkMemBlock tex_mem = nullptr, desc_mem = nullptr;
   DkMemBlock code_mem = nullptr, cmd_mem = nullptr;
@@ -1325,7 +1326,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt23 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt23b win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -3498,6 +3499,15 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
 bool Deko3dSink::direct_present_prepare3(
     uint32_t fbp, uint32_t fbw, uint32_t psm, int w, int h,
     void* view_out, gs::GpuDirectPresentMode mode) {
+  return direct_present_prepare4(fbp, fbw, psm, w, h, view_out,
+                                 mode, nullptr);
+}
+
+bool Deko3dSink::direct_present_prepare4(
+    uint32_t fbp, uint32_t fbw, uint32_t psm, int w, int h,
+    void* view_out, gs::GpuDirectPresentMode mode,
+    bool* snapshot_valid_out) {
+  if (snapshot_valid_out) *snapshot_valid_out = false;
   Impl& im = *impl_;
   Rt17Timer t17_direct(&im.stats.rt17_direct_us);
   auto fallback = [&]() { ++im.stats.direct_fallbacks; return false; };
@@ -3512,7 +3522,9 @@ bool Deko3dSink::direct_present_prepare3(
   // (sem flush/seed/materialize do parcial). Barrier+fence
   // igual ao direct vivo p/ callback amostrar sem cache velho.
   if (mode == gs::GpuDirectPresentMode::Held) {
-    if (!im.held_valid || im.held_w != w || im.held_h != h ||
+    if (!im.held_valid || im.held_fbp != fbp ||
+        im.held_fbw != fbw || im.held_psm != psm ||
+        im.held_w != w || im.held_h != h ||
         w <= 0 || h <= 0 || w > kGpuRtMaxW || h > kGpuRtMaxH)
       return fallback();
     const uint32_t slot = uint32_t(im.seq % 3);
@@ -3824,6 +3836,7 @@ bool Deko3dSink::direct_present_prepare3(
   // ordena as duas copias, 1 fence/wait com watchdog).
   if (mode == gs::GpuDirectPresentMode::SnapshotLive) {
     if (!im.stats.rt23_held_alloc_ok) {
+      im.held_valid = false;  // rt23b: skip nao deixa held velho
       ++im.stats.rt23_snap_skipped;
     } else {
       const auto t_snap = Clock::now();
@@ -3874,8 +3887,10 @@ bool Deko3dSink::direct_present_prepare3(
         return fallback();
       }
       im.held_valid = true;
+      im.held_fbp = fbp; im.held_fbw = fbw; im.held_psm = psm;
       im.held_w = w;
       im.held_h = h;
+      if (snapshot_valid_out) *snapshot_valid_out = true;
       ++im.stats.rt23_held_snapshots;
       im.stats.rt23_held_copy_us += us_since(t_snap);
     }

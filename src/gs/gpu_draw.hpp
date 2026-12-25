@@ -986,6 +986,18 @@ struct GpuDrawSink {
     if (mode == GpuDirectPresentMode::Held) return false;
     return direct_present_prepare2(fbp, fbw, psm, w, h, view_out);
   }
+  // rt23b (append-only, fim da vtable; bloqueio GPT): reporta
+  // se o snapshot foi REALMENTE copiado p/ held. Backend so
+  // arma o gate com snapshot_valid=true; skip (alloc) nunca
+  // vira held valido apontando p/ copia velha/inexistente.
+  virtual bool direct_present_prepare4(
+      uint32_t fbp, uint32_t fbw, uint32_t psm, int w, int h,
+      void* view_out, GpuDirectPresentMode mode,
+      bool* snapshot_valid_out) {
+    if (snapshot_valid_out) *snapshot_valid_out = false;
+    return direct_present_prepare3(fbp, fbw, psm, w, h, view_out,
+                                   mode);
+  }
 };
 
 }  // namespace ur::gs

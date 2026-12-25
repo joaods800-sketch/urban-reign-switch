@@ -2086,25 +2086,27 @@ struct GpuDirectHysteresis {
 struct GpuHeldFrameGate {
   bool valid = false;
   uint64_t snap_present = 0;
-  uint32_t fbp = 0, psm = 0;
+  uint32_t fbp = 0, fbw = 0, psm = 0;  // rt23b: fbw na chave
   int w = 0, h = 0;
   static constexpr uint64_t kMaxAgePresents = 3;
   void reset() { valid = false; snap_present = 0; }
   void invalidate() { valid = false; }
   GpuDirectPresentMode decide(bool drawing_phase,
                               uint64_t present, uint32_t f,
-                              uint32_t p, int ww, int hh) const {
+                              uint32_t fw, uint32_t p, int ww,
+                              int hh) const {
     if (!drawing_phase) return GpuDirectPresentMode::SnapshotLive;
-    if (valid && fbp == f && psm == p && w == ww && h == hh &&
+    if (valid && fbp == f && fbw == fw && psm == p &&
+        w == ww && h == hh &&
         present >= snap_present &&
         present - snap_present <= kMaxAgePresents)
       return GpuDirectPresentMode::Held;
     return GpuDirectPresentMode::Live;
   }
-  void note_snapshot(uint64_t present, uint32_t f, uint32_t p,
-                     int ww, int hh) {
+  void note_snapshot(uint64_t present, uint32_t f, uint32_t fw,
+                     uint32_t p, int ww, int hh) {
     valid = true; snap_present = present;
-    fbp = f; psm = p; w = ww; h = hh;
+    fbp = f; fbw = fw; psm = p; w = ww; h = hh;
   }
 };
 

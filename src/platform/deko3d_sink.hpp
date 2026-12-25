@@ -315,6 +315,11 @@ class Deko3dSink final : public gs::GpuDrawSink {
                                void* view_out,
                                gs::GpuDirectPresentMode mode)
       override;
+  bool direct_present_prepare4(uint32_t fbp, uint32_t fbw,
+                               uint32_t psm, int w, int h,
+                               void* view_out,
+                               gs::GpuDirectPresentMode mode,
+                               bool* snapshot_valid_out) override;
   bool resident_dirty() const override;
   bool resident_valid() const override;
   bool resident_overlaps(uint32_t lo, uint32_t hi) const override;

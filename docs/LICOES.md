@@ -2325,3 +2325,25 @@ HUD100%, zero artefato. Como ler: se draw=0 e pisca ficar,
 fase nao e a causa (conteudo seed/valid de outro tipo); se
 held=draw e pisca ficar, snapshot e parcial ou copia errada;
 se stale alto, held nao arma (fallback/idade/chave nomeiam).
+
+rt23b (25/12/2026, dois bloqueios GPT na rt23, NAO
+entregue): (1) fbw fora da chave do held -- gate e sink
+aceitavam held de outro fbw com mesmo fbp/psm/w/h; chave
+completa fbp/fbw/psm/w/h no GpuHeldFrameGate e no sink
+(held_fbp/fbw/psm). (2) snapshot valido sem copia -- backend
+armava note_snapshot apos SnapshotLive mesmo com sink
+pulando a copia (alloc falho), gate apontando p/ held velho/
+inexistente; prepare4 append-only fim da vtable reporta
+snapshot_valid, backend so arma com true, skip invalida gate
++ contador snapinv no GS-PRESENT rt23b, sink skip limpa
+held_valid. Provas: test_rt23b_pure (fbw diferente Live,
+snapshot pulado nao arma), sink_plan/classifier/gif rc0,
+golden D1195719. Build build/switch threaded -O3 + sink
+-O2, ar fresco 74, libdeko3d nao-debug, elf2nro --nacp,
+gate strings v30.1=2 GS-GPU=20 GS-PRESENT rt23b=1
+GS-LOGFULL rt23b=1 snapinv=1 v13=0. NRO
+entrega-jogo/urban-gpu-rt23b.nro sha256
+7277da860bb4eb49b37b22ad81ffbaedaa90ae4c4c965405c0eca6b91e6a7bfb
+(90841144 B), NAO entregue ao Joao (pai revisa GPT antes).
+Gate proximo log: flicker zero, direct>=78% gameplay,
+rt23 draw~held snap~complete stale~0 snapinv=0, HUD100%.

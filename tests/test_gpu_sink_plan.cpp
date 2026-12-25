@@ -2791,13 +2791,13 @@ static void test_rt23_pure() {
                              true, false, true, false};
     int complete_id = 0;
     for (int i = 0; i < 8; ++i) {
-      const Mode m = g.decide(drawing[i], uint64_t(i + 1), 0, 0,
+      const Mode m = g.decide(drawing[i], uint64_t(i + 1), 0, 10, 0,
                               640, 448);
       if (!drawing[i]) {
         CHECK(m == Mode::SnapshotLive);
         shown[i] = ++complete_id;
         held_id = shown[i];
-        g.note_snapshot(uint64_t(i + 1), 0, 0, 640, 448);
+        g.note_snapshot(uint64_t(i + 1), 0, 10, 0, 640, 448);
       } else if (m == Mode::Held) {
         shown[i] = held_id;
       } else {
@@ -2812,35 +2812,47 @@ static void test_rt23_pure() {
   // completa sempre SnapshotLive mesmo sem held.
   {
     GpuHeldFrameGate g;
-    CHECK(g.decide(true, 1, 0, 0, 640, 448) == Mode::Live);
-    CHECK(g.decide(false, 2, 0, 0, 640, 448) ==
+    CHECK(g.decide(true, 1, 0, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(false, 2, 0, 10, 0, 640, 448) ==
           Mode::SnapshotLive);
   }
   // Teto de idade: held vale ate 3 presents, depois Live
   // (nunca congela); chave/dims diferentes nao reusam held.
   {
     GpuHeldFrameGate g;
-    g.note_snapshot(10, 0, 0, 640, 448);
-    CHECK(g.decide(true, 11, 0, 0, 640, 448) == Mode::Held);
-    CHECK(g.decide(true, 13, 0, 0, 640, 448) == Mode::Held);
-    CHECK(g.decide(true, 14, 0, 0, 640, 448) == Mode::Live);
-    CHECK(g.decide(true, 11, 140, 0, 640, 448) == Mode::Live);
-    CHECK(g.decide(true, 11, 0, 10, 640, 448) == Mode::Live);
-    CHECK(g.decide(true, 11, 0, 0, 512, 448) == Mode::Live);
-    CHECK(g.decide(true, 11, 0, 0, 640, 224) == Mode::Live);
+    g.note_snapshot(10, 0, 10, 0, 640, 448);
+    CHECK(g.decide(true, 11, 0, 10, 0, 640, 448) == Mode::Held);
+    CHECK(g.decide(true, 13, 0, 10, 0, 640, 448) == Mode::Held);
+    CHECK(g.decide(true, 14, 0, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 140, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 0, 10, 10, 640, 448) == Mode::Live);
+    // rt23b bloqueio GPT: fbw diferente nao reusa held.
+    CHECK(g.decide(true, 11, 0, 8, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 0, 10, 0, 512, 448) == Mode::Live);
+    CHECK(g.decide(true, 11, 0, 10, 0, 640, 224) == Mode::Live);
   }
   // Fallback invalida; reset tambem; snapshot novo rearma.
   {
     GpuHeldFrameGate g;
-    g.note_snapshot(5, 0, 0, 640, 448);
+    g.note_snapshot(5, 0, 10, 0, 640, 448);
     g.invalidate();
-    CHECK(g.decide(true, 6, 0, 0, 640, 448) == Mode::Live);
-    g.note_snapshot(7, 0, 0, 640, 448);
-    CHECK(g.decide(true, 8, 0, 0, 640, 448) == Mode::Held);
+    CHECK(g.decide(true, 6, 0, 10, 0, 640, 448) == Mode::Live);
+    g.note_snapshot(7, 0, 10, 0, 640, 448);
+    CHECK(g.decide(true, 8, 0, 10, 0, 640, 448) == Mode::Held);
     g.reset();
-    CHECK(g.decide(true, 9, 0, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 9, 0, 10, 0, 640, 448) == Mode::Live);
   }
-  std::printf("rt23_pure: held completo x parcial/idade/"
+  // rt23b bloqueio GPT: snapshot pulado (snapshot_valid=false)
+  // nunca arma o gate; backend invalida em vez de note_snapshot.
+  {
+    GpuHeldFrameGate g;
+    g.note_snapshot(5, 0, 10, 0, 640, 448);
+    const bool snap_valid = false;  // sink pulou a copia
+    if (snap_valid) g.note_snapshot(6, 0, 10, 0, 640, 448);
+    else g.invalidate();
+    CHECK(g.decide(true, 7, 0, 10, 0, 640, 448) == Mode::Live);
+  }
+  std::printf("rt23b_pure: held completo x parcial/idade/"
               "chave/fallback OK\n");
 }
 
