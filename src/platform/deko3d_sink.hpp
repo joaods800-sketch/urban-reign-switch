@@ -194,6 +194,10 @@ struct Deko3dSinkStats {
   uint64_t rt19_retry_unprotected = 0, rt19_prev_texes = 0;
   uint64_t rt19_cross_mat = 0, rt19_cross_valid_sub = 0;
   uint64_t rt19_cross_sub_px = 0;
+  // rt21: seed direct epoch nao-ativo valid-only sem promocao
+  // a valid (gap px acumulado) e fallback de epoch oco.
+  uint64_t rt21_seed_nopromote = 0, rt21_seed_gap_px = 0;
+  uint64_t rt21_seed_fallback = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

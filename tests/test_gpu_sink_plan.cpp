@@ -2497,6 +2497,103 @@ static void test_rt20c_pure() {
               "expiracao cena nova OK\n");
 }
 
+static void test_rt21_pure() {
+  // Furo 2 paridade: disp16 sempre procura FRAME; CT32 nao.
+  CHECK(gpu_fallback_disp16_parity(sw::PSMCT16S));
+  CHECK(gpu_fallback_disp16_parity(sw::PSMCT16));
+  CHECK(!gpu_fallback_disp16_parity(sw::PSMCT32));
+  CHECK(!gpu_fallback_disp16_parity(sw::PSMCT24));
+  // Furo 3: suspeito nunca adota held/cache, nem apos o
+  // guard expirar (idade 13, copy_phase, boot, size novo).
+  // Cena nova esparsa: guard segura ate 12, exibe no 13,
+  // mas held/cache seguem o ultimo frame completo.
+  {
+    const auto suspect = gpu_frame_suspect(
+        false, false, true, 1000, 100, false);
+    CHECK(suspect.collapsed && suspect.any());
+    for (unsigned age : {0u, 6u, 7u, 12u, 13u, 100u}) {
+      CHECK(!gpu_held_adopt_ok(true, true, 100, false, age));
+      CHECK(!gpu_held_adopt_ok(true, false, 1, true, age));
+    }
+    CHECK(!gpu_cache_adopt_ok(true));
+    CHECK(gpu_cache_adopt_ok(false));
+    // Nao-suspeito: regra antiga de fase intacta.
+    CHECK(gpu_held_adopt_ok(false, true, 100, false, 0));
+    CHECK(gpu_held_adopt_ok(false, false, 100, false, 7));
+    CHECK(!gpu_held_adopt_ok(false, false, 100, false, 6));
+    CHECK(gpu_held_adopt_ok(false, false, 3, false, 0));
+    // Cinza/preto/vazio sao suspeitos mesmo sem held.
+    CHECK(gpu_frame_suspect(true, false, false, 0, 0,
+                            false).any());
+    CHECK(gpu_frame_suspect(false, true, false, 0, 0,
+                            false).any());
+    CHECK(gpu_frame_suspect(false, false, false, 0, 0,
+                            true).any());
+    CHECK(!gpu_frame_suspect(false, false, true, 1000, 500,
+                             false).any());  // queda =50% nao
+    CHECK(gpu_frame_suspect(false, false, true, 1000, 499,
+                            false).collapsed);
+  }
+  // Furo 1+4 histerese: direct em fase de desenho apos
+  // held espera 1 confirmacao, entra no 2o e fica; fase
+  // completa/boot imediato; prepare fail recomeca.
+  {
+    GpuDirectHysteresis h;
+    CHECK(h.allow(true, GpuPresentSource::None));  // boot
+    h.reset();
+    CHECK(!h.allow(true, GpuPresentSource::Held));
+    CHECK(h.gated == 1);
+    CHECK(h.allow(true, GpuPresentSource::Held));  // 2o entra
+    CHECK(h.allow(true, GpuPresentSource::Direct));  // fica
+    CHECK(h.allow(true, GpuPresentSource::Direct));
+    h.note_prepare_fail();
+    CHECK(!h.allow(true, GpuPresentSource::Fallback));
+    CHECK(h.allow(false, GpuPresentSource::Fallback));
+    CHECK(h.drawing_streak == 0);
+    CHECK(!h.allow(true, GpuPresentSource::Held));
+  }
+  // Furo 4 contadores: trace direct->held->direct->cache.
+  {
+    GpuPresentSourceTracker t;
+    t.note(GpuPresentSource::Direct);
+    CHECK(t.switches == 0);
+    t.note(GpuPresentSource::Direct);
+    CHECK(t.switches == 0);
+    t.note(GpuPresentSource::Held);
+    t.note(GpuPresentSource::Direct);
+    t.note(GpuPresentSource::Cache);
+    CHECK(t.switches == 3 && t.to_direct == 1 &&
+          t.to_non_direct == 2);
+    CHECK(t.held_shown == 1 && t.cache_shown == 1);
+    t.reset();
+    CHECK(t.switches == 0 &&
+          t.last == GpuPresentSource::None);
+  }
+  // Furo 5 seed gate: nao-ativo valid-only nao promove;
+  // oco (gap>=7/8) fallback; ativo/dirty/sem gap promove.
+  {
+    const int64_t frame = 640 * 448;
+    CHECK(gpu_direct_seed_gate(true, 0, frame, frame) ==
+          GpuDirectSeedGate::AllowPromote);
+    CHECK(gpu_direct_seed_gate(false, 3, frame, frame) ==
+          GpuDirectSeedGate::AllowPromote);
+    CHECK(gpu_direct_seed_gate(false, 0, 0, frame) ==
+          GpuDirectSeedGate::AllowPromote);
+    CHECK(gpu_direct_seed_gate(false, 0, frame / 2, frame) ==
+          GpuDirectSeedGate::AllowNoPromote);
+    CHECK(gpu_direct_seed_gate(false, 0, frame * 7 / 8 - 1,
+                               frame) ==
+          GpuDirectSeedGate::AllowNoPromote);
+    CHECK(gpu_direct_seed_gate(false, 0, frame * 7 / 8,
+                               frame) ==
+          GpuDirectSeedGate::Fallback);
+    CHECK(gpu_direct_seed_gate(false, 0, frame, frame) ==
+          GpuDirectSeedGate::Fallback);
+  }
+  std::printf("rt21_pure: paridade/suspeito/histerese/"
+              "alternancia/seed OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -2537,6 +2634,7 @@ int main() {
   test_rt18_pure();
   test_rt19_pure();
   test_rt20c_pure();
+  test_rt21_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

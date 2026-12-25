@@ -2071,3 +2071,51 @@ antes de entregar; relink so em build/switch, nunca
 switch-gsnull. Gate proximo log: boot v30.1 + bringup +
 sink ON + test frame, depois direct>=78%, cenario+HUD
 estaveis sem flicker, HUD100%, zero artefato, tela manda.
+
+rt21 (24/12/2026, Joao: rt20d pisca persiste, sem log novo;
+auditoria direct/fallback, pilha minima segura, HUD/
+fallback/watchdog intocados, NAO entregue): 5 furos --
+(1) direct sem gate de fase/completude bypassava guards;
+(2) fallback DISPFB140/CT16S parcial (zbp!=140, max>200)
+sem guard e cacheado, direct mostrava FRAME e fallback a
+copia; (3) held expirava no teto12 e o incompleto seguinte
+virava held/cache envenenando o guard; (4) sem histerese/
+contador de troca de fonte; (5) epoch nao-ativo valid-only
+semeava gaps da VRAM meio-desenho e promovia seed a valid
+permanente (camada tardia nunca repoe). Correcao: paridade
+fallback FRAME p/ disp16 (candidato CT32/CT24 cnz>1000,
+disp vazio mantem regra antiga), guard generalizado p/
+qualquer fonte do fallback + sticky pos-direct disp16 ate
+teto12, suspeito (cinza/preto/colapso/vazio) NUNCA adota
+held/cache nem apos expirar (cena nova aparece, nao
+envenena), histerese direct fase-desenho apos fallback
+(1 present confirmacao; sustentado entra no 2o e fica,
+fase completa/boot imediato, prepare-fail recomeca),
+seed nao-ativo valid-only sem promocao a valid e epoch
+oco (gap>=7/8) p/ fallback com guards (pos-merge cross
+promove), contadores rt21=switches/to_direct/to_non/
+gated/parity/suspect/guard no GS-DIRECT e rt21=seed_
+nopromote/gap_px/seed_fallback no GS-GPU-SINK. Provas:
+test_rt21_pure (paridade, suspeito x idades, histerese,
+trace alternancia, seed fronteiras), sink_plan -O1 rc0,
+ASan+UBSan rc0, classifier/gif rc0, golden D1195719.
+Revisao independente via filho indisponivel (profundidade
+2/2, sem spawn): revisao adversarial na mesma sessao,
+ressalvas no relatorio. Build: devkitpro restaurado
+backup, sync ur_novo 4 arquivos diff vazio, threaded -O3
++ sink -O2 em build/switch (NUNCA switch-gsnull), ar 74,
+relink libdeko3d nao-debug, elf2nro --nacp HOMEBREW/NRO0,
+gate strings v30.1=2 GS-GPU=20 rt21==3 v13=0. NRO
+entrega-jogo/urban-gpu-rt21.nro sha256
+403dcba6ec3f1a060bd8d49b9ea0e211849b4ab4b5744fd397121dde809d0b14
+(90816568 B), NAO entregue ao Joao. Eden nao rodado.
+Gate proximo log (mesmo clock/cena, tela manda): boot
+v30.1+sink ON, flicker zero, direct>=78% (gated pequeno
+vs presents), rt21 switches/to_non caindo, parity/guard
+contando onde antes piscava, seed_gap_px sem explodir
+ms/present, HUD100%, zero artefato. Riscos: paridade pode
+mostrar FRAME stale onde copia140 era legitima (direct ja
+fazia isso; contador prova), sticky congela ate 12
+presents se direct morrer, seed nopromote re-semeia gap
+a cada direct (custo no gap_px), suspeito legitimo
+(cena escura/esparsa) nunca cacheia (recomputa scanout).

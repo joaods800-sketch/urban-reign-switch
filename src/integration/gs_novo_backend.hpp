@@ -56,6 +56,12 @@ struct GsNovoBackendStats {
   uint64_t nz_buf_log_lines = 0;
   // rt19: held/cache invalidados por direct sucesso (furo 1).
   uint64_t rt19_held_inv = 0, rt19_cache_inv = 0;
+  // rt21 anti-flicker: alternancia de fonte, histerese direct,
+  // paridade fallback FRAME, suspeito nao adotado, guard held.
+  uint64_t rt21_switches = 0, rt21_to_direct = 0;
+  uint64_t rt21_to_non_direct = 0, rt21_direct_gated = 0;
+  uint64_t rt21_parity_frame = 0, rt21_suspect_not_adopted = 0;
+  uint64_t rt21_held_guard_shown = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -70,7 +76,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);  // invalida epoch
     vram_.clear(0);
     stats_ = GsNovoBackendStats{};
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     gif_capture_.clear();
     has_vsync_ = false;
     latest_dispfb1_ = 0;
@@ -87,7 +93,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.reset_stats();
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);
     vram_.clear(0);
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     dirty_ = true;
   }
 
@@ -275,9 +281,22 @@ class GsNovoBackend final : public GSRasterBackend {
           GpuDirectCand{core_.active_fbp(1), core_.active_fbw(1),
                         core_.active_psm(1)},
           GpuDirectCand{0u, fbw, 0u});
+      // rt21 histerese de fase: guest desenhando no FRAME alvo
+      // (ctx ativo == choice) enquanto DISPFB e a copia 16-bit
+      // = frame em construcao; direct logo apos fallback/held
+      // espera 1 present de confirmacao (direct sustentado
+      // entra no 2o e fica; fase completa/boot imediato).
+      const bool drawing_phase = choice.ok && choice.cand >= 0 &&
+          choice.fbp != fbp &&
+          (core_.active_fbp(0) == choice.fbp ||
+           core_.active_fbp(1) == choice.fbp);
       if (!choice.ok) {
         ++stats_.rt11_direct_none;
         if (choice.disp_is_z) ++stats_.direct_skip_z;
+      } else if (!direct_hyst_.allow(drawing_phase,
+                                     source_tracker_.last)) {
+        stats_.rt21_direct_gated = direct_hyst_.gated;
+        // Cai p/ fallback/held estavel neste present.
       } else {
         core_.flush_gpu_batch(GpuFlushReason::StateChange);
         alignas(16) unsigned char view_buf[256];
@@ -285,7 +304,10 @@ class GsNovoBackend final : public GSRasterBackend {
             core_.gpu_sink()->direct_present_prepare2(
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
                 view_buf);
-        if (!prepared) ++stats_.rt11_direct_prepare_fail;
+        if (!prepared) {
+          ++stats_.rt11_direct_prepare_fail;
+          direct_hyst_.note_prepare_fail();  // rt21
+        }
         const bool cb_ok = prepared && direct_present_cb_(view_buf, w, h);
         if (prepared && !cb_ok) ++stats_.rt11_direct_cb_fail;
         if (cb_ok) {
@@ -306,14 +328,15 @@ class GsNovoBackend final : public GSRasterBackend {
           // direct -- teto <=12 e tempo, nao usos; held de
           // outra cena expira mesmo em era longa de direct.
           if (!held_frame_.empty()) ++held_age_;
+          note_source(GpuPresentSource::Direct);  // rt21
           if (choice.cand >= 0) ++stats_.direct_frame;
           stats_.last_presented_fbp = choice.fbp;
           stats_.last_presented_psm = choice.psm;
           if (stats_.present_count <= 3 ||
               (stats_.present_count % 30u) == 0) {
-            char dl[640];
+            char dl[896];
             std::snprintf(dl, sizeof(dl),
-              "GS-DIRECT rt11 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu rt19_inv=%llu/%llu\n",
+              "GS-DIRECT rt11 present=%llu disp_fbp=%u disp_psm=%u fbp=%u fbw=%u psm=%u cand=%d w=%u h=%u direct_frame=%llu direct_skip_z=%llu direct_skip_incomplete=%llu div=%llu submit_prims=%llu replay=%llu rt19_inv=%llu/%llu rt21=%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
               (unsigned long long)stats_.present_count, fbp, psm,
               choice.fbp, choice.fbw, choice.psm, choice.cand, w, h,
               (unsigned long long)stats_.direct_frame,
@@ -323,7 +346,14 @@ class GsNovoBackend final : public GSRasterBackend {
               (unsigned long long)core_.stats().gpu_submit_tier_prims[3],
               (unsigned long long)core_.stats().gpu_fallback_tris,
               (unsigned long long)stats_.rt19_held_inv,
-              (unsigned long long)stats_.rt19_cache_inv);
+              (unsigned long long)stats_.rt19_cache_inv,
+              (unsigned long long)stats_.rt21_switches,
+              (unsigned long long)stats_.rt21_to_direct,
+              (unsigned long long)stats_.rt21_to_non_direct,
+              (unsigned long long)stats_.rt21_direct_gated,
+              (unsigned long long)stats_.rt21_parity_frame,
+              (unsigned long long)stats_.rt21_suspect_not_adopted,
+              (unsigned long long)stats_.rt21_held_guard_shown);
 #ifdef UR_NOVO_HAS_LOG
             urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
             if (gpu_sink_owned_) { char gsl[6144];  // rt16: cauda rt16_* nao trunca;
@@ -347,9 +377,9 @@ class GsNovoBackend final : public GSRasterBackend {
     // rt11: GS-DIRECT tambem no fallback (30 presents): sem isso
     // direct_frame=0 nao dizia onde caia (log 77lx).
     if ((stats_.present_count % 30u) == 0) {
-      char dl[640];
+      char dl[896];
       std::snprintf(dl, sizeof(dl),
-        "GS-DIRECT rt11 fallback present=%llu disp_fbp=%u disp_psm=%u frame0=%u/%u frame1=%u/%u zbp=%u/%u direct_frame=%llu attempt=%llu none=%llu prepare_fail=%llu cb_fail=%llu no_cb=%llu skip_z=%llu skip_incomplete=%llu\n",
+        "GS-DIRECT rt11 fallback present=%llu disp_fbp=%u disp_psm=%u frame0=%u/%u frame1=%u/%u zbp=%u/%u direct_frame=%llu attempt=%llu none=%llu prepare_fail=%llu cb_fail=%llu no_cb=%llu skip_z=%llu skip_incomplete=%llu rt21=%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
         (unsigned long long)stats_.present_count, fbp, psm,
         core_.active_fbp(0), core_.active_psm(0),
         core_.active_fbp(1), core_.active_psm(1),
@@ -361,7 +391,14 @@ class GsNovoBackend final : public GSRasterBackend {
         (unsigned long long)stats_.rt11_direct_cb_fail,
         (unsigned long long)stats_.rt11_direct_no_cb,
         (unsigned long long)stats_.direct_skip_z,
-        (unsigned long long)stats_.direct_skip_incomplete);
+        (unsigned long long)stats_.direct_skip_incomplete,
+        (unsigned long long)stats_.rt21_switches,
+        (unsigned long long)stats_.rt21_to_direct,
+        (unsigned long long)stats_.rt21_to_non_direct,
+        (unsigned long long)stats_.rt21_direct_gated,
+        (unsigned long long)stats_.rt21_parity_frame,
+        (unsigned long long)stats_.rt21_suspect_not_adopted,
+        (unsigned long long)stats_.rt21_held_guard_shown);
 #ifdef UR_NOVO_HAS_LOG
       urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, dl);
 #else
@@ -410,6 +447,7 @@ class GsNovoBackend final : public GSRasterBackend {
         ^ (uint64_t(core_.active_psm(0)) << 12) ^ (uint64_t(core_.active_psm(1)) << 17);
     if (present_gate_.cache_hit(dirty_) && cache_key == cached_key_) {
       ++stats_.present_cache_hits;
+      note_source(GpuPresentSource::Cache);  // rt21
       PresentationFrame frame;
       frame.width = cached_w_; frame.height = cached_h_;
       frame.displayFbp = cached_fbp_; frame.sourceFbp = cached_fbp_;
@@ -452,7 +490,15 @@ class GsNovoBackend final : public GSRasterBackend {
     // apresenta o FRAME candidato de maior max_rgb.
     const bool disp_is_z = disp_is_z_known || ((psm == sw::PSMCT16 || psm == sw::PSMCT16S) &&
         disp_max <= 200u); // combate: copia 140 max sobe com HUD, frame0 max255
-    if (disp_nz <= 32u || disp_is_z) {
+    // rt21 paridade FRAME: disp16 (copia 140) com zbp!=140 e
+    // max>200 escapava da busca de candidato e o fallback
+    // mostrava a copia parcial que o direct nunca mostra.
+    const bool disp16_parity = gpu_fallback_disp16_parity(psm);
+    // Vitoria por paridade (>1000 nz) so contra copia com
+    // conteudo; disp vazio mantem a regra antiga (maior nz).
+    const bool parity_win = disp_is_z ||
+        (disp16_parity && disp_nz > 32u);
+    if (disp_nz <= 32u || disp_is_z || disp16_parity) {
       uint32_t best_nz = disp_nz;
       uint32_t best_max = disp_max; // vencedor atual; candidato novo precisa superar ELE, nao o DISPFB
       // So FRAME ctx0/1. Fixos 0/210 removidos 21/12/2026: 210/CT24 tem
@@ -479,12 +525,18 @@ class GsNovoBackend final : public GSRasterBackend {
         if (cfbp == fbp && cpsm == psm) continue;
         if ((cpsm == sw::PSMCT16 || cpsm == sw::PSMCT16S) &&
             (cfbp == core_.active_zbp(0) || cfbp == core_.active_zbp(1))) continue; // depth nunca e frame
+        // rt21: paridade disp16 so aceita FRAME CT32/CT24
+        // (mesmo criterio do direct); outro 16-bit nao prova cena.
+        if (disp16_parity && !disp_is_z &&
+            (cpsm == sw::PSMCT16 || cpsm == sw::PSMCT16S)) continue;
         const DispFb cand{cfbp, cand_fbw[ctx], static_cast<int>(w), static_cast<int>(h), cpsm, 0, 0};
         std::vector<uint32_t>& tmp = present_tmp_;
         tmp.resize(rgba.size());
         uint32_t cnz = 0; uint32_t cmax = 0;
         scanout_banded(cand, tmp, w, h, cnz, cmax,
-                       disp_is_z ? 1001u : 0xFFFFFFFFu, false);
+                       parity_win ? 1001u
+                                                    : 0xFFFFFFFFu,
+                       false);
         // depth cinza tem nz alto mas max baixo; frame real vence por max.
         // 21/12/2026 Eden e747b7d: comparar cmax com disp_max deixava o
         // ultimo candidato (fixo 210/CT24, clear vermelho) sobrescrever o
@@ -494,10 +546,14 @@ class GsNovoBackend final : public GSRasterBackend {
         // DISPFB==ZBP: depth nunca e exibivel; FRAME vence sempre que tem
         // conteudo (fade-in do titulo: frame max < depth max 136 e a
         // comparacao por max apresentava o cinza listrado no Eden).
-        if (disp_is_z ? (cnz > 1000u && presented_fbp == fbp) : (cnz > best_nz)) {
+        if (parity_win ? (cnz > 1000u && presented_fbp == fbp)
+                       : (cnz > best_nz)) {
           best_nz = cnz; best_max = cmax; rgba.swap(tmp);
           presented_fbp = cfbp; presented_psm = cpsm;
-          if (disp_is_z) break; // primeiro FRAME com conteudo vence; resto era scanout a toa
+          // rt21: FRAME venceu a copia 16-bit por paridade.
+          if (disp16_parity && !disp_is_z && disp_nz > 32u)
+            ++stats_.rt21_parity_frame;
+          if (parity_win) break; // primeiro FRAME com conteudo vence
         }
       }
       if (presented_fbp != fbp || presented_psm != psm) ++stats_.present_frame_fallbacks;
@@ -511,77 +567,78 @@ class GsNovoBackend final : public GSRasterBackend {
     // (present<=3); durante o desenho segura o ultimo completo. Present
     // preto (nz<=32) tambem segura o ultimo bom em vez de piscar.
     const std::vector<uint32_t>* out = &rgba;
-    if (presented_fbp == 0u && presented_psm == sw::PSMCT32) {
-      // Frame0 completo quando o desenho saiu dele (copia 140 ou fase
-      // 210 do logo/filme); so segurar durante a fase de desenho em 0.
-      // (So 140 congelava o memory-card na tela no logo, eden-gemini2.)
-      // DISPFB=0: jogo exibe o frame0 direto (logo/filme) — ao vivo,
-      // segurar congelava o fade do logo (eden-gemini3 frame-t300).
+    bool frame_suspect = false;  // rt21: nunca adota held/cache
+    {
+      // rt21: guard vale p/ QUALQUER fonte do fallback (antes
+      // so FRAME0/CT32; copia 140 parcial e FRAME 210/CT24
+      // passavam sem guard e iam p/ cache). Held segue sendo
+      // snapshot FRAME0/CT32: so frame0 renova o held.
+      const bool is_frame0 = presented_fbp == 0u &&
+                             presented_psm == sw::PSMCT32;
       const bool copy_phase = fbp == 0u ||
           (core_.active_fbp(0) != 0u && core_.active_fbp(1) != 0u);
-      // Filme/titulo: copy_phase pode nao vir por centenas de presents
-      // e o held congelava a tela (eden-opt11 frame filme 700s igual).
-      // Renova se held velho (>6 presents, era 20: a 1,6 present/s no
-      // Switch isso era ate ~12s de frame velho -- Victor 22/12
-      // "comando demora ~5s"); NAME ENTRY alterna rapido e continua
-      // protegido na janela curta + guard anti-cinza.
-      // Guard anti-cinza (22/12, eden-opt14 frame-t1740): renovar o
-      // held com o frame0 recem-limpo em cinza128 uniforme segurava
-      // tela cinza por ate 20 presents no combate. Frame >50%
-      // 0xFF808080 (amostra 1/16) nao renova nem e exibido se ha held.
-      // Guard anti-preto (22/12 noite, Victor frames pretos fila 8/8
-      // 20fps): mesmo envenenamento com clear PRETO -- com a fila GS
-      // cheia o Present amostra o frame0 no meio do desenho (clear
-      // feito, cena nao), copy_phase/held_age>6 renovava o held com
-      // esse preto e os presents seguintes exibiam o held preto.
-      // Frame >90% rgb==0 (amostra 1/16; cena escura legitima com
-      // HUD/personagem nao chega la) com held com conteudo nao
-      // renova nem e exibido; teto de 12 presents p/ fade-to-black
-      // legitimo nao congelar a tela (depois aceita o preto).
-      bool gray_uniform=false, black_uniform=false, held_has_content=false;
-      bool content_collapsed=false;
-      // rt20: guard aceita held fresco OU stale pos-direct;
-      // frame normal/renovacao seguem exigindo scanout novo.
+      bool gray_uniform=false, black_uniform=false;
+      bool held_has_content=false, content_collapsed=false;
       const bool held_ok = present_gate_.held_guard_usable() &&
-          held_frame_.size() == rgba.size();
-      if (held_frame_.size()==rgba.size() && stats_.present_count>3u) {
+          held_frame_.size() == rgba.size() &&
+          held_w_ == w && held_h_ == h;
+      {  // amostra sempre: suspeito nem no boot adota
         size_t gray=0, black=0, held_nz=0, rgba_nz=0, tot=0;
+        const bool held_same = held_frame_.size() == rgba.size();
         for (size_t i=0;i<rgba.size();i+=16){ ++tot;
           if(rgba[i]==0xFF808080u) ++gray;
           if((rgba[i]&0x00FFFFFFu)==0) ++black;
           else ++rgba_nz;
-          if(held_frame_[i]&0x00FFFFFFu) ++held_nz; }
+          if(held_same && (held_frame_[i]&0x00FFFFFFu)) ++held_nz; }
         gray_uniform = gray*2>tot;
         black_uniform = black*10>tot*9;
-        held_has_content = held_nz*10>tot;
-        // rt20: cenario some sem ser cinza/preto uniforme --
-        // scanout pos-clear com HUD/personagem e sem cenario
-        // tem conteudo muito menor que o held completo.
-        // Queda >50% do nz amostrado = meio-desenho: segura
-        // held (guard, incl. stale pos-direct) e nao renova.
-        // Teto held_age<=12 p/ mudanca de cena legitima.
-        // rt20c: funcao pura exige held_ok; expira no teto.
+        held_has_content = held_same && held_nz*10>tot;
         content_collapsed = gpu_held_content_collapsed(
             held_ok, held_has_content, held_nz, rgba_nz, held_age_);
+        // Suspeito p/ adocao nao expira com o guard: apos o
+        // teto 12 a cena nova aparece, mas nao envenena
+        // held/cache (rt21 furo 3).
+        frame_suspect = gpu_frame_suspect(
+            gray_uniform, black_uniform, held_has_content,
+            held_nz, rgba_nz,
+            disp_nz <= 32u && presented_fbp == fbp &&
+                presented_psm == psm).any();
       }
-      if ((gray_uniform && held_ok && held_age_ <= 12u) ||
-          content_collapsed ||
-          (black_uniform && held_ok && held_has_content && held_age_<=12u))
-        { out = &held_frame_; ++held_age_; }
-      else if (copy_phase || stats_.present_count <= 3u || held_frame_.size() != rgba.size() || held_age_ > 6u)
-        { held_frame_.swap(rgba); out = &held_frame_;
-          held_w_ = w; held_h_ = h; held_age_ = 0;
-          present_gate_.note_cpu_held(); }
-      else if (present_gate_.held_usable())
-        { out = &held_frame_; ++held_age_; }
-      // rt20: held stale pos-direct fora dos guards nao volta
-      // como frame normal -- exibe o scanout novo.
-      else { out = &rgba; ++held_age_; }  // guard envelhece
-    } else if (disp_nz <= 32u && present_gate_.held_guard_usable() &&
-               held_age_ <= 12u &&
-               held_frame_.size() == rgba.size() && held_w_ == w && held_h_ == h) {
-      out = &held_frame_; ++held_age_;  // rt20: teto+idade
-      presented_fbp = 0u; presented_psm = sw::PSMCT32;
+      // Guard de exibicao (teto 12): cinza/preto/colapso/vazio
+      // segura o held completo; sticky pos-direct: copia
+      // 16-bit sem FRAME vencedor nao arranca a tela do guard
+      // stale que o direct deixou (histerese de fonte).
+      const bool sticky_disp16 = present_gate_.held_stale_guard() &&
+          gpu_fallback_disp16_parity(presented_psm);
+      const bool guard_show = held_ok && held_age_ <= 12u &&
+          ((gray_uniform) || content_collapsed ||
+           (black_uniform && held_has_content) ||
+           (disp_nz <= 32u && presented_fbp == fbp) ||
+           sticky_disp16);
+      if (guard_show) {
+        out = &held_frame_; ++held_age_;
+        ++stats_.rt21_held_guard_shown;
+        presented_fbp = 0u; presented_psm = sw::PSMCT32;
+      } else if (is_frame0 && gpu_held_adopt_ok(
+                     frame_suspect, copy_phase,
+                     stats_.present_count,
+                     held_frame_.size() != rgba.size(),
+                     held_age_)) {
+        held_frame_.swap(rgba); out = &held_frame_;
+        held_w_ = w; held_h_ = h; held_age_ = 0;
+        present_gate_.note_cpu_held();
+      } else if (is_frame0 && present_gate_.held_usable() &&
+                 held_frame_.size() == rgba.size() &&
+                 held_w_ == w && held_h_ == h && held_age_ <= 6u &&
+                 !copy_phase && stats_.present_count > 3u) {
+        // Fase de desenho: segura o ultimo completo (regra
+        // antiga), held fresco de scanout CPU apenas.
+        out = &held_frame_; ++held_age_;
+      } else {
+        out = &rgba;
+        if (!held_frame_.empty()) ++held_age_;  // guard envelhece
+      }
+      if (frame_suspect) ++stats_.rt21_suspect_not_adopted;
     }
     stats_.last_presented_fbp = presented_fbp;
     stats_.last_presented_psm = presented_psm;
@@ -991,12 +1048,15 @@ class GsNovoBackend final : public GSRasterBackend {
     // do cache p/ reusar); se e o held, copia (raro, held nao pode
     // ser roubado). Antes: held=rgba + memcpy frame + cache=frame
     // = 3 copias fullscreen por present no combate.
-    if (out == &rgba) {
+    note_source(out == &held_frame_ ? GpuPresentSource::Held
+                                    : GpuPresentSource::Fallback);
+    if (out == &rgba && gpu_cache_adopt_ok(frame_suspect)) {
       cached_rgba_.swap(rgba);
       cached_w_ = w; cached_h_ = h; cached_fbp_ = presented_fbp;
       cached_seq_ = content_seq_;
       cached_key_ = cache_key; present_gate_.note_cpu_cache();
     } else {
+      // rt21: suspeito exibido apos o teto nunca vira cache.
       // Held: copiar 1,1MB/present p/ cache que no combate nunca
       // acerta (cache_hits=1 no log) era fila pura. Invalida: o
       // present idle seguinte recomputa o scanout, mesmo resultado.
@@ -1151,6 +1211,15 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t cached_seq_ = 0;
   uint64_t cached_key_ = 0;
   GpuPresentStaleGate present_gate_;  // rt19 furo 1
+  GpuPresentSourceTracker source_tracker_;  // rt21 alternancia
+  GpuDirectHysteresis direct_hyst_;         // rt21 fase direct
+  void note_source(GpuPresentSource src) {
+    source_tracker_.note(src);
+    stats_.rt21_switches = source_tracker_.switches;
+    stats_.rt21_to_direct = source_tracker_.to_direct;
+    stats_.rt21_to_non_direct = source_tracker_.to_non_direct;
+    stats_.rt21_direct_gated = direct_hyst_.gated;
+  }
   void append_qword(const uint8_t* bytes) {
     if (raw_batch_.push_qword(bytes)) flush_raw_batch();
   }

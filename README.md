@@ -10,7 +10,21 @@ código e do problema atual de GPU — commits locais são a memória do projeto
 > aqui está o backend GS novo (`src/`), os testes host (`tests/`), as
 > ferramentas (`tools/`) e a documentação/decisões (`docs/`).
 
-## Estado em 24/12/2026 (snapshot rt20d NAO entregue; rt20c crash boot era build dir errado)
+## Estado em 24/12/2026 (snapshot rt21 NAO entregue; rt20d pisca persiste)
+
+- **rt21 (snapshot befb846 local, NAO entregue)**: auditoria
+  direct/fallback, 5 furos -- direct sem gate de fase,
+  fallback DISPFB140 parcial sem guard/cacheado, held
+  expirando e incompleto virando held/cache, sem histerese/
+  contador de fonte, seed epoch nao-ativo promovendo valid
+  meio-desenho. Correcao: paridade fallback FRAME disp16,
+  guard p/ qualquer fonte + sticky pos-direct, suspeito
+  nunca adota held/cache, histerese direct fase-desenho
+  (1 present; sustentado nao cai), seed nao-ativo sem
+  promocao/epoch oco p/ fallback, contadores rt21 no log.
+  Host/ASan rc0, golden D1195719. NRO sha256 403dcba6
+  (90.816.568 B) fora do repo, gate v30.1/GS-GPU/rt21.
+  HUD/fallback/watchdog intocados.
 
 - **rt20d (snapshot 372ff09 local, NAO entregue)**: crash
   boot da rt20c (log 0jes) nao era codigo -- NRO 9ac5d925

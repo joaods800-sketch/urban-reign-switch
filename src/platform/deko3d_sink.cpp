@@ -944,7 +944,7 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt17_us=%llu/%llu/%llu/%llu/%llu rt17_n=%llu/%llu "
       "rt17_small=%llu/%llu/%llu/%llu rt17_img=%llu/%llu "
       "rt18=%llu/%llu/%llu/%llu "
-      "rt19=%llu/%llu/%llu/%llu/%llu",
+      "rt19=%llu/%llu/%llu/%llu/%llu rt21=%llu/%llu/%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1130,7 +1130,10 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt19_prev_texes,
       (unsigned long long)s.rt19_cross_mat,
       (unsigned long long)s.rt19_cross_valid_sub,
-      (unsigned long long)s.rt19_cross_sub_px);
+      (unsigned long long)s.rt19_cross_sub_px,
+      (unsigned long long)s.rt21_seed_nopromote,
+      (unsigned long long)s.rt21_seed_gap_px,
+      (unsigned long long)s.rt21_seed_fallback);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -3163,6 +3166,7 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
   // ANTES do seed e forca re-seed do frame inteiro da VRAM
   // (autoridade ja com os dois merges); falha = fallback
   // scanout, nunca frame velho silencioso.
+  bool other_materialized = false;  // rt21: seed pos-merge
   if (im.epochs_ > 1) {
     const int other = 1 - slot_i;
     const GpuResidentState& ort = im.rt_[other];
@@ -3172,6 +3176,7 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
             ort.fbw, ort.frame_psm, ort.zpsm, fbp, fbw, psm, w,
             h)) {
       if (!im.materialize_all(true)) return fallback();
+      other_materialized = true;
       ++im.stats.rt12c_direct_other_mat;
       im.rt_[slot_i].color_valid_rects.clear();
       im.rt_[slot_i].color_valid = GpuRect{};
@@ -3183,6 +3188,30 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
     std::vector<GpuRect> strips = gpu_rects_coalesce(
         gpu_rect_minus_list(GpuRect{0, 0, w, h},
                             rt.color_valid_rects));
+    // rt21 furo 5: epoch nao-ativo valid-only semeando gaps
+    // da VRAM no meio do desenho promovia o seed a valid
+    // permanente e a camada que chegava depois nunca repoe.
+    // Sem promocao (re-semeia o gap a cada direct); epoch oco
+    // (gap >=7/8) cai p/ fallback CPU com guards. Pos-merge
+    // cross-epoch a VRAM ja e autoridade completa: promove.
+    int64_t gap_px = 0;
+    for (const GpuRect& r : strips) gap_px += r.area();
+    const GpuDirectSeedGate seed_gate = other_materialized
+        ? GpuDirectSeedGate::AllowPromote
+        : gpu_direct_seed_gate(slot_i == im.active_,
+                               im.dirty_batches_[slot_i], gap_px,
+                               int64_t(w) * int64_t(h));
+    if (seed_gate == GpuDirectSeedGate::Fallback) {
+      ++im.stats.rt21_seed_fallback;
+      ++im.stats.direct_skip_incomplete;
+      return fallback();
+    }
+    const bool promote_seed =
+        seed_gate == GpuDirectSeedGate::AllowPromote;
+    if (!promote_seed) {
+      ++im.stats.rt21_seed_nopromote;
+      im.stats.rt21_seed_gap_px += uint64_t(gap_px);
+    }
     // rt10b (bloqueio GPT): >128 strips NAO vira
     // frame-uniao(valid) -- gap dentro da uniao ficava com
     // pixel velho do RT. Seed EXATO em chunks por
@@ -3282,8 +3311,9 @@ bool Deko3dSink::direct_present_prepare2(uint32_t fbp, uint32_t fbw,
         im.stats.max_cmd_bytes_est = std::max<uint64_t>(
             im.stats.max_cmd_bytes_est,
             gpu_cmd_estimate_bytes(e - b, 0));
-        for (size_t i = b; i < e; ++i)
-          gpu_rects_add(rt.color_valid_rects, strips[i]);
+        if (promote_seed)
+          for (size_t i = b; i < e; ++i)
+            gpu_rects_add(rt.color_valid_rects, strips[i]);
         b = e;
       }
     }

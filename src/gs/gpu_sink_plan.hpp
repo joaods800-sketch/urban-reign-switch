@@ -1880,6 +1880,8 @@ struct GpuPresentStaleGate {
   }
   bool held_usable() const { return held_valid; }
   bool held_guard_usable() const { return held_valid || held_guard; }
+  // rt21: held stale pos-direct (guard, nunca frame normal).
+  bool held_stale_guard() const { return held_guard && !held_valid; }
 };
 
 // rt20c (bloqueio GPT rt20b): content_collapsed era calculado
@@ -1897,6 +1899,134 @@ inline bool gpu_held_content_collapsed(bool held_ok,
                                        unsigned held_age) {
   return held_ok && held_has_content && rgba_nz * 2 < held_nz &&
          held_age <= kGpuHeldGuardMaxAge;
+}
+
+// --- rt21 anti-flicker (Joao: rt20d pisca persiste) ----------
+// Auditoria direct/fallback achou 5 furos: (1) direct sem gate
+// de fase/completude bypassava os guards do fallback; (2)
+// fallback DISPFB 140/CT16S parcial (zbp!=140, max>200) sem
+// guard e cacheado -- direct mostrava FRAME, fallback a copia
+// 140, alternancia = pisca; (3) held expirava no teto 12 e o
+// frame incompleto seguinte virava held/cache (envenenamento:
+// guard passava a comparar contra o incompleto); (4) sem
+// histerese/contador de troca de fonte; (5) epoch nao-ativo
+// valid-only (rt20) semeava gaps da VRAM no meio do desenho e
+// promovia o seed a valid permanente (camada que chegava
+// depois nunca repoe). Pilha minima segura, tudo puro:
+// paridade fallback FRAME p/ disp16, nunca adotar suspeito em
+// held/cache, histerese de 1 present p/ direct em fase de
+// desenho apos fallback (direct sustentado nao cai), seed
+// nao-ativo sem promocao a valid, contadores de alternancia.
+
+// Fonte do present exibido (telemetria/histerese).
+enum class GpuPresentSource : int {
+  None = 0, Direct = 1, Fallback = 2, Held = 3, Cache = 4
+};
+struct GpuPresentSourceTracker {
+  GpuPresentSource last = GpuPresentSource::None;
+  uint64_t switches = 0;        // troca de fonte qualquer
+  uint64_t to_direct = 0;       // nao-direct -> direct
+  uint64_t to_non_direct = 0;   // direct -> fallback/held/cache
+  uint64_t held_shown = 0, cache_shown = 0;
+  void reset() { *this = GpuPresentSourceTracker{}; }
+  void note(GpuPresentSource src) {
+    if (src == GpuPresentSource::Held) ++held_shown;
+    if (src == GpuPresentSource::Cache) ++cache_shown;
+    if (last != GpuPresentSource::None && src != last) {
+      ++switches;
+      if (src == GpuPresentSource::Direct) ++to_direct;
+      else if (last == GpuPresentSource::Direct) ++to_non_direct;
+    }
+    last = src;
+  }
+};
+
+// Frame suspeito de incompleto (meio-desenho). collapsed e
+// relativo ao held e NAO expira p/ adocao: expira so p/
+// exibicao do guard (gpu_held_content_collapsed, teto 12) --
+// cena nova legitima esparsa aparece na tela apos o teto, mas
+// nunca vira held/cache (held segue o ultimo completo; o
+// custo e recomputar scanout, nao congelar nem envenenar).
+struct GpuFrameSuspect {
+  bool gray = false, black = false, collapsed = false,
+       empty = false;
+  bool any() const { return gray || black || collapsed || empty; }
+};
+inline GpuFrameSuspect gpu_frame_suspect(bool gray_uniform,
+                                         bool black_uniform,
+                                         bool held_has_content,
+                                         size_t held_nz,
+                                         size_t rgba_nz,
+                                         bool empty_disp) {
+  GpuFrameSuspect s;
+  s.gray = gray_uniform;
+  s.black = black_uniform;
+  s.collapsed = held_has_content && rgba_nz * 2 < held_nz;
+  s.empty = empty_disp;
+  return s;
+}
+// Adocao held: so frame nao-suspeito, e so na fase completa
+// (copy_phase/boot/troca de tamanho/held velho >6, regra
+// antiga). Suspeito nunca adota, nem apos expirar o guard.
+inline bool gpu_held_adopt_ok(bool suspect, bool copy_phase,
+                              uint64_t present_count,
+                              bool size_mismatch,
+                              unsigned held_age) {
+  return !suspect && (copy_phase || present_count <= 3 ||
+                      size_mismatch || held_age > 6u);
+}
+inline bool gpu_cache_adopt_ok(bool suspect) { return !suspect; }
+
+// Paridade fallback FRAME (furo 2): DISPFB 16-bit e copia/
+// alias, nunca a cena -- mesmo criterio do direct rt11
+// (disp16 apresenta FRAME CT32/CT24). Fallback procura o
+// FRAME sempre que disp e 16-bit, nao so quando disp_is_z.
+inline bool gpu_fallback_disp16_parity(uint32_t disp_psm) {
+  return disp_psm == sw::PSMCT16 || disp_psm == sw::PSMCT16S;
+}
+
+// Histerese direct (furo 1+4): em fase de desenho (guest
+// desenhando no FRAME alvo enquanto DISPFB e a copia), direct
+// logo apos fallback/held espera 1 present de confirmacao --
+// direct disponivel de forma sustentada entra no 2o present e
+// fica (prev=direct libera sempre); direct que alterna
+// disponivel/indisponivel nao arranca a tela do held a cada
+// present. Fase completa (copy/disp=FRAME) e boot: imediato.
+struct GpuDirectHysteresis {
+  int drawing_streak = 0;
+  uint64_t gated = 0;
+  void reset() { drawing_streak = 0; gated = 0; }
+  bool allow(bool drawing_phase, GpuPresentSource prev) {
+    if (!drawing_phase) { drawing_streak = 0; return true; }
+    ++drawing_streak;
+    if (prev == GpuPresentSource::Direct ||
+        prev == GpuPresentSource::None || drawing_streak >= 2)
+      return true;
+    ++gated;
+    return false;
+  }
+  // Prepare falhou: confirmacao recomeca (nada foi exibido
+  // pelo direct; fallback/held segue estavel).
+  void note_prepare_fail() { drawing_streak = 0; }
+};
+
+// Seed direct epoch nao-ativo valid-only (furo 5): gaps
+// semeados da VRAM nao viram valid permanente (camada que
+// chega depois repoe no proximo direct); gap >=7/8 do frame
+// = epoch oco, direct seria scanout sem guard -- fallback
+// CPU com guards. Epoch ativo/dirty e o pos-materialize
+// cross-epoch (autoridade mergeada) seguem como antes.
+enum class GpuDirectSeedGate : int {
+  AllowPromote = 0, AllowNoPromote = 1, Fallback = 2
+};
+inline GpuDirectSeedGate gpu_direct_seed_gate(
+    bool epoch_active, uint64_t dirty_batches, int64_t gap_px,
+    int64_t frame_px) {
+  if (epoch_active || dirty_batches > 0 || gap_px <= 0)
+    return GpuDirectSeedGate::AllowPromote;
+  if (frame_px > 0 && gap_px * 8 >= frame_px * 7)
+    return GpuDirectSeedGate::Fallback;
+  return GpuDirectSeedGate::AllowNoPromote;
 }
 
 // Furo 2 ATLAS FRAME-SET: prev_texes era sobrescrito a cada
