@@ -2816,14 +2816,14 @@ static void test_rt23_pure() {
     CHECK(g.decide(false, 2, 0, 10, 0, 640, 448) ==
           Mode::SnapshotLive);
   }
-  // Teto de idade: held vale ate 3 presents, depois Live
+  // Teto de idade rt28: held vale ate 6 presents, depois Live
   // (nunca congela); chave/dims diferentes nao reusam held.
   {
     GpuHeldFrameGate g;
     g.note_snapshot(10, 0, 10, 0, 640, 448);
     CHECK(g.decide(true, 11, 0, 10, 0, 640, 448) == Mode::Held);
-    CHECK(g.decide(true, 13, 0, 10, 0, 640, 448) == Mode::Held);
-    CHECK(g.decide(true, 14, 0, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 16, 0, 10, 0, 640, 448) == Mode::Held);
+    CHECK(g.decide(true, 17, 0, 10, 0, 640, 448) == Mode::Live);
     CHECK(g.decide(true, 11, 140, 10, 0, 640, 448) == Mode::Live);
     CHECK(g.decide(true, 11, 0, 10, 10, 640, 448) == Mode::Live);
     // rt23b bloqueio GPT: fbw diferente nao reusa held.
@@ -2897,7 +2897,7 @@ static void test_rt24_pure() {
     CHECK(g.decide(true, 101, 0, 8, 0, 640, 448) ==
           GpuDirectPresentMode::Live);
     // Idade estoura: Live, nunca congela HUD/cena.
-    CHECK(g.decide(true, 104, 0, 10, 0, 640, 448) ==
+    CHECK(g.decide(true, 107, 0, 10, 0, 640, 448) ==
           GpuDirectPresentMode::Live);
   }
   // Acquire: so com fila viva e fence do ultimo present done.
@@ -3372,6 +3372,115 @@ static void test_rt27b_pure() {
               "quarentena OK\n");
 }
 
+// rt28 (log 390v): overflow HUD nao descarta tudo, epochmis
+// nomeado, stale nomeado/teto6, clip worth, morte instantanea.
+static void test_rt28_pure() {
+  using namespace ur::gs;
+  const int64_t frame = 640 * 448;
+  // Overflow reproduzido: 300 subrects pequenos de cena +
+  // barra de vida larga/fina + especial segmentada no meio.
+  // Acumulador mantem cap, HUD sobrevive, despejo contado.
+  {
+    GpuHudRedrawAccum acc;
+    for (int i = 0; i < 300; ++i) {
+      const int x = (i * 37) % 560, y = (i * 53) % 380;
+      acc.add({x, y, x + 80, y + 60});  // cena classe2
+      if (i == 150) acc.add({20, 20, 320, 40});  // vida
+      if (i == 200)
+        for (int s = 0; s < 8; ++s)
+          acc.add({20 + s * 28, 420, 44 + s * 28, 432});
+    }
+    CHECK(acc.rects.size() == GpuHudRedrawAccum::kCap);
+    CHECK(acc.dropped_rects > 0);
+    bool vida = false;
+    for (const GpuRect& r : acc.rects)
+      if (r == GpuRect{20, 20, 320, 40}) vida = true;
+    CHECK(vida);
+    // Fatia: >0, <=32 rects, <=1/8 frame, vida primeiro.
+    const GpuHudRefreshSlice sl =
+        gpu_hud_refresh_slice(acc.rects, frame);
+    CHECK(!sl.rects.empty() && sl.rects.size() <= 32);
+    CHECK(sl.px > 0 && sl.px * 8 <= frame);
+    CHECK(sl.rects[0] == GpuRect({20, 20, 320, 40}));
+    CHECK(sl.deferred_rects > 0);
+    // Contido nao despeja nem duplica.
+    GpuHudRedrawAccum a2;
+    a2.add({0, 0, 100, 100});
+    a2.add({10, 10, 50, 50});
+    CHECK(a2.rects.size() == 1 && a2.contained_rects == 1);
+    // Fatia vazia/so grande demais: zero sem inventar.
+    CHECK(gpu_hud_refresh_slice({}, frame).px == 0);
+    CHECK(gpu_hud_refresh_slice({{0, 0, 640, 448}}, frame)
+              .deferred_rects == 1);
+    // Coalescido 1/6 do frame: entra sozinho (refresh>0).
+    const GpuHudRefreshSlice big =
+        gpu_hud_refresh_slice({{0, 0, 320, 150}}, frame);
+    CHECK(big.rects.size() == 1 && big.px == 320 * 150);
+  }
+  // epochmis: reciclado benigno x mismatch real.
+  CHECK(gpu_held_epoch_mismatch_reason(true, true, true,
+                                       false) ==
+        GpuHeldEpochMismatch::SeqRegressed);
+  CHECK(gpu_held_epoch_mismatch_reason(true, true, false,
+                                       true) ==
+        GpuHeldEpochMismatch::KeyMismatch);
+  CHECK(gpu_held_epoch_mismatch_reason(false, false, false,
+                                       false) ==
+        GpuHeldEpochMismatch::InvalidEpoch);
+  CHECK(gpu_held_epoch_mismatch_reason(true, true, true,
+                                       true) ==
+        GpuHeldEpochMismatch::None);
+  // stale: motivo + teto 6 (rajada desenho do 390v).
+  CHECK(gpu_held_stale_reason(false, true, 10, 9, 6) ==
+        GpuHeldStaleReason::NoSnapshot);
+  CHECK(gpu_held_stale_reason(true, false, 10, 9, 6) ==
+        GpuHeldStaleReason::KeyMismatch);
+  CHECK(gpu_held_stale_reason(true, true, 15, 9, 6) ==
+        GpuHeldStaleReason::None);
+  CHECK(gpu_held_stale_reason(true, true, 16, 9, 6) ==
+        GpuHeldStaleReason::Expired);
+  CHECK(GpuHeldFrameGate::kMaxAgePresents == 6);
+  // Clip worth: economia grande clipa, pequena merge full.
+  CHECK(gpu_mat_clip_worth(10000, 60000));
+  CHECK(!gpu_mat_clip_worth(40000, 60000));
+  CHECK(!gpu_mat_clip_worth(1000, 9000));   // <16Kpx salvo
+  CHECK(!gpu_mat_clip_worth(60000, 60000)); // nada salvo
+  CHECK(!gpu_mat_clip_worth(0, 60000));
+  // Morte instantanea: bad_alloc/length repetido declara,
+  // isolado/outro segue; quarentena com teto.
+  CHECK(!gpu_exception_declare_dead(
+      GpuExceptionKind::BadAlloc, 8));
+  CHECK(gpu_exception_declare_dead(
+      GpuExceptionKind::BadAlloc, 9));
+  CHECK(gpu_exception_declare_dead(
+      GpuExceptionKind::LengthError, 9));
+  CHECK(!gpu_exception_declare_dead(GpuExceptionKind::Other,
+                                    100));
+  // Preto parcial: celula colapsada com conteudo anterior
+  // rejeita mesmo com nz global alto; sem conteudo aceita.
+  CHECK(gpu_snapshot_cell_black_reject(5, 1000, 800, 1000));
+  CHECK(!gpu_snapshot_cell_black_reject(5, 1000, 100, 1000));
+  CHECK(!gpu_snapshot_cell_black_reject(500, 1000, 800, 1000));
+  CHECK(!gpu_snapshot_cell_black_reject(0, 0, 800, 1000));
+  // Adiado retido na fatia (re-adicionar ao acumulador).
+  {
+    std::vector<GpuRect> many;
+    for (int i = 0; i < 40; ++i)
+      many.push_back({i * 16, 0, i * 16 + 16, 16});
+    const GpuHudRefreshSlice sl2 =
+        gpu_hud_refresh_slice(many, frame);
+    CHECK(sl2.rects.size() == 32);
+    CHECK(sl2.deferred.size() == 8);
+    GpuHudRedrawAccum acc2;
+    for (const GpuRect& r : sl2.deferred) acc2.add(r);
+    CHECK(acc2.rects.size() == 8);
+  }
+  CHECK(!gpu_quarantine_drop_oldest(63));
+  CHECK(gpu_quarantine_drop_oldest(64));
+  std::printf("rt28_pure: hud overflow fatiado/epochmis/"
+              "stale/clip/morte OK\n");
+}
+
 int main() {
   test_blend_algebra();
   test_texture_decode();
@@ -3424,6 +3533,7 @@ int main() {
   test_rt26_pure();
   test_rt27_pure();
   test_rt27b_pure();
+  test_rt28_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

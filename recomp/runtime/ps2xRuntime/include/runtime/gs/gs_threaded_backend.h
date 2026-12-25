@@ -234,6 +234,10 @@ private:
     mutable std::atomic<uint64_t> m_streamEpoch{0u};
     mutable std::atomic<uint64_t> m_quarantinedChunks{0u};
     mutable std::atomic<uint64_t> m_quarantinedBytes{0u};
+    // rt28: quarentena com teto (morte instantanea/OOM
+    // pos-morte); despejo do mais velho contado.
+    mutable std::atomic<uint64_t> m_quarantineDropped{0u};
+    mutable std::atomic<uint64_t> m_stageWriteMaxMs{0u};
     // rt27b contencao do mutex da fila vista pelo watchdog
     // (try_to_lock falhando): episodios/total/max, nomeados.
     mutable std::atomic<uint64_t> m_queueLockContentionEpisodes{0u};
@@ -244,4 +248,11 @@ private:
     // Sem m_queueMutex (mutex preso e o proprio stall):
     // marca morto por atomico, fila intocada em quarentena.
     void DeclareStreamDeadNoLock(const char *where) const;
+    // rt28: excecao do Execute nomeada por tipo; retorna
+    // true se deve declarar stream morto (bad_alloc/
+    // length_error repetido, decisao pura gpu_sink_plan).
+    bool NoteExecuteException(int kind, const char *what);
+    mutable std::atomic<uint64_t> m_exceptionBadAlloc{0u};
+    mutable std::atomic<uint64_t> m_exceptionLength{0u};
+    mutable std::atomic<uint64_t> m_exceptionOther{0u};
 };

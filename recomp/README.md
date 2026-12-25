@@ -13,6 +13,7 @@ projeto novo:
 - `runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp`
   (watchdog rt24b publish/drain)
 - `runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h`
+- `src/urban/log.cpp/.h` (rt28: fsync critico + stage.txt)
 
 Licença: estes arquivos são do recomp (GPL-3.0, ver LICENSE
 da árvore recomp); ficam segregados em `recomp/` e não fazem

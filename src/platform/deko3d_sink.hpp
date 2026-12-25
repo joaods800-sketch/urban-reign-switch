@@ -285,6 +285,17 @@ struct Deko3dSinkStats {
   uint64_t rt27_snap_sampled_last = 0;
   uint64_t rt27_mat_clip_saved_px = 0, rt27_mat_clip_rects = 0;
   uint64_t rt27_mat_partial_calls = 0;
+  // rt28 (log 390v hudrefresh0/ovf161, epochmis2 cumulativo,
+  // stale1-13, mat3,1x, crash sem stall): acumulador HUD
+  // priorizado + fatia, epochmis por motivo, clip worth.
+  uint64_t rt28_hud_dropped = 0, rt28_hud_evicted = 0;
+  uint64_t rt28_hud_slice = 0, rt28_hud_deferred = 0;
+  uint64_t rt28_epochmis_seq = 0, rt28_epochmis_key = 0;
+  uint64_t rt28_epochmis_invalid = 0;
+  uint64_t rt28_mat_clip = 0, rt28_mat_full = 0;
+  uint64_t rt28_mat_clip_px = 0, rt28_mat_total_px = 0;
+  uint64_t rt28_snap_partial_reject = 0;
+  uint64_t rt28_snap_cell_min_pct = 100;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

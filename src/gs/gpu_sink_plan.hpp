@@ -2224,7 +2224,10 @@ struct GpuHeldFrameGate {
   uint64_t snap_present = 0;
   uint32_t fbp = 0, fbw = 0, psm = 0;  // rt23b: fbw na chave
   int w = 0, h = 0;
-  static constexpr uint64_t kMaxAgePresents = 3;
+  // rt28: 3->6 (stale 1-13/janela no 390v em rajada de
+  // desenho; ver gpu_held_stale_reason). Idade contada,
+  // snapshot novo e a unica renovacao.
+  static constexpr uint64_t kMaxAgePresents = 6;
   void reset() { valid = false; snap_present = 0; }
   void invalidate() { valid = false; }
   GpuDirectPresentMode decide(bool drawing_phase,
@@ -2810,6 +2813,184 @@ inline constexpr bool gpu_chunk_reuse_ok(bool stream_dead,
                                          uint64_t chunk_epoch,
                                          uint64_t stream_epoch) {
   return !stream_dead && chunk_epoch == stream_epoch;
+}
+// rt28 (log 390v rt27b: hudrefresh_win=0 em TODA janela,
+// hudskip_ovf cumulativo 161, hudredraw 6-16/janela): a
+// coleta cap128 sem coalescer durante o flush enchia com
+// subrect pequeno de cena e o overflow LIMPAVA o lote
+// inteiro -- HUD pequeno no meio da cena nunca chegava ao
+// held. Acumulador limitado que NUNCA limpa tudo: cap 128,
+// prioridade HUD (barra larga/fina vida/especial, depois
+// rect pequeno, resto por area), despejo do pior contado
+// (dropped/evicted nomeados, cena fora do lote contada no
+// chamador). Refresh fatia p/ <=32 rects e <=1/8 do frame
+// na mesma prioridade: lote estourado refresca a fatia HUD
+// e adia o resto contado, nunca descarta tudo.
+inline constexpr int gpu_hud_rect_priority_class(GpuRect r) {
+  const int64_t w = int64_t(r.x1) - r.x0;
+  const int64_t h = int64_t(r.y1) - r.y0;
+  if (w >= 64 && h > 0 && h <= 64 && w >= 3 * h) return 0;
+  if (r.area() <= 4096) return 1;
+  return 2;
+}
+// true se a e PIOR que b (despeja primeiro).
+inline constexpr bool gpu_hud_rect_worse(GpuRect a, GpuRect b) {
+  const int ca = gpu_hud_rect_priority_class(a);
+  const int cb = gpu_hud_rect_priority_class(b);
+  if (ca != cb) return ca > cb;
+  return a.area() > b.area();
+}
+struct GpuHudRedrawAccum {
+  static constexpr size_t kCap = 128;
+  std::vector<GpuRect> rects;
+  uint64_t dropped_rects = 0, dropped_px = 0;
+  uint64_t evicted_rects = 0, contained_rects = 0;
+  void clear() { rects.clear(); }
+  void add(GpuRect r) {
+    if (r.empty()) return;
+    for (const GpuRect& e : rects)
+      if (e.contains(r)) { ++contained_rects; return; }
+    if (rects.size() < kCap) { rects.push_back(r); return; }
+    size_t worst = 0;
+    for (size_t i = 1; i < rects.size(); ++i)
+      if (gpu_hud_rect_worse(rects[i], rects[worst])) worst = i;
+    if (gpu_hud_rect_worse(r, rects[worst]) ||
+        r.area() == rects[worst].area()) {
+      ++dropped_rects;
+      dropped_px += uint64_t(r.area());
+      return;
+    }
+    ++evicted_rects;
+    ++dropped_rects;
+    dropped_px += uint64_t(rects[worst].area());
+    rects[worst] = r;
+  }
+};
+struct GpuHudRefreshSlice {
+  std::vector<GpuRect> rects;
+  int64_t px = 0;
+  uint64_t deferred_rects = 0;
+  int64_t deferred_px = 0;
+  // rt28 tela: adiado NAO pode sumir no clear do refresh
+  // (parte do HUD velha no held = pisca continua); chamador
+  // re-adiciona ao acumulador p/ o proximo held.
+  std::vector<GpuRect> deferred;
+};
+// Fatia do refresh: prioridade HUD primeiro, teto 32 rects
+// e 1/8 do frame (mesmo gate rt26). Rect que nao cabe e
+// adiado contado; com qualquer rect <=1/8 a fatia e >0.
+inline GpuHudRefreshSlice gpu_hud_refresh_slice(
+    std::vector<GpuRect> rects, int64_t frame_px) {
+  GpuHudRefreshSlice out;
+  std::sort(rects.begin(), rects.end(),
+            [](GpuRect a, GpuRect b) {
+              return gpu_hud_rect_worse(b, a);
+            });
+  const int64_t budget = frame_px > 0 ? frame_px / 8 : 0;
+  for (const GpuRect& r : rects) {
+    if (r.empty()) continue;
+    // Coalescido pode passar de 1/8: o primeiro (prioridade
+    // HUD) entra sozinho ate 1/4, senao refresh volta a 0.
+    if (out.rects.size() < 32 && budget > 0 &&
+        (out.px + r.area() <= budget ||
+         (out.rects.empty() && r.area() <= frame_px / 4))) {
+      out.rects.push_back(r);
+      out.px += r.area();
+    } else {
+      ++out.deferred_rects;
+      out.deferred_px += r.area();
+      out.deferred.push_back(r);
+    }
+  }
+  return out;
+}
+// rt28 epochmis (390v: epochmis=2 CUMULATIVO, 1 evento na
+// transicao p/ combate e outro, depois estavel): motivo
+// nomeado distingue epoch reciclado (last_draw_seq zera no
+// begin_epoch do slot reusado, mesma chave -- refresh
+// pulado e contencao correta, benigno provado) de chave
+// errada/invalido (mismatch real). Chamador limpa o
+// tracking no mismatch: conta 1x por reciclagem, nunca
+// reconta por present, nunca copia de epoch errado.
+enum class GpuHeldEpochMismatch : int {
+  None = 0, InvalidEpoch = 1, KeyMismatch = 2,
+  SeqRegressed = 3
+};
+inline constexpr GpuHeldEpochMismatch
+gpu_held_epoch_mismatch_reason(bool epoch_in_range,
+                               bool key_valid, bool key_match,
+                               bool seq_ok) {
+  if (!epoch_in_range || !key_valid)
+    return GpuHeldEpochMismatch::InvalidEpoch;
+  if (!key_match) return GpuHeldEpochMismatch::KeyMismatch;
+  if (!seq_ok) return GpuHeldEpochMismatch::SeqRegressed;
+  return GpuHeldEpochMismatch::None;
+}
+// rt28 stale (390v: stale 1-13/janela de combate, draw>
+// complete em rajada): held expirava no teto 3 presents e
+// o desenho parcial ia pra tela (stale_live). Teto 6 = 2
+// frames do guest: cena completa estavel com HUD
+// refrescado (fatia rt28) em vez de parcial piscando;
+// idade segue contada (rt24_held_age), nunca renovada sem
+// snapshot novo. Motivo do stale nomeado p/ o gate.
+enum class GpuHeldStaleReason : int {
+  None = 0, NoSnapshot = 1, KeyMismatch = 2, Expired = 3
+};
+inline constexpr GpuHeldStaleReason gpu_held_stale_reason(
+    bool valid, bool key_match, uint64_t present,
+    uint64_t snap_present, uint64_t max_age) {
+  if (!valid) return GpuHeldStaleReason::NoSnapshot;
+  if (!key_match) return GpuHeldStaleReason::KeyMismatch;
+  if (present < snap_present ||
+      present - snap_present > max_age)
+    return GpuHeldStaleReason::Expired;
+  return GpuHeldStaleReason::None;
+}
+// rt28 clip worth (390v x w1g6 mesmo clock: rb/ktri caiu
+// ~20% e merge_ms caiu, mas mat/janela 3,1x e seed_kb/ktri
+// subiu ~11% -- parcial com economia pequena paga custo
+// fixo flush/fence/subtract-outro/reseed e o resto volta
+// no proximo parcial). Clip so com economia >= metade do
+// dirty E >=16Kpx; senao merge full limpa o dirty de uma
+// vez. Contadores clip/full/px no log provam a razao.
+inline constexpr bool gpu_mat_clip_worth(int64_t clip_px,
+                                         int64_t total_px) {
+  return clip_px > 0 && total_px > clip_px &&
+         (total_px - clip_px) >= clip_px &&
+         (total_px - clip_px) >= 16384;
+}
+// rt28 morte instantanea (390v: crash no combate sem
+// stall/excecao/[crash], heartbeat presente): excecao no
+// worker nomeada por tipo; bad_alloc repetido declara
+// stream morto (estado pos-OOM nao e confiavel), excecao
+// isolada segue contada (v17.1). Quarentena com teto:
+// pos-morte buffer nunca reusa, despejar o mais velho
+// contado nao mascara nada e limita OOM pos-morte.
+enum class GpuExceptionKind : int {
+  Other = 0, BadAlloc = 1, LengthError = 2
+};
+inline constexpr bool gpu_exception_declare_dead(
+    GpuExceptionKind kind, uint64_t count_same_kind) {
+  return kind != GpuExceptionKind::Other &&
+         count_same_kind > 8;
+}
+inline constexpr size_t kGpuQuarantineCapChunks = 64;
+inline constexpr bool gpu_quarantine_drop_oldest(
+    size_t quarantined_chunks) {
+  return quarantined_chunks >= kGpuQuarantineCapChunks;
+}
+// rt28 tela do Joao (rt27b: cenario preto que volta com
+// snapblack_win=0): preto PARCIAL nao passa no nz global
+// (HUD/ceu nz escondem regiao preta; amostra stride64).
+// Celula 4x4: rejeita se celula colapsa (<1/16 nz) tendo
+// conteudo (>1/2 nz) no held anterior. Fade/letterbox
+// legitimo: sem conteudo anterior na celula, aceita;
+// com conteudo, segura no maximo ate o teto de idade.
+inline constexpr bool gpu_snapshot_cell_black_reject(
+    uint64_t nz, uint64_t sampled, uint64_t prev_nz,
+    uint64_t prev_sampled) {
+  if (sampled == 0 || prev_sampled == 0) return false;
+  return nz * 16 < sampled && prev_nz * 2 > prev_sampled;
 }
 // Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
 // dims divergentes = kill contado/fallback, nunca copy fora

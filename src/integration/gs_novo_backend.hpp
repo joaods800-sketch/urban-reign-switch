@@ -74,6 +74,9 @@ struct GsNovoBackendStats {
   // snapshot); HUD de dano velho = idade alta na janela.
   uint64_t rt24_held_age_sum = 0, rt24_held_age_max = 0;
   uint64_t rt27_snap_black = 0;  // snapshot preto rejeitado
+  // rt28 stale por motivo (390v stale1-13 sem motivo).
+  uint64_t rt28_stale_expired = 0, rt28_stale_nosnap = 0;
+  uint64_t rt28_stale_key = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -320,8 +323,24 @@ class GsNovoBackend final : public GSRasterBackend {
             drawing_phase, stats_.present_count, choice.fbp,
             choice.fbw, choice.psm, int(w), int(h));
         if (drawing_phase &&
-            pmode23 == GpuDirectPresentMode::Live)
+            pmode23 == GpuDirectPresentMode::Live) {
           ++stats_.rt23_stale_live;
+          const GpuHeldStaleReason sr = gpu_held_stale_reason(
+              held_gate_.valid,
+              held_gate_.fbp == choice.fbp &&
+                  held_gate_.fbw == choice.fbw &&
+                  held_gate_.psm == choice.psm &&
+                  held_gate_.w == int(w) &&
+                  held_gate_.h == int(h),
+              stats_.present_count, held_gate_.snap_present,
+              GpuHeldFrameGate::kMaxAgePresents);
+          if (sr == GpuHeldStaleReason::Expired)
+            ++stats_.rt28_stale_expired;
+          else if (sr == GpuHeldStaleReason::KeyMismatch)
+            ++stats_.rt28_stale_key;
+          else
+            ++stats_.rt28_stale_nosnap;
+        }
         // Held nao toca o epoch vivo: sem flush do agregado
         // parcial (pend segue p/ o frame que esta nascendo).
         if (pmode23 != GpuDirectPresentMode::Held)
@@ -1286,6 +1305,8 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt23_prev_held_ = 0, rt23_prev_snap_ = 0;
   uint64_t rt23_prev_stale_ = 0, rt23_prev_snapinv_ = 0;
   uint64_t rt27_prev_snapblack_ = 0;
+  uint64_t rt28_prev_stale_exp_ = 0, rt28_prev_stale_nosnap_ = 0;
+  uint64_t rt28_prev_stale_key_ = 0;
   void rt22_note_present_pacing() {
     const auto now = std::chrono::steady_clock::now();
     if (rt22_has_last_) {
@@ -1303,7 +1324,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1024];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt27b win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt28 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1313,7 +1334,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "%llu/%llu/%llu/%llu/%llu/%llu disp=%u/%u frame=%u/%u,%u/%u "
       "zbp=%u/%u held_age=%u "
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
-      "rt24_held_age=%llu/%llu snapblack_win=%llu\n",
+      "rt24_held_age=%llu/%llu snapblack_win=%llu "
+      "stale_win=%llu/%llu/%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1366,7 +1388,13 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)stats_.rt24_held_age_sum,
       (unsigned long long)stats_.rt24_held_age_max,
       (unsigned long long)(stats_.rt27_snap_black -
-                           rt27_prev_snapblack_));
+                           rt27_prev_snapblack_),
+      (unsigned long long)(stats_.rt28_stale_expired -
+                           rt28_prev_stale_exp_),
+      (unsigned long long)(stats_.rt28_stale_nosnap -
+                           rt28_prev_stale_nosnap_),
+      (unsigned long long)(stats_.rt28_stale_key -
+                           rt28_prev_stale_key_));
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1400,6 +1428,9 @@ class GsNovoBackend final : public GSRasterBackend {
     rt23_prev_stale_ = stats_.rt23_stale_live;
     rt23_prev_snapinv_ = stats_.rt23_snap_invalid;
     rt27_prev_snapblack_ = stats_.rt27_snap_black;
+    rt28_prev_stale_exp_ = stats_.rt28_stale_expired;
+    rt28_prev_stale_nosnap_ = stats_.rt28_stale_nosnap;
+    rt28_prev_stale_key_ = stats_.rt28_stale_key;
     rt22_prev_suspect_ = stats_.rt21_suspect_not_adopted;
     rt22_prev_guard_ = stats_.rt21_held_guard_shown;
     for (int i = 0; i < 6; ++i) rt22_hist_[i] = 0;

@@ -2837,3 +2837,74 @@ vida100%/especial segmentada sem meio piscar, cenario
 sem preto, combate minutos sem crash -- se travar, o
 stall nomeado diz qual dos tres (silencio sem stall =
 outro caminho).
+
+## rt28 (25/12/2026, log 390v rt27b + tela do Joao)
+Tela rt27b: HUD piscando e cenario preto que volta, "mesma
+coisa", e crash no combate sem stall/excecao/[crash] com
+heartbeat_armed presente. Log 390v: hudrefresh_win=0 toda
+janela, hudskip_ovf cumulativo 161, epochmis=2 cumulativo,
+stale1-13, pacing89-117ms, snapblack_win=0, gsQueue8/8 no
+fim. Provado: (1) coleta HUD cap128 sem coalescer enchia
+de subrect de cena e overflow limpava o lote inteiro;
+(2) epochmis era cumulativo (2 eventos na transicao, nao
+por janela) e seq regredido = epoch reciclado mesma chave;
+(3) stale = held expirando teto3 em rajada desenho>completa;
+(4) clip economizou rb/ktri ~20% e merge_ms, mas mat/janela
+3,1x e seed_kb/ktri +11% (custo fixo parcial + resto volta);
+pacing pior nas janelas finais correlaciona atlas94-95%/
+tris maior, regressao do clip nao provada; (5) morte
+instantanea: sem fsync em log nenhum (fflush so), watchdog/
+worker fora do Execute sem catch-all, excecao generica sem
+tipo, quarentena sem teto, detach auditado = 0 restante.
+Hipotese segue: causa do crash e do preto nao declaradas.
+Correcao rt28: acumulador HUD priorizado cap128 (barra
+larga/fina > pequeno > resto, despejo contado, nunca limpa
+tudo) + fatia refresh <=32/<=1/8 (primeiro ate 1/4 se
+coalescido) + adiado re-adicionado (parte velha = pisca);
+snapshot preto parcial por celula 4x4 (snapblack_partial_win
++ snapcell_min_pct denunciam o preto que nz global nao via);
+epochmis por motivo seq/key/inv por janela + tracking limpo
+(conta 1x); held teto3->6 com stale_win exp/nosnap/key
+(idade contada, sem renovar sem snapshot); clip worth
+(economia>=metade e >=16Kpx, senao merge full contado
+matclip/matfull/clippx/totalpx); morte instantanea: fsync
+Error/Warn + appendCrashLine fsync + stage.txt 1s do
+watchdog com stage_write_max_ms (log.cpp/h versionados em
+recomp/src/urban), catch-all entrada worker/watchdog,
+excecao Execute nomeada bad_alloc/length/other com
+declaracao apos 8 repetidas, quarentena teto64 despejo
+contado. Anti-thrash/held/watchdog/fallback intactos.
+Auto-revisao adversarial: fatia coalescida>1/8 voltaria a
+refresh0 (corrigido primeiro ate1/4+teste); adiado de
+valid-diff pode persistir contado ate despejo; celula preta
+legitima segura held no maximo ate teto6; clip full escreve
+alem do tocado igual rt26 (ordem guard intacta); fsync
+stage pode atrasar tick do watchdog (max medido no stage);
+quarentena despeja buffer pos-morte (risco UAF residual
+declarado vs OOM, cap so atinge pos-morte). Provas:
+test_rt28_pure (overflow HUD no meio da cena, fatia,
+adiado retido, epochmis, stale, clip, morte, celula) +
+sink_plan ASan/UBSan rc0, golden D1195719, gate
+tools/check_rt28_log.py falha no 390v (sem labels rt28/
+heartbeat/stage), sync+check OK, manifest 38 sha256sum -c
+OK, 4 TUs Switch -Wformat -Werror=format rc0 (sink/
+threaded/present/log; truncacao historica declarada), ar
+fresco 74 build/switch (NUNCA gsnull; ninja cheio evitado
+p/ nao rebuildar gerados por log.h), relink libdeko3d
+nao-debug, elf2nro --nacp, strings v30.1=2 v13=0
+GS-PRESENT rt28=1 GS-LOGFULL rt28=1 GS-WATCHDOG rt28=24
+rt28=hudgpu=2 heartbeat_armed=1 hudrefresh_win=1
+huddrop/hudslice/epochmis/matclip/matfull/
+snapblack_partial/stale_win/GS-STAGE/worker_exception=1
+rt27b=0 HOMEBREWNRO0=1. NRO entrega-jogo/urban-gpu-rt28.nro
+sha256 26ff03b579fcb5fe764de489ddb8409acca5d42519ea200493b3aa3ed1e03f85
+(90718264 B), NAO entregue ao Joao (pai revisa GPT antes).
+Eden nao rodado (nao prova GPU/direct/held). Nenhuma
+correcao visual declarada sem veredito do Joao. Gate
+hardware tools/check_rt28_log.py + stage.txt: heartbeat,
+sem stall_dead/stream_dead/excecao, direct>=24/30,
+hudrefresh_win>0 com hudredraw>0, epochmis_win seq<=1
+key/inv0, stale0, pacing sem cauda, truncado sem nome
+exige GS-STAGE; tela: HUD sem piscar, cenario sem preto,
+combate minutos sem crash -- se crashar, stage.txt diz
+onde estava e stall/excecao nomeia o tipo.

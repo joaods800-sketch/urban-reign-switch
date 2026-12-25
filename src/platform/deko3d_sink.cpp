@@ -145,18 +145,22 @@ struct Deko3dSink::Impl {
   // escrita nova sobre o held (HUD/cenario em partes).
   int held_epoch_i = -1;
   uint64_t held_snap_draw_seq = 0;
-  std::vector<GpuRect> held_redraw_rects;
-  bool held_redraw_overflow = false;
+  GpuHudRedrawAccum held_redraw;  // rt28 priorizado cap128
+  bool held_redraw_overflow = false;  // legado: nunca mata lote
   std::vector<GpuRect> held_cpu_dirty_rects;
   bool held_cpu_dirty_overflow = false;
   uint64_t cpu_subtract_seq = 0;
   uint64_t held_cpu_seq_refreshed = 0;
   // rt27: amostra nz do ultimo snapshot aceito (anti-preto).
   uint64_t held_snap_nz = 0, held_snap_sampled = 0;
+  // rt28 preto parcial: nz por celula 4x4 do ultimo
+  // snapshot aceito (tela preta com snapblack_win=0).
+  uint64_t held_snap_cell_nz[16] = {};
+  uint64_t held_snap_cell_sampled[16] = {};
   void held_clear_tracking() {
     held_epoch_i = -1;
     held_snap_draw_seq = 0;
-    held_redraw_rects.clear();
+    held_redraw.clear();
     held_redraw_overflow = false;
     held_cpu_dirty_rects.clear();
     held_cpu_dirty_overflow = false;
@@ -267,6 +271,11 @@ struct Deko3dSink::Impl {
     uint64_t rt26_cpu_skip = 0;
     uint64_t rt27_hud_refresh = 0, rt27_snap_black = 0;
     uint64_t rt27_clip_saved_px = 0, rt27_mat_partial = 0;
+    uint64_t rt28_hud_dropped = 0, rt28_hud_slice = 0;
+    uint64_t rt28_hud_deferred = 0, rt28_epochmis_seq = 0;
+    uint64_t rt28_epochmis_key = 0, rt28_epochmis_inv = 0;
+    uint64_t rt28_mat_clip = 0, rt28_mat_full = 0;
+    uint64_t rt28_snap_partial = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1056,13 +1065,16 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt22=%llu/%llu/%llu/%llu/%llux%llu/%llu/%llu/%llu/%llu "
       "rt23=%llu/%llu/%llu/%llu/%llu "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt27b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt28=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu/%llu hotpin%llu victimhot%llu/%llu "
       "resetdefrag%llu refusethrash%llu variantevict%llu/%llu "
       "hudredraw%llu/%llu cpuskip%llu bounds%llu epochmis%llu "
       "hudskip_ovf%llu/px%llu/rect%llu/scene%llu "
       "hudscene%llu/%llupx snapblack%llu snapnz%llu/%llu "
-      "matclip_savedkb%llu matpartial%llu",
+      "matclip_savedkb%llu matpartial%llu "
+      "rt28hud=drop%llu/evict%llu/slice%llu/defer%llu "
+      "epochmis_seq%llu/key%llu/inv%llu "
+      "matclip%llu/matfull%llu/clippx%llu/totalpx%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1320,7 +1332,18 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt27_snap_nz_last,
       (unsigned long long)s.rt27_snap_sampled_last,
       (unsigned long long)(s.rt27_mat_clip_saved_px * 4 / 1024),
-      (unsigned long long)s.rt27_mat_partial_calls);
+      (unsigned long long)s.rt27_mat_partial_calls,
+      (unsigned long long)s.rt28_hud_dropped,
+      (unsigned long long)s.rt28_hud_evicted,
+      (unsigned long long)s.rt28_hud_slice,
+      (unsigned long long)s.rt28_hud_deferred,
+      (unsigned long long)s.rt28_epochmis_seq,
+      (unsigned long long)s.rt28_epochmis_key,
+      (unsigned long long)s.rt28_epochmis_invalid,
+      (unsigned long long)s.rt28_mat_clip,
+      (unsigned long long)s.rt28_mat_full,
+      (unsigned long long)s.rt28_mat_clip_px,
+      (unsigned long long)s.rt28_mat_total_px);
 }
 
 
@@ -1373,6 +1396,15 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt27_snap_black = s.rt27_snap_black_reject;
   cur.rt27_clip_saved_px = s.rt27_mat_clip_saved_px;
   cur.rt27_mat_partial = s.rt27_mat_partial_calls;
+  cur.rt28_hud_dropped = s.rt28_hud_dropped;
+  cur.rt28_hud_slice = s.rt28_hud_slice;
+  cur.rt28_hud_deferred = s.rt28_hud_deferred;
+  cur.rt28_epochmis_seq = s.rt28_epochmis_seq;
+  cur.rt28_epochmis_key = s.rt28_epochmis_key;
+  cur.rt28_epochmis_inv = s.rt28_epochmis_invalid;
+  cur.rt28_mat_clip = s.rt28_mat_clip;
+  cur.rt28_mat_full = s.rt28_mat_full;
+  cur.rt28_snap_partial = s.rt28_snap_partial_reject;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
     cur.refusals[i] = s.refusals[i];
     cur.refusal_prims[i] = s.refusal_prims[i];
@@ -1431,7 +1463,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt27b win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt28 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1453,12 +1485,15 @@ int Deko3dSink::format_window(char* buf, int size,
       "refuse_win=%s errors=%s state ready=%d dead=%d "
       "bringup=%d last_err=%s "
       "rt24=fenceto%llu/snapwait%llu/%llu/heldwait%llu/%llu/hud%llu/%llu/%llu/skip%llu/seen%llu "
-      "rt27b=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
+      "rt28=hudgpu%llu/%llu/%llu/skip%llu/seen%llu "
       "asm%llu/%llu hotpin%llu victimhot%llu resetdefrag%llu "
       "refusethrash%llu variantevict%llu hudredraw%llu/%llu "
       "cpuskip%llu bounds%llu epochmis%llu "
       "hudrefresh_win%llu hudskip_ovf%llu/px%llu/rect%llu/scene%llu "
-      "snapblack_win%llu matclip_savedkb_win%llu matpartial_win%llu",
+      "snapblack_win%llu matclip_savedkb_win%llu matpartial_win%llu "
+      "huddrop_win%llu hudslice_win%llu huddefer_win%llu "
+      "epochmis_win%llu/%llu/%llu matclip_win%llu matfull_win%llu "
+      "snapblack_partial_win%llu snapcell_min_pct%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1588,7 +1623,26 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)(d(cur.rt27_clip_saved_px,
                               pr.rt27_clip_saved_px) * 4 / 1024),
       (unsigned long long)d(cur.rt27_mat_partial,
-                             pr.rt27_mat_partial));
+                             pr.rt27_mat_partial),
+      (unsigned long long)d(cur.rt28_hud_dropped,
+                            pr.rt28_hud_dropped),
+      (unsigned long long)d(cur.rt28_hud_slice,
+                            pr.rt28_hud_slice),
+      (unsigned long long)d(cur.rt28_hud_deferred,
+                            pr.rt28_hud_deferred),
+      (unsigned long long)d(cur.rt28_epochmis_seq,
+                            pr.rt28_epochmis_seq),
+      (unsigned long long)d(cur.rt28_epochmis_key,
+                            pr.rt28_epochmis_key),
+      (unsigned long long)d(cur.rt28_epochmis_inv,
+                            pr.rt28_epochmis_inv),
+      (unsigned long long)d(cur.rt28_mat_clip,
+                            pr.rt28_mat_clip),
+      (unsigned long long)d(cur.rt28_mat_full,
+                            pr.rt28_mat_full),
+      (unsigned long long)d(cur.rt28_snap_partial,
+                            pr.rt28_snap_partial),
+      (unsigned long long)s.rt28_snap_cell_min_pct);
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -2998,18 +3052,18 @@ bool Deko3dSink::Impl::flush_aggregate() {
           ++stats.rt27_hud_scene_rects;
           continue;
         }
-        if (held_redraw_rects.size() >= 128) {
-          held_redraw_overflow = true;
-          held_redraw_rects.clear();
-          break;
-        }
-        held_redraw_rects.push_back(r);
+        // rt28: acumulador priorizado cap128; overflow
+        // despeja o pior contado, nunca limpa o lote
+        // (390v hudrefresh0/ovf161).
+        const uint64_t drop0 = held_redraw.dropped_rects;
+        const uint64_t evict0 = held_redraw.evicted_rects;
+        held_redraw.add(r);
+        stats.rt28_hud_dropped +=
+            held_redraw.dropped_rects - drop0;
+        stats.rt28_hud_evicted +=
+            held_redraw.evicted_rects - evict0;
       }
-      if (held_redraw_overflow) break;
     }
-    if (!held_redraw_overflow &&
-        held_redraw_rects.size() > 64)
-      held_redraw_rects = gpu_rects_coalesce(held_redraw_rects);
   }
   pend_verts.clear();
   pend_segs.clear();
@@ -3080,6 +3134,7 @@ bool Deko3dSink::Impl::materialize_slot(
         keep.insert(keep.end(), rest.begin(), rest.end());
       }
     };
+    const uint64_t saved0 = stats.rt27_mat_clip_saved_px;
     clip_list(rt.dirty_rects, rt.fbp, rt.frame_psm, rects_c,
               keep_c);
     clip_list(rt.dirty_z_rects, rt.zbp, rt.zpsm, rects_z,
@@ -3088,6 +3143,30 @@ bool Deko3dSink::Impl::materialize_slot(
     rects_z = gpu_rects_coalesce(rects_z);
     keep_c = gpu_rects_coalesce(keep_c);
     keep_z = gpu_rects_coalesce(keep_z);
+    // rt28 clip worth: economia pequena paga custo fixo e
+    // o resto volta no proximo parcial (mat 3,1x no 390v);
+    // merge full limpa o dirty de uma vez, contado.
+    if (!keep_c.empty() || !keep_z.empty()) {
+      int64_t clip_px = 0, total_px = 0;
+      for (const GpuRect& r : rects_c) clip_px += r.area();
+      for (const GpuRect& r : rects_z) clip_px += r.area();
+      for (const GpuRect& r : rt.dirty_rects)
+        total_px += r.area();
+      for (const GpuRect& r : rt.dirty_z_rects)
+        total_px += r.area();
+      stats.rt28_mat_clip_px += uint64_t(clip_px);
+      stats.rt28_mat_total_px += uint64_t(total_px);
+      if (gpu_mat_clip_worth(clip_px, total_px)) {
+        ++stats.rt28_mat_clip;
+      } else {
+        ++stats.rt28_mat_full;
+        stats.rt27_mat_clip_saved_px = saved0;
+        rects_c = rt.dirty_rects;
+        rects_z = rt.dirty_z_rects;
+        keep_c.clear();
+        keep_z.clear();
+      }
+    }
   }
   const bool partial = !keep_c.empty() || !keep_z.empty();
   if (rects_c.empty() && rects_z.empty()) return !stats.dead;
@@ -3885,14 +3964,33 @@ bool Deko3dSink::direct_present_prepare5(
       // rt26: epoch do snapshot, nunca o ultimo com mesma
       // chave (held sem epoch/seq era hipotese de corrupcao).
       int epoch_i = im.held_epoch_i;
-      if (epoch_i < 0 || epoch_i >= im.epochs_ ||
-          !im.rt_[epoch_i].key_valid ||
-          im.rt_[epoch_i].fbp != fbp ||
-          im.rt_[epoch_i].fbw != fbw ||
-          im.rt_[epoch_i].frame_psm != psm ||
-          im.last_draw_seq_[epoch_i] < im.held_snap_draw_seq) {
-        ++im.stats.rt26_held_epoch_mismatch;
-        epoch_i = -1;
+      {
+        // rt28: motivo nomeado; seq regredido = epoch
+        // reciclado mesma chave (benigno provado, refresh
+        // pulado). Tracking limpo: conta 1x, nao por present.
+        const bool in_range =
+            epoch_i >= 0 && epoch_i < im.epochs_;
+        const GpuHeldEpochMismatch mis =
+            gpu_held_epoch_mismatch_reason(
+                in_range,
+                in_range && im.rt_[epoch_i].key_valid,
+                in_range && im.rt_[epoch_i].fbp == fbp &&
+                    im.rt_[epoch_i].fbw == fbw &&
+                    im.rt_[epoch_i].frame_psm == psm,
+                in_range && im.last_draw_seq_[epoch_i] >=
+                                im.held_snap_draw_seq);
+        if (mis != GpuHeldEpochMismatch::None) {
+          ++im.stats.rt26_held_epoch_mismatch;
+          if (mis == GpuHeldEpochMismatch::SeqRegressed)
+            ++im.stats.rt28_epochmis_seq;
+          else if (mis == GpuHeldEpochMismatch::KeyMismatch)
+            ++im.stats.rt28_epochmis_key;
+          else
+            ++im.stats.rt28_epochmis_invalid;
+          im.held_epoch_i = -1;
+          im.held_redraw.clear();
+          epoch_i = -1;
+        }
       }
       if (epoch_i >= 0 && !im.held_snap_valid_rects.empty()) {
         // Valid so e promovido no flush: HUD ainda no pend
@@ -3907,7 +4005,7 @@ bool Deko3dSink::direct_present_prepare5(
         // (hudgpu=0 no log h5cb, HUD dano bugada).
         std::vector<GpuRect> fresh_all = gpu_held_fresh_rects(
             im.rt_[epoch_i].color_valid_rects,
-            im.held_snap_valid_rects, im.held_redraw_rects,
+            im.held_snap_valid_rects, im.held_redraw.rects,
             GpuRect{0, 0, w, h});
         // rt27: redraw coleta a cena inteira; rect grande nao
         // envenena o lote (hudgpu0/skip119 no w1g6 = HUD novo
@@ -3917,8 +4015,20 @@ bool Deko3dSink::direct_present_prepare5(
         const int64_t frame_px = int64_t(w) * int64_t(h);
         const GpuHeldHudFresh hf =
             gpu_held_hud_fresh_filter(fresh_all, frame_px);
-        const std::vector<GpuRect>& fresh = hf.rects;
-        const int64_t fresh_px = hf.px;
+        // rt28 fatia priorizada <=32 rects/<=1/8: lote
+        // estourado refresca HUD e adia resto contado
+        // (390v hudrefresh0 com skip ovf/px/rect).
+        const GpuHudRefreshSlice slice =
+            gpu_hud_refresh_slice(hf.rects, frame_px);
+        const std::vector<GpuRect> hud_deferred =
+            slice.deferred;  // rt28: nao perder no clear
+        const std::vector<GpuRect>& fresh = slice.rects;
+        const int64_t fresh_px = slice.px;
+        if (slice.deferred_rects > 0) {
+          ++im.stats.rt28_hud_slice;
+          im.stats.rt28_hud_deferred +=
+              slice.deferred_rects;
+        }
         im.stats.rt27_hud_scene_px += uint64_t(hf.scene_px);
         im.stats.rt27_hud_scene_rects += hf.scene_rects;
         im.stats.rt24b_hud_gpu_px_seen +=
@@ -3926,7 +4036,7 @@ bool Deko3dSink::direct_present_prepare5(
         if (fresh_px + hf.scene_px > 0)
           ++im.stats.rt26_hud_redraw_seen;
         const GpuHudSkipReason skip_reason = gpu_hud_skip_reason(
-            im.held_redraw_overflow, fresh_px, hf.scene_px,
+            false, fresh_px, hf.scene_px,
             frame_px, fresh.size());
         if (skip_reason != GpuHudSkipReason::None) {
           ++im.stats.rt24b_hud_gpu_skipped;
@@ -3943,7 +4053,7 @@ bool Deko3dSink::direct_present_prepare5(
             case GpuHudSkipReason::None: break;
           }
           im.held_redraw_overflow = false;
-          im.held_redraw_rects.clear();
+          im.held_redraw.clear();
         }
         else if (fresh_px > 0) {
           // RT->staging->held por rect (sem CopyImageToImage
@@ -4033,7 +4143,11 @@ bool Deko3dSink::direct_present_prepare5(
           // re-copiar o mesmo HUD a cada present).
           im.held_snap_valid_rects =
               im.rt_[epoch_i].color_valid_rects;
-          im.held_redraw_rects.clear();  // rt26 consumido
+          im.held_redraw.clear();  // rt26 consumido
+          // rt28: adiado volta ao acumulador (HUD velho
+          // parcial no held = pisca que o Joao ve).
+          for (const GpuRect& r : hud_deferred)
+            im.held_redraw.add(r);
         }
       }
     }
@@ -4605,23 +4719,49 @@ bool Deko3dSink::direct_present_prepare5(
         return fallback();
       }
       uint64_t snap_nz = 0, snap_sampled = 0;
+      uint64_t cell_nz[16] = {}, cell_sampled[16] = {};
       {
         const uint32_t* px = reinterpret_cast<const uint32_t*>(
             static_cast<const uint8_t*>(
                 dkMemBlockGetCpuAddr(im.staging[slot])) +
             kOffColor);
-        const uint64_t total = uint64_t(w) * uint64_t(h);
-        for (uint64_t i = 0; i < total; i += 64) {  // rt27b amostra
-          ++snap_sampled;
-          if (px[i] & 0x00FFFFFFu) ++snap_nz;
-        }
+        // rt28: amostra por celula 4x4 (preto parcial que
+        // o nz global nao via; tela do Joao rt27b).
+        for (int y = 0; y < h; y += 8)
+          for (int x = 0; x < w; x += 8) {
+            const int cell = (y * 4 / h) * 4 + (x * 4 / w);
+            ++snap_sampled;
+            ++cell_sampled[cell];
+            if (px[size_t(y) * w + x] & 0x00FFFFFFu) {
+              ++snap_nz;
+              ++cell_nz[cell];
+            }
+          }
       }
       im.stats.rt27_snap_nz_last = snap_nz;
       im.stats.rt27_snap_sampled_last = snap_sampled;
-      if (im.held_valid &&
+      uint64_t cell_min_pct = 100;
+      bool cell_black = false;
+      for (int c = 0; c < 16; ++c) {
+        if (cell_sampled[c])
+          cell_min_pct = std::min(
+              cell_min_pct,
+              cell_nz[c] * 100 / cell_sampled[c]);
+        if (im.held_valid &&
+            gpu_snapshot_cell_black_reject(
+                cell_nz[c], cell_sampled[c],
+                im.held_snap_cell_nz[c],
+                im.held_snap_cell_sampled[c]))
+          cell_black = true;
+      }
+      im.stats.rt28_snap_cell_min_pct = cell_min_pct;
+      const bool global_black = im.held_valid &&
           gpu_snapshot_black_reject(snap_nz, snap_sampled,
                                     im.held_snap_nz,
-                                    im.held_snap_sampled)) {
+                                    im.held_snap_sampled);
+      if (global_black || cell_black) {
+        if (cell_black && !global_black)
+          ++im.stats.rt28_snap_partial_reject;
         ++im.stats.rt27_snap_black_reject;
         im.stats.rt23_held_copy_us += us_since(t_snap);
         if (snap_state_out) *snap_state_out = 2;
@@ -4641,6 +4781,10 @@ bool Deko3dSink::direct_present_prepare5(
       }
       im.held_snap_nz = snap_nz;
       im.held_snap_sampled = snap_sampled;
+      for (int c = 0; c < 16; ++c) {
+        im.held_snap_cell_nz[c] = cell_nz[c];
+        im.held_snap_cell_sampled[c] = cell_sampled[c];
+      }
       im.held_valid = true;
       im.held_fbp = fbp; im.held_fbw = fbw; im.held_psm = psm;
       im.held_w = w;
@@ -4649,7 +4793,7 @@ bool Deko3dSink::direct_present_prepare5(
       // rt26 identidade + tracking desde este snapshot.
       im.held_epoch_i = slot_i;
       im.held_snap_draw_seq = im.last_draw_seq_[slot_i];
-      im.held_redraw_rects.clear();
+      im.held_redraw.clear();
       im.held_redraw_overflow = false;
       im.held_cpu_dirty_rects.clear();
       im.held_cpu_dirty_overflow = false;
