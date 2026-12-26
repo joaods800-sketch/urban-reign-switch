@@ -960,7 +960,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT59 id=rt59-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT60 id=rt60-tudo-combinada barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1424,8 +1424,7 @@ namespace ps2_switch_present
             }
             const auto ringT0 = std::chrono::steady_clock::now();
             std::memcpy(stageCpu, rgba, static_cast<size_t>(width) * height * 4u);
-            if (!g_dekoPresentRing)
-                g_overlayRate = 0xFFFFFFFFu; // o upload do quadro pisou a textura do overlay
+            g_overlayRate = 0xFFFFFFFFu; // rt60: staging sempre invalida overlay (contador nao pisca na troca de fonte)
 
             g_cmdSlot = g_dekoPresentRing ? ringStep.slot : (g_cmdSlot + 1u) % kCmdSlots;
             dkCmdBufClear(g_cmdbuf);
@@ -1634,7 +1633,14 @@ namespace ps2_switch_present
             DkImageView texView;
             dkImageViewDefaults(&texView, &g_texImage);
             const DkImageRect ovSrc{0u, 0u, 0u, kOverlayW, kOverlayH, 1u};
-            const DkImageRect ovDst{dstX + 2u, dstY + 2u, 0u, kOverlayW, kOverlayH, 1u};
+            // rt60: overlay direct na mesma posicao/escala do CPU
+            // (origem 2,2 no frame fonte, escalado p/ dst): sem salto
+            // do contador ao alternar held direct <-> fallback CPU.
+            const uint32_t ovW = srcWidth ? kOverlayW * dstWidth / srcWidth : kOverlayW;
+            const uint32_t ovH = srcHeight ? kOverlayH * dstHeight / srcHeight : kOverlayH;
+            const DkImageRect ovDst{dstX + (srcWidth ? 2u * dstWidth / srcWidth : 2u),
+                                    dstY + (srcHeight ? 2u * dstHeight / srcHeight : 2u),
+                                    0u, ovW, ovH, 1u};
             dkCmdBufBlitImage(g_cmdbuf, &texView, &ovSrc, &swapView, &ovDst,
                               DkBlitFlag_FilterNearest | DkBlitFlag_ModeAlphaBlend, 0u);
         }

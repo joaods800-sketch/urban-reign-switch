@@ -112,8 +112,8 @@ struct Deko3dSinkStats {
   uint64_t rt11_dual_c128_segs = 0, rt11_dual_refused = 0;
   // rt47: blend real recusado (batch/segs) vs desenhado GPU.
   uint64_t rt47_blend_refused = 0, rt47_blend_refused_segs = 0;
-  uint64_t rt47_blend_drawn_segs = 0;  // rt59: so blend NAO-seguro desenhado (tem que ficar 0)
-  uint64_t rt59_blend_gpu_segs = 0;  // rt59 33ms subset seguro GPU
+  uint64_t rt47_blend_drawn_segs = 0;  // rt60: so blend NAO-seguro desenhado (tem que ficar 0)
+  uint64_t rt60_blend_gpu_segs = 0;  // rt60 33ms subset seguro GPU
   // rt47b: batches blend recusados replayados CPU (core
   // reporta via note_rt47b_blend_replay).
   uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
