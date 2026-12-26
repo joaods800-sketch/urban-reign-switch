@@ -3888,6 +3888,10 @@ int main() {
   CHECK(gpu_rt38_source_transition(2, 2) == 0);
   CHECK(gpu_rt38_source_transition(2, 1) == 8);
   CHECK(gpu_rt38_source_transition(1, 2) == 6);
+  // rt39: fonte unica SnapshotLive p/ qualquer modo gate.
+  CHECK(gpu_rt39_single_source_mode(GpuDirectPresentMode::Held) == GpuDirectPresentMode::SnapshotLive);
+  CHECK(gpu_rt39_single_source_mode(GpuDirectPresentMode::Live) == GpuDirectPresentMode::SnapshotLive);
+  CHECK(gpu_rt39_single_source_mode(GpuDirectPresentMode::SnapshotLive) == GpuDirectPresentMode::SnapshotLive);
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();

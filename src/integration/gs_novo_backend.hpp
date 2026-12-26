@@ -301,7 +301,7 @@ class GsNovoBackend final : public GSRasterBackend {
     // rt35: direct OFF forcado -- nunca tenta direct; cai
     // sempre no fallback materialize+scanout CPU abaixo,
     // com o sink GPU desenhando normalmente.
-    constexpr bool kRt35DirectPresentOff = false;  // rt38 direct ON
+    constexpr bool kRt35DirectPresentOff = false;  // rt39 direct ON
     if (kRt35DirectPresentOff && direct_present_cb_ &&
         core_.gpu_sink())
       ++stats_.rt35_direct_off_skips;
@@ -347,9 +347,16 @@ class GsNovoBackend final : public GSRasterBackend {
           ++stats_.rt23_phase_complete;
           stats_.rt29_draw_streak = 0;
         }
-        const GpuDirectPresentMode pmode23 = held_gate_.decide(
+        const GpuDirectPresentMode pmode_gate39 = held_gate_.decide(
             drawing_phase, stats_.present_count, choice.fbp,
             choice.fbw, choice.psm, int(w), int(h));
+        // rt39 fonte unica estavel: rt38 trans mode194/key0/
+        // cand191 (alternancia Held/Snapshot mesma chave).
+        // Sempre SnapshotLive (copia RT->held, exibe held
+        // rt36) elimina alternancia de fonte; parcial em
+        // desenho e o confundidor declarado do experimento.
+        const GpuDirectPresentMode pmode23 =
+            gpu_rt39_single_source_mode(pmode_gate39);
         if (drawing_phase &&
             pmode23 == GpuDirectPresentMode::Live) {
           ++stats_.rt23_stale_live;
@@ -1377,7 +1384,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1152];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt38 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt39 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1389,8 +1396,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt38=grace%llu/graceinv%llu/directoff%llu "
-      "rt38trans=mode%llu/key%llu/cand%llu\n",
+      "rt39=grace%llu/graceinv%llu/directoff%llu "
+      "rt39trans=mode%llu/key%llu/cand%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -

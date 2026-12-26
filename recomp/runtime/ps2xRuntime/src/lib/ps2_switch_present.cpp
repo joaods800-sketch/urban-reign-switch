@@ -946,11 +946,11 @@ namespace ps2_switch_present
                                 DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors |
                                 DkInvalidateFlags_Zcull);
             ++g_artifactStats.barrierPresents;
-            if (force38 && (g_artifactStats.barrierPresents % 900u) == 0u)
+            if (force38 && (g_artifactStats.barrierPresents == 1u || (g_artifactStats.barrierPresents % 300u) == 0u))
             {
                 char b38[128];
                 std::snprintf(b38, sizeof(b38),
-                              "GS-RT38 barrier_blit count=%llu",
+                              "GS-RT39 barrier_blit count=%llu",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b38);

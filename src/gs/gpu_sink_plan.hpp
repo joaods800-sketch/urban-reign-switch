@@ -3324,6 +3324,14 @@ inline constexpr bool gpu_rt37_materialize_before_direct(
 // Leitura: sumir/menor = cache/blit participava; igual =
 // barrier absolvido, foco volta selecao de fonte/epoch.
 inline constexpr bool gpu_rt38_blit_barrier() { return true; }
+// rt39: fonte unica SnapshotLive (ver backend). Barrier
+// rt38: log so a cada 900 e direct cum=679 no log Joao --
+// gate falhou por limiar, execucao nao provada nem negada;
+// rt39 loga 1a e cada 300 p/ provar.
+inline constexpr GpuDirectPresentMode
+gpu_rt39_single_source_mode(GpuDirectPresentMode) {
+  return GpuDirectPresentMode::SnapshotLive;
+}
 inline constexpr int gpu_rt38_source_transition(
     int prev_mode, int cur_mode) {
   if (prev_mode < 0 || prev_mode == cur_mode) return 0;
