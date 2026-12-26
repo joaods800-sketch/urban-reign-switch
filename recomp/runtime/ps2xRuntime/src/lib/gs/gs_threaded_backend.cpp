@@ -513,7 +513,7 @@ std::unique_ptr<GSRasterBackend> GSThreadedBackend::MakeDefault()
             DkDevice device = ps2_switch_present::device();
             DkQueue queue = ps2_switch_present::queue();
             const bool presentReady = ps2_switch_present::gpuPresentReady();
-            char line[256];
+            char line[384]; // rt40c: -Wformat limpo (truncation pre-existente)
             if (presentInit && device && queue && presentReady) {
                 ur::platform::Deko3dSink::Config cfg;
                 cfg.own_queue = false;
@@ -547,6 +547,11 @@ std::unique_ptr<GSRasterBackend> GSThreadedBackend::MakeDefault()
                                     *static_cast<const DkImageView *>(view),
                                     0, 0, w, h, w, h);
                             });
+                        // rt40c: contador barrier p/ gate por janela.
+                        backend->set_barrier_count_cb([] {
+                            return ps2_switch_present::artifactStats()
+                                .barrierPresents;
+                        });
                     }
                     std::snprintf(line, sizeof(line),
                         "gs_gpu sink=deko3d ON opaque_tri=%d sprite=%d texblend_tri=%d direct_present=%d (gate bringup3, gs_gpu_off desliga, gs_gpu_direct_present_off volta device proprio; segmento clamp/alpha/test, blend real dual, texfmt, feedback sink, cache tex hash, barreira disjunta sem readback, RT residente; recusa=replay CPU contado)",
