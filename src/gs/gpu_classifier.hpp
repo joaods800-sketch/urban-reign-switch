@@ -290,13 +290,14 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
             ? ((s.alpha_reg & ~0x30ull & ~(0xFFull << 32)) |
                (2ull << 4) | (128ull << 32))
             : s.alpha_reg;
-    const bool dual_ok = (is_tri || is_sprite) && alpha_valid(s.alpha_reg) &&
-                         (bc != 1u || s.frame_psm == kGpuPsmCt24) &&
-                         !(ba == 1u && bb != 1u && bd == 1u) &&
-                         !gs_alpha_premul_unsafe(eff_reg);
-    if (!dual_ok) r |= kRejBlendEq;
+    // rt64: feedback exato cobre toda equacao valida
+    // (0x44 As>128, premul, C=DstAlpha, beta=1+C/128,
+    // PABE, COLCLAMP=0); so invalida recusa.
+    (void)ba; (void)bb; (void)bd; (void)eff_reg;
+    const bool exact_ok = (is_tri || is_sprite) &&
+                          alpha_valid(s.alpha_reg);
+    if (!exact_ok) r |= kRejBlendEq;
   }
-  if (abe && (s.pabe || !s.colclamp)) r |= kRejBlendEq;  // CPU pula
   if (atest && afail != 0) r |= kRejAtestFail;  // dual-pass rt8
   // FBMSK byte-mask (cada byte 00/FF): color write mask do
   // Tegra por canal, exato. Mascara parcial de bits segue fora.

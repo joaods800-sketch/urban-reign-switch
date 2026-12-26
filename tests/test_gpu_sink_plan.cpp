@@ -194,12 +194,12 @@ static void test_fog_and_validate() {
   CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Fbmsk);
   q = p; q.abe = true; q.pabe = true;
   q.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
-  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BlendPabe);
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt64 PABE exato
   q = p; q.abe = true; q.colclamp = false;
   q.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
-  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BlendWrap);
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt64 COLCLAMP exato
   q = p; q.abe = true; q.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // C=Ad
-  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::BlendEquation);
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt64 C=Ad exato
   // Log z1hu: atlas combate T4 512x1024 recusava TexTooBig.
   q = p; q.texture.present = true; q.texture.tex0.tw = 9;   // 512
   q.texture.tex0.th = 10; q.texture.tex0.psm = sw::PSMT4;   // 1024
@@ -281,8 +281,8 @@ static void test_tier_gate() {
   b.st.alpha_reg = alpha_reg(0, 1, 0, 1, 0);  // blend real dual
   CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
   CHECK(p.abe);
-  b.st.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // C=DstAlpha: fora
-  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::BlendReal);
+  b.st.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // rt64 C=Ad exato
+  CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
   b.st.alpha_reg = 0xa;
   // WMS=3 REGION_REPEAT mascara MINU=15 origem MAXU=16;
   // WMT=2 REGION_CLAMP MINV=4 MAXV=40.
@@ -877,9 +877,9 @@ static void test_rt11_pure() {
     g0.ztest = g1.ztest = true; g0.zfunc = g1.zfunc = 2;
     b.tri_segs = {g0, g1};
     GpuDrawPlan p;
-    // pabe no 2o segmento recusa (antes: st.pabe=false aceitava).
+    // rt64: pabe no 2o segmento desenha exato feedback.
     CHECK(gpu_plan_from_batch_gated(b, p) ==
-          GpuSinkRefusal::BlendReal);
+          GpuSinkRefusal::None);
     b.tri_segs[1].pabe = false;
     CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
     CHECK(p.scissor.x0 == 0 && p.scissor.y0 == 0 &&
@@ -3678,6 +3678,41 @@ static void test_rt28_pure() {
       }
     CHECK(safe_n > 0);
     std::printf("rt63 blend gpu safe combos=%d\n", safe_n); }
+  // rt64 residente completo: feedback exato TODA equacao
+  // valida (0x44 As>128, premul, C=Ad, beta=1+C/128, PABE,
+  // COLCLAMP=0) bit-identico a gs_alpha_blend_eq.
+  CHECK(gpu_rt64_blend_exact(true, 0x44));
+  CHECK(!gpu_rt64_blend_refuse(true, 0x44));
+  CHECK(gpu_rt64_blend_refuse(true, 0xFF));  // invalida
+  { int exact_n = 0;
+    const uint32_t srcs[] = {0u, 0xFFFFFFFFu, 0x80102030u,
+                             0xC8FF00FFu, 0xFF010203u,
+                             0x7F808182u};
+    const uint32_t dsts[] = {0u, 0xFFFFFFFFu, 0x20705040u,
+                             0x90ABCDEFu};
+    for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+     for (int d=0;d<3;++d) for (int c=0;c<3;++c)
+      for (int fix : {0, 32, 64, 96, 128, 192, 255})
+       for (int pabe=0;pabe<2;++pabe)
+        for (int cc=0;cc<2;++cc) {
+          const uint64_t reg = alpha_reg(a,b,c,d,fix);
+          if (!gpu_rt64_blend_exact(true, reg)) continue;
+          ++exact_n;
+          const uint32_t pack = gpu_rt64_blend_pack(
+              reg, pabe != 0, cc != 0);
+          for (uint32_t src: srcs) for (uint32_t dst: dsts) {
+            const uint32_t exact = gs_alpha_blend_eq(
+                src, dst, decode_alpha(reg), cc != 0,
+                pabe != 0);
+            CHECK(gpu_rt64_blend_exact_model(src, dst, pack)
+                  == exact);
+          }
+        }
+    CHECK(exact_n > 0);
+    std::printf("rt64 blend exact combos=%d\n", exact_n); }
+  CHECK(gpu_rt64_blend_window_ok(10,0,0,0));
+  CHECK(!gpu_rt64_blend_window_ok(0,0,0,0));
+  CHECK(!gpu_rt64_blend_window_ok(10,1,0,0));
   CHECK(gpu_rt57_coalesce_saved_px(1000,700)==300);
   CHECK(gpu_rt57_coalesce_saved_px(700,1000)==0);
   CHECK(gpu_rt57_window_ok(7,7,7,0,0,0,180));

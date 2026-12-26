@@ -37,6 +37,7 @@ layout(std140, binding = 0) uniform Params {
   ivec4 uSprOrg;  // x0, y0, exact, 0
 };
 layout(binding = 0) uniform sampler2D uSampler;
+layout(binding = 1) uniform sampler2D uDst;  // rt64 feedback RT
 
 layout(location = 0) out vec4 out0;
 
@@ -117,6 +118,42 @@ void main() {
     uvec4 fc = unpack_rgba(uState.y);
     uint f = uint(round(clamp(inZuvf.w, 0.0, 1.0) * 255.0));
     src.rgb = (src.rgb * f + fc.rgb * (255u - f)) / 255u;
+  }
+  // rt64 blend exato feedback: uSprOrg.w pack (bit16 enable,
+  // A/B/C/D/FIX/PABE/COLCLAMP); dst = copia GPU da regiao do
+  // RT residente; equacao inteira == gs_alpha_blend_eq,
+  // blend fixed-function desligado neste seg.
+  uint bpack = uint(uSprOrg.w);
+  if ((bpack & (1u << 16)) != 0u) {
+    uvec4 dst = uvec4(round(texelFetch(
+        uDst, ivec2(floor(inPx)), 0) * 255.0));
+    if ((bpack & (1u << 17)) != 0u && (src.a & 0x80u) == 0u) {
+      out0 = vec4(src) / 255.0;
+    } else {
+      uint csel = (bpack >> 4) & 3u;
+      int cv = csel == 0u ? int(src.a)
+               : csel == 1u ? int(dst.a)
+                            : int((bpack >> 8) & 0xFFu);
+      ivec3 res;
+      for (int ch = 0; ch < 3; ++ch) {
+        int sv = int(src[ch]);
+        int dv = int(dst[ch]);
+        uint asel = bpack & 3u;
+        uint bsel = (bpack >> 2) & 3u;
+        uint dsel = (bpack >> 6) & 3u;
+        int av = asel == 0u ? sv : asel == 1u ? dv : 0;
+        int bv = bsel == 0u ? sv : bsel == 1u ? dv : 0;
+        int dd = dsel == 0u ? sv : dsel == 1u ? dv : 0;
+        int prod = (av - bv) * cv;
+        int scaled = prod >> 7;  // aritmetico = floor /128
+        int v = scaled + dd;
+        res[ch] = (bpack & (1u << 18)) != 0u
+                      ? clamp(v, 0, 255)
+                      : int(uint(v) & 0xFFu);
+      }
+      out0 = vec4(vec3(res) / 255.0, float(src.a) / 255.0);
+    }
+    return;
   }
   float base = float(int(uState.z & 0xFFu) - 1);
   float k = float(int((uState.z >> 8) & 0xFFu) - 1);

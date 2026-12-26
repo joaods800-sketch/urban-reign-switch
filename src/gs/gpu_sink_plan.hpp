@@ -1283,14 +1283,8 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
     if (p.fbp + flo < p.zbp + zhi && p.zbp + zlo < p.fbp + fhi)
       return GpuSinkRefusal::FbZAlias;
   }
-  if (p.abe) {
-    if (p.pabe) return GpuSinkRefusal::BlendPabe;
-    if (!p.colclamp) return GpuSinkRefusal::BlendWrap;
-    if (gpu_blend_state(p.alpha_reg).premul_unsafe)
-      return GpuSinkRefusal::PremulClamp;  // rt12c contado
-    if (!gpu_blend_state(p.alpha_reg).supported)
-      return GpuSinkRefusal::BlendEquation;
-  }
+  if (p.abe && !valid_alpha_equation(p.alpha_reg))
+    return GpuSinkRefusal::BlendEquation;  // rt64: resto exato feedback
   if (p.texture.present) {
     if (p.texture.width() > kGpuTexMaxW ||
         p.texture.height() > kGpuTexMaxH)
@@ -1357,16 +1351,14 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
         g.abe && (g.alpha_reg & 3u) == ((g.alpha_reg >> 2) & 3u) &&
         ((g.alpha_reg >> 6) & 3u) == 0u &&
         (g.alpha_reg & 3u) <= 2u && ((g.alpha_reg >> 4) & 3u) <= 2u;
+    // rt64: blend real valido desenha exato via feedback
+    // (0x44/premul/C=Ad/PABE/COLCLAMP inclusos); so equacao
+    // invalida recusa contado p/ replay CPU.
     if (g.abe && !blend_identity &&
-        gpu_blend_state(g.alpha_reg).premul_unsafe) {
-      p.alpha_reg = g.alpha_reg;  // telemetria da recusa rt12c
-      return GpuSinkRefusal::PremulClamp;
-    }
-    if (g.abe && !blend_identity &&
-        !gpu_blend_state(g.alpha_reg).supported)
-      return GpuSinkRefusal::BlendReal;  // dual-source +-1LSB
-    if (g.abe && (g.pabe || !g.colclamp))  // rt11 por segmento
+        !valid_alpha_equation(g.alpha_reg)) {
+      p.alpha_reg = g.alpha_reg;
       return GpuSinkRefusal::BlendReal;
+    }
     // Atest: fail qualquer (Keep discard; resto dual-pass).
     if (g.zfunc < 1 || g.zfunc > 3) return GpuSinkRefusal::ZFunc;
     // tfx qualquer: shader == apply_tfx (HIGHLIGHT incluso).
@@ -3191,6 +3183,81 @@ inline constexpr bool gpu_rt63_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg) &&
          !gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
+}
+// rt64 residente COMPLETO (ordem Joao): alpha exato GPU
+// inclusive 0x44 (As>128), premul_unsafe, C=DstAlpha,
+// beta=1+C/128, PABE e COLCLAMP=0. Mecanismo: feedback
+// GPU -- antes do seg, copia GPU da regiao do RT residente
+// p/ imagem feedback (sem CPU, sem seed/readback) e o
+// shader le dst texelFetch e calcula a equacao GS inteira
+// ((A-B)*C>>7)+D com shift aritmetico (floor), clamp ou
+// wrap &0xFF, PABE (blend so se As&0x80, senao Src) e
+// alfa=As: bit-identico a gs_alpha_blend_eq (prova host
+// exaustiva equacoes x amostras). Blend fixed-function
+// fica DESLIGADO no seg exato (shader escreve o resultado
+// final; dual-source C>128 clampado nao participa).
+// Recusa rt64: so equacao invalida (CPU tambem nao blend).
+inline constexpr bool gpu_rt64_blend_exact(bool abe,
+                                           uint64_t alpha_reg) {
+  return abe && valid_alpha_equation(alpha_reg) &&
+         !gs_alpha_identity(alpha_reg);
+}
+inline constexpr bool gpu_rt64_blend_refuse(bool abe,
+                                            uint64_t alpha_reg) {
+  return abe && !gs_alpha_identity(alpha_reg) &&
+         !gpu_rt64_blend_exact(abe, alpha_reg);
+}
+// Pack p/ Params.spr_org[3] (livre): bit16 enable, bits
+// 0-1 A, 2-3 B, 4-5 C, 6-7 D, 8-15 FIX, bit17 PABE,
+// bit18 COLCLAMP. Shader decodifica igual (host confere).
+inline constexpr uint32_t gpu_rt64_blend_pack(
+    uint64_t alpha_reg, bool pabe, bool colclamp) {
+  const AlphaEquation e = decode_alpha(alpha_reg);
+  return (1u << 16) | uint32_t(e.a) | (uint32_t(e.b) << 2) |
+         (uint32_t(e.c) << 4) | (uint32_t(e.d) << 6) |
+         (uint32_t(e.fix) << 8) | (pabe ? 1u << 17 : 0u) |
+         (colclamp ? 1u << 18 : 0u);
+}
+// Modelo host do shader exato (inteiro, sem float): tem que
+// ser bit-identico a gs_alpha_blend_eq p/ toda equacao.
+inline uint32_t gpu_rt64_blend_exact_model(uint32_t src,
+                                           uint32_t dst,
+                                           uint32_t pack) {
+  const uint32_t sa = src >> 24, da = dst >> 24;
+  if ((pack & (1u << 17)) && !(sa & 0x80u)) return src;
+  const auto sel = [](uint32_t s, uint32_t sv, uint32_t dv) {
+    return s == 0u ? int32_t(sv) : s == 1u ? int32_t(dv) : 0;
+  };
+  const uint32_t csel = (pack >> 4) & 3u;
+  const int32_t cv = csel == 0u ? int32_t(sa)
+                     : csel == 1u ? int32_t(da)
+                                  : int32_t((pack >> 8) & 0xFFu);
+  uint32_t out = sa << 24;
+  for (int ch = 0; ch < 3; ++ch) {
+    const uint32_t sv = (src >> (8 * ch)) & 0xFFu;
+    const uint32_t dv = (dst >> (8 * ch)) & 0xFFu;
+    const int32_t av = sel(pack & 3u, sv, dv);
+    const int32_t bv = sel((pack >> 2) & 3u, sv, dv);
+    const int32_t dd = sel((pack >> 6) & 3u, sv, dv);
+    const int32_t prod = (av - bv) * cv;
+    const int32_t scaled =
+        prod >= 0 ? prod / 128 : -((-prod + 127) / 128);
+    int32_t v = scaled + dd;
+    v = (pack & (1u << 18))
+            ? std::clamp(v, 0, 255)
+            : int32_t(uint32_t(v) & 0xFFu);
+    out |= uint32_t(v) << (8 * ch);
+  }
+  return out;
+}
+// Gate janela rt64: exact>0 desenhado, unsafe=0, recusado
+// replayado na mesma janela (equacao invalida), seed/rb
+// reportados por janela (queda vs rt63 = tela/log decide).
+inline constexpr bool gpu_rt64_blend_window_ok(
+    uint64_t exact_win, uint64_t unsafe_win,
+    uint64_t refused_win, uint64_t replay_ok_win) {
+  return exact_win > 0 && unsafe_win == 0 &&
+         replay_ok_win >= refused_win;
 }
 // rt47b gate janela (GPT): recusa e replay CPU na MESMA
 // janela de log. refused/segs/replay/drawn sao deltas da

@@ -49,10 +49,10 @@ uint32_t ps2xGsSignalSerial() noexcept;            // ps2_memory.cpp rt40b
 uint32_t ps2xGsFinishSerial() noexcept;            // ps2_memory.cpp rt40b
 void ps2xHangDiagIo(const PS2Memory &mem, char *out, size_t outSize); // ps2_memory.cpp
 void ps2xGsStallDiag(char *out, size_t outSize);   // gs/gs_frontend.cpp
-uint64_t ps2xGsReleaseQueuedIfUnblocked(struct GSRegisters &gs); // ps2_memory.cpp rt63 quit watchdog
-uint64_t ps2xGsReassertPendingInterrupt(struct GSRegisters &gs); // ps2_memory.cpp rt63 re-disparo nivel
-bool ps2xGsStallNeedsRelease();                    // gs/gs_frontend.cpp rt63
-void ps2xGsReleaseStall();                         // gs/gs_frontend.cpp rt63
+uint64_t ps2xGsReleaseQueuedIfUnblocked(struct GSRegisters &gs); // ps2_memory.cpp rt64 quit watchdog
+uint64_t ps2xGsReassertPendingInterrupt(struct GSRegisters &gs); // ps2_memory.cpp rt64 re-disparo nivel
+bool ps2xGsStallNeedsRelease();                    // gs/gs_frontend.cpp rt64
+void ps2xGsReleaseStall();                         // gs/gs_frontend.cpp rt64
 void ps2xSifDmaHangDiag(char *out, size_t outSize); // Kernel/Stubs/SIF.cpp
 void ps2xCdHangDiag(char *out, size_t outSize);     // Kernel/Stubs/CD.cpp
 void ps2xSyncHangDiag(char *out, size_t outSize);   // Kernel/Syscalls/Sync.cpp
@@ -3826,7 +3826,7 @@ void PS2Runtime::run()
             const int64_t rt32AgeS = std::chrono::duration_cast<std::chrono::seconds>(
                                          rt32Now - rt32LastAdvance)
                                          .count();
-            // rt63 quit/missao2 watchdog de release SEPARADO do
+            // rt64 quit/missao2 watchdog de release SEPARADO do
             // hang-diag: gif/dma congelados >=1 s, no maximo
             // 1x/s (antes so dentro do hang-diag, >=5 s e a
             // cada 5 s). Fila SIGNAL/FINISH ou stall GIF com
@@ -3836,31 +3836,48 @@ void PS2Runtime::run()
             // rt61b zjw2 tinha fila vazia (watchdog_release=0,
             // sigQueue=0, stall inativo) e o guest parou de
             // submeter -- nada p/ soltar. Contadores cumulativos
-            // rt63quit(watchdog_sig/watchdog_stall/reassert/wake)
+            // rt64quit(watchdog_sig/watchdog_stall/reassert/wake)
             // no hang-diag. Rt63 soma ao release: (1) re-disparo
             // por nivel CSR SIGNAL/FINISH pendente (borda perdida
             // com handler desabilitado nao re-dispara ao
             // reabilitar; hardware e nivel) e (2) wake EE
             // garantido: postEvent ExternalWake tipo unico
-            // 0x52543336 ('RT63', nao casa espera guest nenhuma)
+            // 0x52543334 ('RT64', nao casa espera guest nenhuma)
             // forca checkpointPending/processPendingEvents/
             // dispatchGsInterrupt na thread EE + wake da espera
             // flagB. Sem escrever ABA, sem fabricar
             // SIGNAL/FINISH/vsync, sem tocar estado guest.
-            static uint64_t rt63WatchdogSig = 0u, rt63WatchdogStall = 0u;
-            static uint64_t rt63WatchdogReassert = 0u, rt63WatchdogWake = 0u;
-            static auto rt63LastWatchdog = presentStart;
+            static uint64_t rt64WatchdogSig = 0u, rt64WatchdogStall = 0u;
+            static uint64_t rt64WatchdogReassert = 0u, rt64WatchdogWake = 0u;
+            static uint64_t rt64WatchdogVsint = 0u;  // rt64 quit residuo
+            static auto rt64LastWatchdog = presentStart;
             if (rt32AgeS >= 1 &&
-                rt32Now - rt63LastWatchdog >= std::chrono::seconds(1))
+                rt32Now - rt64LastWatchdog >= std::chrono::seconds(1))
             {
-                rt63LastWatchdog = rt32Now;
-                rt63WatchdogSig += ps2xGsReleaseQueuedIfUnblocked(m_memory.gs());
-                if (ps2xGsStallNeedsRelease()) { ++rt63WatchdogStall; ps2xGsReleaseStall(); }
+                rt64LastWatchdog = rt32Now;
+                rt64WatchdogSig += ps2xGsReleaseQueuedIfUnblocked(m_memory.gs());
+                if (ps2xGsStallNeedsRelease()) { ++rt64WatchdogStall; ps2xGsReleaseStall(); }
                 if (ps2xGsReassertPendingInterrupt(m_memory.gs()) != 0u)
-                    ++rt63WatchdogReassert;
-                eeScheduler().postEvent(EeEvent{EeEventType::ExternalWake, 0x52543336u, rt63WatchdogWake});
+                    ++rt64WatchdogReassert;
+                eeScheduler().postEvent(EeEvent{EeEventType::ExternalWake, 0x52543334u, rt64WatchdogWake});
                 ps2xEeFlagBWake();
-                ++rt63WatchdogWake;
+                ++rt64WatchdogWake;
+                // rt64 quit residuo (log rt63: wake=49 sem efeito,
+                // reassert=0, fila vazia, CSR 0x4108/0x6108 bit3
+                // VSINT pendente alternando, CD avancando, sem3
+                // wait1, thread4 rodando pri1, id1 ready inv1):
+                // VSINT e nivel no hardware; pendente no CSR =
+                // re-disparo/wake EE extra nomeado, sem fabricar
+                // vsync/SIGNAL/FINISH e sem escrever ABA.
+                if ((m_memory.gs().csr.load(
+                         std::memory_order_acquire) & 0x8u) != 0u)
+                {
+                    ++rt64WatchdogVsint;
+                    eeScheduler().postEvent(EeEvent{
+                        EeEventType::ExternalWake, 0x52543335u,
+                        rt64WatchdogVsint});
+                    ps2xEeFlagBWake();
+                }
             }
             if (rt32AgeS >= 5 &&
                 rt32Now - rt32LastShort >= std::chrono::seconds(5))
@@ -3924,17 +3941,17 @@ void PS2Runtime::run()
                         rt40Off += static_cast<size_t>(rt40N);
                     }
                 }
-                // rt63 diag: semaforos/eventflags do snapshot +
+                // rt64 diag: semaforos/eventflags do snapshot +
                 // wakeupCount por thread (wk no threads[]) p/
                 // nomear a espera no proximo hang (thread2 sem,
                 // threads sleep, etc.) sem mudar comportamento.
-                char rt63Sem[512] = "", rt63Evf[512] = "";
+                char rt64Sem[512] = "", rt64Evf[512] = "";
                 {
                     size_t off = 0u;
                     for (const auto &sem : snap.semaphores)
                     {
-                        if (off >= sizeof(rt63Sem) - 48u) break;
-                        const int n = std::snprintf(rt63Sem + off, sizeof(rt63Sem) - off,
+                        if (off >= sizeof(rt64Sem) - 48u) break;
+                        const int n = std::snprintf(rt64Sem + off, sizeof(rt64Sem) - off,
                                                     "%d:cnt%d/%d/wait%u ", sem.id, sem.count, sem.maxCount, sem.waiters);
                         if (n <= 0) break;
                         off += static_cast<size_t>(n);
@@ -3942,8 +3959,8 @@ void PS2Runtime::run()
                     off = 0u;
                     for (const auto &evf : snap.eventFlags)
                     {
-                        if (off >= sizeof(rt63Evf) - 48u) break;
-                        const int n = std::snprintf(rt63Evf + off, sizeof(rt63Evf) - off,
+                        if (off >= sizeof(rt64Evf) - 48u) break;
+                        const int n = std::snprintf(rt64Evf + off, sizeof(rt64Evf) - off,
                                                     "%d:bits0x%x/wait%u ", evf.id, evf.bits, evf.waiters);
                         if (n <= 0) break;
                         off += static_cast<size_t>(n);
@@ -3972,7 +3989,7 @@ void PS2Runtime::run()
                     "submit_gif=%llu submit_dma=%llu handler_sig=%u handler_fin=%u "
                     "aba_sets=%llu aba_clears=%llu "
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
-                    "threads[%s]) rt63quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu) rt63diag(sem[%s] evf[%s]) %s %s %s %s",
+                    "threads[%s]) rt64quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu vsint=%llu) rt64diag(sem[%s] evf[%s]) %s %s %s %s",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
@@ -4009,11 +4026,12 @@ void PS2Runtime::run()
                     rdram ? rdram[0x930F7Fu] : 0u,
                     guestU32(0x35A2A0u), guestU32(0x35A2A4u),
                     rt40Threads,
-                    static_cast<unsigned long long>(rt63WatchdogSig),
-                    static_cast<unsigned long long>(rt63WatchdogStall),
-                    static_cast<unsigned long long>(rt63WatchdogReassert),
-                    static_cast<unsigned long long>(rt63WatchdogWake),
-                    rt63Sem, rt63Evf,
+                    static_cast<unsigned long long>(rt64WatchdogSig),
+                    static_cast<unsigned long long>(rt64WatchdogStall),
+                    static_cast<unsigned long long>(rt64WatchdogReassert),
+                    static_cast<unsigned long long>(rt64WatchdogWake),
+                    static_cast<unsigned long long>(rt64WatchdogVsint),
+                    rt64Sem, rt64Evf,
                     stallDiag, cdDiag, schedDiag, audioDiag);
 #if defined(PLATFORM_SWITCH)
                 urban::log::write(urban::log::Category::Run, urban::log::Level::Info, line);
