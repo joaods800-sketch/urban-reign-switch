@@ -3548,18 +3548,28 @@ static void test_rt28_pure() {
   CHECK(gpu_held_stale_reason(true, true, 16, 9, 6) ==
         GpuHeldStaleReason::Expired);
   CHECK(GpuHeldFrameGate::kMaxAgePresents == 12);  // rt54 telemetria
-  // rt56: held mesma chave nunca expira em desenho (videos
-  // camada inteira); Live parcial bloqueado, completo livre.
+  // rt56b (GPT): expiracao limitada configuravel (def 90,
+  // clamp 12..600); expirado=Live bloqueado; renovacao so
+  // note_snapshot completo; Live parcial bloqueado.
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
-    CHECK(g.decide(true,100000,0,10,0,640,448)==
+    CHECK(g.max_age_presents==90);
+    CHECK(g.decide(true,190,0,10,0,640,448)==
           GpuDirectPresentMode::Held);
-    CHECK(g.decide(true,100000,210,10,0,640,448)==
+    CHECK(g.decide(true,191,0,10,0,640,448)==
+          GpuDirectPresentMode::Live);
+    g.note_snapshot(191,0,10,0,640,448);  // renovacao completo
+    CHECK(g.decide(true,281,0,10,0,640,448)==
+          GpuDirectPresentMode::Held);
+    CHECK(g.decide(true,281,210,10,0,640,448)==
           GpuDirectPresentMode::Live);
     CHECK(g.decide(false,100000,0,10,0,640,448)==
-          GpuDirectPresentMode::SnapshotLive); }
-  CHECK(gpu_rt56_block_partial(true,GpuDirectPresentMode::Live));
-  CHECK(!gpu_rt56_block_partial(true,GpuDirectPresentMode::Held));
-  CHECK(!gpu_rt56_block_partial(false,GpuDirectPresentMode::Live));
+          GpuDirectPresentMode::SnapshotLive);
+    g.configure_max_age(1); CHECK(g.max_age_presents==12);
+    g.configure_max_age(99999); CHECK(g.max_age_presents==600);
+    g.configure_max_age(30); CHECK(g.max_age_presents==30); }
+  CHECK(gpu_rt56b_block_partial(true,GpuDirectPresentMode::Live));
+  CHECK(!gpu_rt56b_block_partial(true,GpuDirectPresentMode::Held));
+  CHECK(!gpu_rt56b_block_partial(false,GpuDirectPresentMode::Live));
   // Clip worth: economia grande clipa, pequena merge full.
   CHECK(gpu_mat_clip_worth(10000, 60000));
   CHECK(!gpu_mat_clip_worth(40000, 60000));
@@ -4055,7 +4065,7 @@ int main() {
     GpuHeldFrameGate g43;
     g43.note_snapshot(100, 140, 64, 0, 640, 448);
     CHECK(g43.decide(true, 200, 140, 64, 0, 640, 448) ==
-          GpuDirectPresentMode::Held);  // expirado
+          GpuDirectPresentMode::Live);  // rt56b expirado>90
     if (gpu_rt43d_recap_ok(true, true, 1))
       g43.note_snapshot(200, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);

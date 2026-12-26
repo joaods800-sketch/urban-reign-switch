@@ -2347,7 +2347,19 @@ struct GpuHeldFrameGate {
   // rt28: 3->6 (stale 1-13/janela no 390v em rajada de
   // desenho; ver gpu_held_stale_reason). Idade contada,
   // snapshot novo e a unica renovacao.
-  static constexpr uint64_t kMaxAgePresents = 12;  // rt54 resíduo liveexp
+  static constexpr uint64_t kMaxAgePresents = 12;  // rt54 telemetria
+  // rt56b (GPT): expiracao LIMITADA configuravel, nunca
+  // infinita (rt56) nem 12 (liveexp30 camada inteira).
+  // Default 90 presents; clamp [12,600] via configure().
+  static constexpr uint64_t kDefaultMaxAgePresents = 90;
+  static constexpr uint64_t kMinMaxAgePresents = 12;
+  static constexpr uint64_t kMaxMaxAgePresents = 600;
+  uint64_t max_age_presents = kDefaultMaxAgePresents;
+  void configure_max_age(uint64_t v) {
+    max_age_presents = v < kMinMaxAgePresents
+        ? kMinMaxAgePresents
+        : (v > kMaxMaxAgePresents ? kMaxMaxAgePresents : v);
+  }
   // rt31 pisca (log z5ml rt30: stale nosnap 9-13/30 nas
   // janelas pesadas de transicao, prepare_fail 6-8 nelas):
   // UM present nao-direct (fallback/gated/prepare_fail)
@@ -2374,13 +2386,14 @@ struct GpuHeldFrameGate {
                               uint32_t fw, uint32_t p, int ww,
                               int hh) const {
     if (!drawing_phase) return GpuDirectPresentMode::SnapshotLive;
-    // rt56: videos rt55 camada inteira some/volta; log
-    // combate draw30/complete0/stale30/liveexp30: held
-    // expirava idade>12 e Live parcial ia pra tela 30/30.
-    // Nunca exibir incompleto: held mesma chave nao expira
-    // (idade so telemetria); renova no proximo completo.
+    // rt56b: held mesma chave vale ate max_age_presents
+    // (limitado configuravel); expirado vira Live, que o
+    // backend BLOQUEIA (parcial nunca exibe) e cai fallback
+    // CPU contado. Renovacao so snapshot completo aceito
+    // (note_snapshot) ou recaptura protegida existente.
     if (valid && fbp == f && fbw == fw && psm == p &&
-        w == ww && h == hh && present >= snap_present)
+        w == ww && h == hh && present >= snap_present &&
+        present - snap_present <= max_age_presents)
       return GpuDirectPresentMode::Held;
     return GpuDirectPresentMode::Live;
   }
@@ -3645,11 +3658,11 @@ inline constexpr GpuRt43fAccepted gpu_rt44_capture_accepted(
               kind == GpuRt43fCaptureKind::NormalSnapshot,
           accepted && kind == GpuRt43fCaptureKind::Recapture};
 }
-// rt56 present parcial: em desenho, Live = RT incompleto,
+// rt56b present parcial: em desenho, Live = RT incompleto,
 // nunca exibir. Com held mesma chave gate devolve Held sem
 // expiracao; sem held/chave errada bloqueia direct e cai no
 // fallback materialize+scanout CPU (autoridade VRAM).
-inline constexpr bool gpu_rt56_block_partial(
+inline constexpr bool gpu_rt56b_block_partial(
     bool drawing_phase, GpuDirectPresentMode mode) {
   return drawing_phase && mode == GpuDirectPresentMode::Live;
 }

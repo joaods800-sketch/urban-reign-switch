@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -95,6 +96,11 @@ struct GsNovoBackendStats {
 class GsNovoBackend final : public GSRasterBackend {
  public:
   GsNovoBackend() : core_(vram_) {
+    // rt56b: limite do held configuravel sem rebuild:
+    // URBAN_HELD_MAX_AGE=<presents> (clamp 12..600, def 90).
+    if (const char* e = std::getenv("URBAN_HELD_MAX_AGE"))
+      held_gate_.configure_max_age(
+          uint64_t(std::strtoull(e, nullptr, 10)));
     core_.set_strict_golden_compat(false);
     core_.set_sprite_fast_enabled(true);  // fast correto (modulate /128, alpha ca); diag provou texel nz
   }
@@ -415,8 +421,12 @@ class GsNovoBackend final : public GSRasterBackend {
         // inteira). Live em desenho bloqueado -> fallback
         // CPU; Held mesma chave sem expiracao (gate).
         const bool rt56_block =
-            gpu_rt56_block_partial(drawing_phase, pmode23);
-        if (rt56_block) ++rt56_blocked_partial_;
+            gpu_rt56b_block_partial(drawing_phase, pmode23);
+        if (rt56_block) {
+          ++rt56_blocked_partial_;
+          ++rt56b_cpu_fallback_attempt_;
+          rt56b_cpu_fallback_pending_ = true;
+        }
         if (drawing_phase &&
             pmode23 == GpuDirectPresentMode::Held)
           ++rt56_held_shown_;
@@ -513,6 +523,7 @@ class GsNovoBackend final : public GSRasterBackend {
               held_gate_.note_snapshot(stats_.present_count,
                                        choice.fbp, choice.fbw,
                                        choice.psm, int(w), int(h));
+              if (!drawing_phase) ++rt56b_renew_complete_;
               rt43_snap_content_ = content_seq_;
               rt43_snap_vsync_ = stats_.vsync_count;
               rt43_snap_disp_ = fbp;
@@ -673,6 +684,10 @@ class GsNovoBackend final : public GSRasterBackend {
         ^ (uint64_t(core_.active_fbp(0)) << 21) ^ (uint64_t(core_.active_fbp(1)) << 30)
         ^ (uint64_t(core_.active_psm(0)) << 12) ^ (uint64_t(core_.active_psm(1)) << 17);
     if (present_gate_.cache_hit(dirty_) && cache_key == cached_key_) {
+      if (rt56b_cpu_fallback_pending_) {
+        ++rt56b_cpu_fallback_ok_;
+        rt56b_cpu_fallback_pending_ = false;
+      }
       ++stats_.present_cache_hits;
       note_source(GpuPresentSource::Cache);  // rt21
       PresentationFrame frame;
@@ -1289,6 +1304,14 @@ class GsNovoBackend final : public GSRasterBackend {
       // present idle seguinte recomputa o scanout, mesmo resultado.
       present_gate_.invalidate_cache();
     }
+    if (rt56b_cpu_fallback_pending_) {
+      if (out && out->size() == size_t(w) * size_t(h) &&
+          !frame.pixels.empty())
+        ++rt56b_cpu_fallback_ok_;
+      else
+        ++rt56b_cpu_fallback_fail_;
+      rt56b_cpu_fallback_pending_ = false;
+    }
     return frame;
   }
 
@@ -1493,7 +1516,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt56 id=rt56-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt56b id=rt56b-held-bounded win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1506,14 +1529,14 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt56=grace%llu/graceinv%llu/directoff%llu "
-      "rt56trans=mode%llu/key%llu/cand%llu "
-      "rt56swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt56win=snapc%llu/snapd%llu/newc%llu "
-      "rt56=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
-      "rt56win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
-      "rt56state=false_ok%llu/true_ok%llu "
-      "rt56part_win=held%llu/blocked%llu/live%llu\n",
+      "rt56b=grace%llu/graceinv%llu/directoff%llu "
+      "rt56btrans=mode%llu/key%llu/cand%llu "
+      "rt56bswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt56bwin=snapc%llu/snapd%llu/newc%llu "
+      "rt56b=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt56bwin2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
+      "rt56bstate=false_ok%llu/true_ok%llu "
+      "rt56bpart_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_fail%llu/renew_complete%llu/max_age%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1617,7 +1640,16 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(rt56_blocked_partial_ -
                            rt56_prev_blocked_),
       (unsigned long long)(rt56_live_partial_ -
-                           rt56_prev_live_));
+                           rt56_prev_live_),
+      (unsigned long long)(rt56b_cpu_fallback_attempt_ -
+                           rt56b_prev_cpu_attempt_),
+      (unsigned long long)(rt56b_cpu_fallback_ok_ -
+                           rt56b_prev_cpu_ok_),
+      (unsigned long long)(rt56b_cpu_fallback_fail_ -
+                           rt56b_prev_cpu_fail_),
+      (unsigned long long)(rt56b_renew_complete_ -
+                           rt56b_prev_renew_),
+      (unsigned long long)held_gate_.max_age_presents);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1653,6 +1685,10 @@ class GsNovoBackend final : public GSRasterBackend {
     rt56_prev_held_ = rt56_held_shown_;
     rt56_prev_blocked_ = rt56_blocked_partial_;
     rt56_prev_live_ = rt56_live_partial_;
+    rt56b_prev_cpu_attempt_ = rt56b_cpu_fallback_attempt_;
+    rt56b_prev_cpu_ok_ = rt56b_cpu_fallback_ok_;
+    rt56b_prev_cpu_fail_ = rt56b_cpu_fallback_fail_;
+    rt56b_prev_renew_ = rt56b_renew_complete_;
     rt43_age_win_max_ = 0;
     rt22_prev_direct_ = stats_.direct_frame;
     rt22_prev_prepare_fail_ = stats_.rt11_direct_prepare_fail;
@@ -1737,6 +1773,13 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt56_live_partial_ = 0;
   uint64_t rt56_prev_held_ = 0, rt56_prev_blocked_ = 0;
   uint64_t rt56_prev_live_ = 0;
+  uint64_t rt56b_cpu_fallback_attempt_ = 0;
+  uint64_t rt56b_cpu_fallback_ok_ = 0;
+  uint64_t rt56b_cpu_fallback_fail_ = 0;
+  uint64_t rt56b_renew_complete_ = 0;
+  uint64_t rt56b_prev_cpu_attempt_ = 0, rt56b_prev_cpu_ok_ = 0;
+  uint64_t rt56b_prev_cpu_fail_ = 0, rt56b_prev_renew_ = 0;
+  bool rt56b_cpu_fallback_pending_ = false;
   uint64_t rt43_age_win_max_ = 0;
   uint64_t rt43_prev_recap_attempt_ = 0;
   uint64_t rt43_prev_recap_ok_ = 0, rt43_prev_liveexp_ = 0;
