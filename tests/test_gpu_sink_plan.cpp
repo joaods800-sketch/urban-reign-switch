@@ -3882,6 +3882,12 @@ int main() {
       GpuDirectPresentMode::SnapshotLive));
   CHECK(!gpu_rt37_materialize_before_direct(
       GpuDirectPresentMode::Held));
+  // rt38: barrier blit sempre; transicao fonte nomeada.
+  CHECK(gpu_rt38_blit_barrier());
+  CHECK(gpu_rt38_source_transition(-1, 2) == 0);
+  CHECK(gpu_rt38_source_transition(2, 2) == 0);
+  CHECK(gpu_rt38_source_transition(2, 1) == 8);
+  CHECK(gpu_rt38_source_transition(1, 2) == 6);
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();

@@ -301,7 +301,7 @@ class GsNovoBackend final : public GSRasterBackend {
     // rt35: direct OFF forcado -- nunca tenta direct; cai
     // sempre no fallback materialize+scanout CPU abaixo,
     // com o sink GPU desenhando normalmente.
-    constexpr bool kRt35DirectPresentOff = false;  // rt37 direct ON
+    constexpr bool kRt35DirectPresentOff = false;  // rt38 direct ON
     if (kRt35DirectPresentOff && direct_present_cb_ &&
         core_.gpu_sink())
       ++stats_.rt35_direct_off_skips;
@@ -384,6 +384,22 @@ class GsNovoBackend final : public GSRasterBackend {
           direct_hyst_.note_prepare_fail();  // rt21
         }
         const bool cb_ok = prepared && direct_present_cb_(view_buf, w, h);
+        if (cb_ok) {  // rt38 transicao fonte/chave/epoch-cand
+          const int cur38 = int(pmode23);
+          if (gpu_rt38_source_transition(rt38_prev_mode_, cur38))
+            ++rt38_mode_trans_;
+          if (rt38_prev_mode_ >= 0 &&
+              (rt38_prev_fbp_ != choice.fbp ||
+               rt38_prev_fbw_ != choice.fbw ||
+               rt38_prev_psm_ != choice.psm))
+            ++rt38_key_trans_;
+          if (rt38_prev_mode_ >= 0 &&
+              rt38_prev_cand_ != choice.cand)
+            ++rt38_cand_trans_;
+          rt38_prev_mode_ = cur38; rt38_prev_fbp_ = choice.fbp;
+          rt38_prev_fbw_ = choice.fbw; rt38_prev_psm_ = choice.psm;
+          rt38_prev_cand_ = choice.cand;
+        }
         if (prepared && !cb_ok) ++stats_.rt11_direct_cb_fail;
         if (cb_ok) {
           dirty_ = false;
@@ -1322,6 +1338,9 @@ class GsNovoBackend final : public GSRasterBackend {
   GpuPresentSourceTracker source_tracker_;  // rt21 alternancia
   GpuDirectHysteresis direct_hyst_;         // rt21 fase direct
   GpuHeldFrameGate held_gate_;              // rt23 held completo
+  int rt38_prev_mode_ = -1, rt38_prev_cand_ = -99;
+  uint32_t rt38_prev_fbp_ = 0, rt38_prev_fbw_ = 0, rt38_prev_psm_ = 0;
+  uint64_t rt38_mode_trans_ = 0, rt38_key_trans_ = 0, rt38_cand_trans_ = 0;
   // rt22 log completo: pacing do present (intervalo entre
   // Present() no GS worker) em histograma por janela de 30,
   // fontes direct/fallback/held/cache da janela e a linha
@@ -1358,7 +1377,7 @@ class GsNovoBackend final : public GSRasterBackend {
     if ((stats_.present_count % 30u) != 0) return;
     char line[1152];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt37 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt38 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1370,7 +1389,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt37=grace%llu/graceinv%llu/directoff%llu\n",
+      "rt38=grace%llu/graceinv%llu/directoff%llu "
+      "rt38trans=mode%llu/key%llu/cand%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1433,7 +1453,10 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)stats_.rt29_draw_streak_max,
       (unsigned long long)stats_.rt32_held_grace,
       (unsigned long long)stats_.rt32_held_grace_inv,
-      (unsigned long long)stats_.rt35_direct_off_skips);
+      (unsigned long long)stats_.rt35_direct_off_skips,
+      (unsigned long long)rt38_mode_trans_,
+      (unsigned long long)rt38_key_trans_,
+      (unsigned long long)rt38_cand_trans_);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);

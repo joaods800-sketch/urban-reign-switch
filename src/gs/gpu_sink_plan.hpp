@@ -3311,6 +3311,24 @@ inline constexpr bool gpu_rt37_materialize_before_direct(
     GpuDirectPresentMode mode) {
   return mode != GpuDirectPresentMode::Held;
 }
+// rt38 pisca (mortos guillotine rt34, held-view rt36,
+// materialize rt37 pisca voltou gate OK; rt33 GPU off sumiu,
+// rt35 direct off melhorou menor): restante selecao/blit/
+// alternancia de fontes. Combate rt37 alterna Held/Snapshot
+// ~19/11 por janela e o blit direct lia a imagem SEM barrier
+// no mesmo cmdbuf (artifactBarrierBeforeBlit so com flag
+// opt-in gs_present_barrier, nunca ligada nos testes).
+// Experimento isolado: barrier full incondicional antes do
+// blit direct (GPU+direct ON, HUD/atlas intocados) +
+// contadores de transicao fonte/chave por present.
+// Leitura: sumir/menor = cache/blit participava; igual =
+// barrier absolvido, foco volta selecao de fonte/epoch.
+inline constexpr bool gpu_rt38_blit_barrier() { return true; }
+inline constexpr int gpu_rt38_source_transition(
+    int prev_mode, int cur_mode) {
+  if (prev_mode < 0 || prev_mode == cur_mode) return 0;
+  return prev_mode * 3 + cur_mode + 1;  // 1..9 nomeado no log
+}
 // Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
 // dims divergentes = kill contado/fallback, nunca copy fora
 // do slot/atlas (GPU fault sem nome no log).

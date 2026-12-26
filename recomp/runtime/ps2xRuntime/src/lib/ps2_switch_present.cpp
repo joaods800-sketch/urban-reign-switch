@@ -935,15 +935,26 @@ namespace ps2_switch_present
         // v18.4 A/B opt-in: barrier total antes do blit do present
         // (gs_present_barrier) e filtro do blit principal
         // (gs_present_nearest). Sem flag, nada muda.
-        void artifactBarrierBeforeBlit()
+        void artifactBarrierBeforeBlit(bool force38 = false)
         {
-            if (!g_artifactBarrier)
+            // rt38: barrier incondicional antes do blit direct
+            // (antes so flag opt-in gs_present_barrier).
+            if (!g_artifactBarrier && !force38)
                 return;
             dkCmdBufBarrier(g_cmdbuf, DkBarrier_Full,
                             DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
                                 DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors |
                                 DkInvalidateFlags_Zcull);
             ++g_artifactStats.barrierPresents;
+            if (force38 && (g_artifactStats.barrierPresents % 900u) == 0u)
+            {
+                char b38[128];
+                std::snprintf(b38, sizeof(b38),
+                              "GS-RT38 barrier_blit count=%llu",
+                              (unsigned long long)g_artifactStats.barrierPresents);
+                urban::log::write(urban::log::Category::Gs,
+                                  urban::log::Level::Info, b38);
+            }
         }
 
         uint32_t artifactBlitFilter()
@@ -1605,7 +1616,7 @@ namespace ps2_switch_present
         noteDstRect(dstX, dstY, dstWidth, dstHeight);
         const DkImageRect srcRect{srcX, srcY, 0u, srcWidth, srcHeight, 1u};
         const DkImageRect dstRect{dstX, dstY, 0u, dstWidth, dstHeight, 1u};
-        artifactBarrierBeforeBlit();
+        artifactBarrierBeforeBlit(true); // rt38
         dkCmdBufBlitImage(g_cmdbuf, &srcView, &srcRect, &swapView, &dstRect, artifactBlitFilter(), 0u);
 
         if (g_overlayRate != 0u && pollOverlayToggle())
