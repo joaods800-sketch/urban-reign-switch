@@ -130,6 +130,8 @@ struct Deko3dSinkStats {
   uint64_t rt53_atest_refused = 0, rt53_atlas_rehash = 0;
   uint64_t rt53_seed_full = 0, rt53_refresh_merged = 0;
   uint64_t rt53_refresh_deferred = 0, rt53_interp_verts = 0;
+  uint64_t rt57_mat_coalesce_saved_px = 0;  // rt57 ms
+  uint64_t rt57_mat_coalesce_calls = 0;
   uint64_t rt53_order_cross = 0, rt53_order_flush = 0;
   uint64_t rt53_order_kept = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok

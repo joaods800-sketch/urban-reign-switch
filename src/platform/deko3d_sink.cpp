@@ -307,6 +307,7 @@ struct Deko3dSink::Impl {
     uint64_t rt53_ref_deferred = 0, rt53_interp = 0;
     uint64_t rt53_ord_cross = 0, rt53_ord_flush = 0;
     uint64_t rt53_ord_kept = 0;
+    uint64_t rt57_coal_saved = 0, rt57_coal_calls = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1503,6 +1504,8 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt53_ord_cross = s.rt53_order_cross;
   cur.rt53_ord_flush = s.rt53_order_flush;
   cur.rt53_ord_kept = s.rt53_order_kept;
+  cur.rt57_coal_saved = s.rt57_mat_coalesce_saved_px;
+  cur.rt57_coal_calls = s.rt57_mat_coalesce_calls;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1563,7 +1566,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt56d id=rt56d-cpu-ok-no-cache win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt57 id=rt57-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1600,15 +1603,16 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt56dsnap_win=held%llu/live%llu rt56dview=held%llu/live%llu "
-      "rt56dblend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt56dblend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt56dorder_win=cross%llu/flush%llu/kept%llu "
-      "rt56dz_win=fixed%llu/test%llu/write%llu "
-      "rt56dbias_win=gequal%llu/bias%llu "
+      "rt57snap_win=held%llu/live%llu rt57view=held%llu/live%llu "
+      "rt57blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt57blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt57order_win=cross%llu/flush%llu/kept%llu "
+      "rt57z_win=fixed%llu/test%llu/write%llu "
+      "rt57bias_win=gequal%llu/bias%llu "
       "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
-      "rt56dres_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded90/crop4 "
-      "rt56dmat=%llu/fail%llu",
+      "rt57all_win=coal_saved_px%llu/coal_calls%llu "
+      "rt57res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
+      "rt57mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1813,6 +1817,8 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt53_ord_cross, pr.rt53_ord_cross),
       (unsigned long long)d(cur.rt53_ord_flush, pr.rt53_ord_flush),
       (unsigned long long)d(cur.rt53_ord_kept, pr.rt53_ord_kept),
+      (unsigned long long)d(cur.rt57_coal_saved, pr.rt57_coal_saved),
+      (unsigned long long)d(cur.rt57_coal_calls, pr.rt57_coal_calls),
       (unsigned long long)d(cur.rt52_bias, pr.rt52_bias),
       (unsigned long long)d(cur.rt53_fill, pr.rt53_fill),
       (unsigned long long)d(cur.rt53_interp, pr.rt53_interp),
@@ -3367,8 +3373,23 @@ bool Deko3dSink::Impl::materialize_slot(
   // a barreira real). Lista exata (B1: nunca uniao/gap).
   std::vector<GpuRect> rects_c, rects_z, keep_c, keep_z;
   if (!only_pages) {
-    rects_c = rt.dirty_rects;
-    rects_z = rt.dirty_z_rects;
+    // rt57 ms: coalesce EXATO tambem no full (parcial ja
+    // fazia); rect sobreposto/adjacente nao paga rb+merge
+    // duplicado. saved_px contado p/ gate.
+    auto coal = [this](std::vector<GpuRect> in) {
+      int64_t before = 0;
+      for (const GpuRect& r : in) before += r.area();
+      std::vector<GpuRect> out = gpu_rects_coalesce(in);
+      int64_t after = 0;
+      for (const GpuRect& r : out) after += r.area();
+      stats.rt57_mat_coalesce_saved_px +=
+          gpu_rt57_coalesce_saved_px(uint64_t(before),
+                                     uint64_t(after));
+      ++stats.rt57_mat_coalesce_calls;
+      return out;
+    };
+    rects_c = coal(rt.dirty_rects);
+    rects_z = coal(rt.dirty_z_rects);
   } else {
     // rt27b clip: so celulas de pagina tocadas mergeiam agora
     // (rb/merge eram o maior custo: 71MB/252ms por janela);

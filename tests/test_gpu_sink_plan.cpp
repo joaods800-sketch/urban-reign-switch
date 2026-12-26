@@ -2886,7 +2886,9 @@ static void test_rt31_pure() {
     g.note_snapshot(100, 0, 10, 0, 640, 448);
     CHECK(g.note_nondirect());  // prepare_fail isolado
     CHECK(g.decide(true, 102, 0, 10, 0, 640, 448) == Mode::Held);
-    CHECK(!g.note_nondirect());  // 2o consecutivo invalida
+    CHECK(g.note_nondirect());  // rt57 grace 3
+    CHECK(g.note_nondirect());
+    CHECK(!g.note_nondirect());  // 4o consecutivo invalida
     CHECK(g.decide(true, 103, 0, 10, 0, 640, 448) == Mode::Live);
     // Sem held: nao-direct nao arma nada.
     CHECK(!g.note_nondirect());
@@ -3552,15 +3554,15 @@ static void test_rt28_pure() {
   // clamp 12..600); expirado=Live bloqueado; renovacao so
   // note_snapshot completo; Live parcial bloqueado.
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
-    CHECK(g.max_age_presents==90);
-    CHECK(g.decide(true,190,0,10,0,640,448)==
+    CHECK(g.max_age_presents==180);  // rt57
+    CHECK(g.decide(true,280,0,10,0,640,448)==
           GpuDirectPresentMode::Held);
-    CHECK(g.decide(true,191,0,10,0,640,448)==
-          GpuDirectPresentMode::Live);
-    g.note_snapshot(191,0,10,0,640,448);  // renovacao completo
     CHECK(g.decide(true,281,0,10,0,640,448)==
+          GpuDirectPresentMode::Live);
+    g.note_snapshot(281,0,10,0,640,448);  // renovacao completo
+    CHECK(g.decide(true,461,0,10,0,640,448)==
           GpuDirectPresentMode::Held);
-    CHECK(g.decide(true,281,210,10,0,640,448)==
+    CHECK(g.decide(true,461,210,10,0,640,448)==
           GpuDirectPresentMode::Live);
     CHECK(g.decide(false,100000,0,10,0,640,448)==
           GpuDirectPresentMode::SnapshotLive);
@@ -3574,10 +3576,10 @@ static void test_rt28_pure() {
   // ate snap+90, depois Live bloqueado e NAO renova sozinho
   // (sem note_snapshot segue Live em 191/200/1000).
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
-    for (uint64_t p = 101; p <= 190; ++p)
+    for (uint64_t p = 101; p <= 280; ++p)
       CHECK(g.decide(true,p,0,10,0,640,448)==
             GpuDirectPresentMode::Held);
-    for (uint64_t p : {191ull, 200ull, 1000ull}) {
+    for (uint64_t p : {281ull, 300ull, 1000ull}) {
       CHECK(g.decide(true,p,0,10,0,640,448)==
             GpuDirectPresentMode::Live);
       CHECK(gpu_rt56d_block_partial(
@@ -3602,6 +3604,16 @@ static void test_rt28_pure() {
   CHECK(!gpu_rt56d_cpu_window_ok(10,10,9,0,1,0));
   CHECK(!gpu_rt56d_cpu_window_ok(10,10,10,0,0,1));
   CHECK(!gpu_rt56d_cpu_window_ok(10,9,9,0,0,0));
+  // rt57: grace nondirect 3, coalesce saved, janela max_age.
+  { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
+    CHECK(g.note_nondirect()); CHECK(g.note_nondirect());
+    CHECK(g.note_nondirect()); CHECK(!g.note_nondirect());
+    CHECK(!g.valid); }
+  CHECK(gpu_rt57_coalesce_saved_px(1000,700)==300);
+  CHECK(gpu_rt57_coalesce_saved_px(700,1000)==0);
+  CHECK(gpu_rt57_window_ok(7,7,7,0,0,0,180));
+  CHECK(!gpu_rt57_window_ok(7,7,7,0,0,0,90));
+  CHECK(!gpu_rt57_window_ok(7,7,0,7,0,0,180));
   // Clip worth: economia grande clipa, pequena merge full.
   CHECK(gpu_mat_clip_worth(10000, 60000));
   CHECK(!gpu_mat_clip_worth(40000, 60000));
@@ -4096,8 +4108,8 @@ int main() {
   { // held renovado so via note_snapshot pos snap==1
     GpuHeldFrameGate g43;
     g43.note_snapshot(100, 140, 64, 0, 640, 448);
-    CHECK(g43.decide(true, 200, 140, 64, 0, 640, 448) ==
-          GpuDirectPresentMode::Live);  // rt56d expirado>90
+    CHECK(g43.decide(true, 300, 140, 64, 0, 640, 448) ==
+          GpuDirectPresentMode::Live);  // rt57 expirado>180
     if (gpu_rt43d_recap_ok(true, true, 1))
       g43.note_snapshot(200, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);

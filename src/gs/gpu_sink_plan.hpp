@@ -2350,8 +2350,9 @@ struct GpuHeldFrameGate {
   static constexpr uint64_t kMaxAgePresents = 12;  // rt54 telemetria
   // rt56d (GPT): expiracao LIMITADA configuravel, nunca
   // infinita (rt56) nem 12 (liveexp30 camada inteira).
-  // Default 90 presents; clamp [12,600] via configure().
-  static constexpr uint64_t kDefaultMaxAgePresents = 90;
+  // rt57: default 180 (log rt56d blocked7/janela = troca
+  // held->fallback CPU, resíduo do pisca); clamp [12,600].
+  static constexpr uint64_t kDefaultMaxAgePresents = 180;  // rt57
   static constexpr uint64_t kMinMaxAgePresents = 12;
   static constexpr uint64_t kMaxMaxAgePresents = 600;
   uint64_t max_age_presents = kDefaultMaxAgePresents;
@@ -2369,7 +2370,7 @@ struct GpuHeldFrameGate {
   // sobrevive a um nao-direct isolado (chave+idade<=6 seguem
   // gateando); 2o nao-direct consecutivo invalida (cena pode
   // ter mudado de verdade; fallback preservado).
-  static constexpr int kNonDirectGrace = 1;
+  static constexpr int kNonDirectGrace = 3;  // rt57: 1->3, fallback isolado nao invalida held
   int nondirect_streak = 0;
   void reset() { valid = false; snap_present = 0; nondirect_streak = 0; }
   void invalidate() { valid = false; nondirect_streak = 0; }
@@ -3687,6 +3688,30 @@ inline constexpr bool gpu_rt56d_cpu_window_ok(
   return live == 0 && fail == 0 && attempt >= blocked &&
          attempt == ok + cache + fail &&
          (blocked == 0 || (attempt > 0 && ok > 0));
+}
+// rt57 tudo combinada (base rt56d: pisca quase sumiu,
+// missao2 trava, pacing med88). Pisca residuo numerado:
+// 1) held expira 90 -> troca held GPU x fallback CPU
+//    (blocked7/janela log rt56d): default 180 limitado.
+// 2) grace nondirect 1: 2 fallbacks invalidavam held e o
+//    seguinte caia Live bloqueado/CPU: grace 3.
+// 3) snapshot/HUD pendente e refresh cap128 mantidos
+//    (huddefer med0 log rt56d, nao e o residuo medido).
+// Ms numerado: rb med327ms + merge med208ms/janela combate
+// dominam; materialize full nao coalescia dirty rects
+// (parcial ja coalescia exato): coalesce exato tambem no
+// full, saved_px contado. Seed/submit/wait mantidos.
+inline constexpr uint64_t gpu_rt57_coalesce_saved_px(
+    uint64_t before_px, uint64_t after_px) {
+  return before_px > after_px ? before_px - after_px : 0u;
+}
+inline constexpr bool gpu_rt57_window_ok(
+    uint64_t blocked, uint64_t attempt, uint64_t ok,
+    uint64_t cache, uint64_t fail, uint64_t live,
+    uint64_t max_age) {
+  return gpu_rt56d_cpu_window_ok(blocked, attempt, ok,
+                                 cache, fail, live) &&
+         max_age >= 180u && max_age <= 600u;
 }
 inline constexpr bool gpu_rt43d_recap_ok(
     bool recap_attempt, bool present_cb_ok, int snap_state27) {
