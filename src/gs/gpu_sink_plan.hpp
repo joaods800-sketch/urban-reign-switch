@@ -3332,6 +3332,19 @@ inline constexpr GpuDirectPresentMode
 gpu_rt39_single_source_mode(GpuDirectPresentMode) {
   return GpuDirectPresentMode::SnapshotLive;
 }
+// rt42 (ideia Freekstyle, GPL so ideia): captura a meio
+// desenho = snapshot parcial/preto (log rt41 combate:
+// draw30/complete0, snapblack_win30). Snapshot SO na fase
+// completa (swap do guest: DISPFB ja aponta o frame pronto);
+// em desenho mostra o held do ultimo completo (gate decide
+// Held/Live por validade/idade, sem capturar parcial).
+inline constexpr GpuDirectPresentMode gpu_rt42_capture_mode(
+    bool drawing_phase, GpuDirectPresentMode gate_mode) {
+  if (!drawing_phase) return GpuDirectPresentMode::SnapshotLive;
+  return gate_mode == GpuDirectPresentMode::SnapshotLive
+             ? GpuDirectPresentMode::Held
+             : gate_mode;
+}
 inline constexpr int gpu_rt38_source_transition(
     int prev_mode, int cur_mode) {
   if (prev_mode < 0 || prev_mode == cur_mode) return 0;

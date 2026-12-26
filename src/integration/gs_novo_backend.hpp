@@ -354,11 +354,11 @@ class GsNovoBackend final : public GSRasterBackend {
         // cand191 (alternancia Held/Snapshot mesma chave).
         // Sempre SnapshotLive: o MODO Held nunca e selecionado
         // aqui; a imagem exibida e a copia held (rt36) quando o
-        // snapshot e aceito. rt41view=held conta essa imagem
+        // snapshot e aceito. rt42view=held conta essa imagem
         // exibida, nao presents em modo Held. Parcial em desenho
         // e o confundidor declarado do experimento.
         const GpuDirectPresentMode pmode23 =
-            gpu_rt39_single_source_mode(pmode_gate39);
+            gpu_rt42_capture_mode(drawing_phase, pmode_gate39);
         if (drawing_phase &&
             pmode23 == GpuDirectPresentMode::Live) {
           ++stats_.rt23_stale_live;
@@ -1316,7 +1316,7 @@ class GsNovoBackend final : public GSRasterBackend {
       std::function<bool(const void*, uint32_t, uint32_t)> cb) {
     direct_present_cb_ = std::move(cb);
   }
-  // rt41: leitura do contador cumulativo de barrier pre-blit
+  // rt42: leitura do contador cumulativo de barrier pre-blit
   // (present) p/ o gate por janela. Nulo = count 0 no log.
   void set_barrier_count_cb(std::function<uint64_t()> cb) {
     barrier_count_cb_ = std::move(cb);
@@ -1389,17 +1389,17 @@ class GsNovoBackend final : public GSRasterBackend {
     rt22_last_present_ = now;
     rt22_has_last_ = true;
     if ((stats_.present_count % 30u) != 0) return;
-    // rt41: barrier_blit_count da janela (delta do contador
+    // rt42: barrier_blit_count da janela (delta do contador
     // cumulativo do present; so leitura, sem logica nova).
     const uint64_t barrier_cum41 =
         barrier_count_cb_ ? barrier_count_cb_() : 0;
     const uint64_t barrier_win41 =
-        barrier_cum41 >= rt41_prev_barrier_
-            ? barrier_cum41 - rt41_prev_barrier_ : barrier_cum41;
-    rt41_prev_barrier_ = barrier_cum41;
+        barrier_cum41 >= rt42_prev_barrier_
+            ? barrier_cum41 - rt42_prev_barrier_ : barrier_cum41;
+    rt42_prev_barrier_ = barrier_cum41;
     char line[1152];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt41 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt42 win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1412,8 +1412,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt41=grace%llu/graceinv%llu/directoff%llu "
-      "rt41trans=mode%llu/key%llu/cand%llu\n",
+      "rt42=grace%llu/graceinv%llu/directoff%llu "
+      "rt42trans=mode%llu/key%llu/cand%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1559,9 +1559,9 @@ class GsNovoBackend final : public GSRasterBackend {
   std::vector<uint32_t> held_frame_;
   uint32_t held_w_ = 0, held_h_ = 0, held_age_ = 0;
   mutable GsNovoBackendStats stats_{};
-  // rt41 (fim da classe): instrumentacao barrier por janela.
+  // rt42 (fim da classe): instrumentacao barrier por janela.
   std::function<uint64_t()> barrier_count_cb_;
-  uint64_t rt41_prev_barrier_ = 0;
+  uint64_t rt42_prev_barrier_ = 0;
 };
 
 }  // namespace ur::gs

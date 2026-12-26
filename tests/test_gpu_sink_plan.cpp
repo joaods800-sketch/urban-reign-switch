@@ -3892,6 +3892,11 @@ int main() {
   CHECK(gpu_rt39_single_source_mode(GpuDirectPresentMode::Held) == GpuDirectPresentMode::SnapshotLive);
   CHECK(gpu_rt39_single_source_mode(GpuDirectPresentMode::Live) == GpuDirectPresentMode::SnapshotLive);
   CHECK(gpu_rt39_single_source_mode(GpuDirectPresentMode::SnapshotLive) == GpuDirectPresentMode::SnapshotLive);
+  // rt42: snapshot so fase completa; desenho nunca captura.
+  CHECK(gpu_rt42_capture_mode(false, GpuDirectPresentMode::Held) == GpuDirectPresentMode::SnapshotLive);
+  CHECK(gpu_rt42_capture_mode(true, GpuDirectPresentMode::Held) == GpuDirectPresentMode::Held);
+  CHECK(gpu_rt42_capture_mode(true, GpuDirectPresentMode::Live) == GpuDirectPresentMode::Live);
+  CHECK(gpu_rt42_capture_mode(true, GpuDirectPresentMode::SnapshotLive) == GpuDirectPresentMode::Held);
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();

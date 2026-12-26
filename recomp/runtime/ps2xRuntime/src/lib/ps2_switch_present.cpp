@@ -939,7 +939,7 @@ namespace ps2_switch_present
         {
             // rt38: barrier incondicional antes do blit direct
             // (antes so flag opt-in gs_present_barrier).
-            // rt41 (experimento isolado, base rt40c): SO o modo da
+            // rt42 (experimento isolado, base rt40c): SO o modo da
             // barrier pre-blit DIRECT muda Full->Fragments,
             // mantendo as mesmas invalidate flags. Ideia (vcs_nx,
             // GPL, so ideia): transferencia pos-render pede
@@ -960,7 +960,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT41 barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT42 barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1626,7 +1626,7 @@ namespace ps2_switch_present
         noteDstRect(dstX, dstY, dstWidth, dstHeight);
         const DkImageRect srcRect{srcX, srcY, 0u, srcWidth, srcHeight, 1u};
         const DkImageRect dstRect{dstX, dstY, 0u, dstWidth, dstHeight, 1u};
-        artifactBarrierBeforeBlit(true); // rt41: Fragments pre-blit direct
+        artifactBarrierBeforeBlit(true); // rt42: Fragments pre-blit direct
         dkCmdBufBlitImage(g_cmdbuf, &srcView, &srcRect, &swapView, &dstRect, artifactBlitFilter(), 0u);
 
         if (g_overlayRate != 0u && pollOverlayToggle())
