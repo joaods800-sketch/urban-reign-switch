@@ -3197,6 +3197,24 @@ inline constexpr bool gpu_rt49_z_fixed(bool ztest, bool zwrite,
 inline constexpr bool gpu_rt49_z_window_ok(uint64_t fixed_win) {
   return fixed_win > 0;
 }
+// rt50 experimento formato/escala/recorte do blit, base rt49
+// (menu start 99% perfeito, cenario ainda pisca preto em
+// algumas areas; z fixed=0 no log do Joao, Z nao exercitado).
+// Fato de codigo: blit direct RT->swapchain escalava com
+// FilterLinear por padrao (nearest so via flag opt-in
+// gs_present_nearest, nunca ligada nos testes). Linear
+// amostra texels vizinhos na escala 512->960: onde o RT tem
+// preto ao lado da cena, a mistura puxa preto p/ dentro da
+// area desenhada. Experimento unico: FilterNearest forcado
+// no blit principal (direct + staging), sem flag.
+// HUD/blend/ordem/Z/atlas/ABA/captura intactos.
+// Gate janela: barrier_blit_count>0 em janela direct>=900
+// (blit rodou) + linha GS-RT50 blit=nearest.
+inline constexpr bool gpu_rt50_blit_nearest() { return true; }
+inline constexpr bool gpu_rt50_blit_window_ok(
+    uint64_t barrier_blit_win, uint64_t direct_win) {
+  return direct_win == 0 || barrier_blit_win > 0;
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

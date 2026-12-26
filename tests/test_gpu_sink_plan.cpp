@@ -3990,6 +3990,11 @@ int main() {
   CHECK(!gpu_rt49_z_fixed(false, true, 1));
   CHECK(gpu_rt49_z_window_ok(5));
   CHECK(!gpu_rt49_z_window_ok(0));  // nao exercitada
+  // rt50: blit principal nearest forcado (antes linear padrao)
+  CHECK(gpu_rt50_blit_nearest());
+  CHECK(gpu_rt50_blit_window_ok(30, 30));   // blit rodou na janela
+  CHECK(!gpu_rt50_blit_window_ok(0, 30));   // direct sem blit: nao rodou
+  CHECK(gpu_rt50_blit_window_ok(0, 0));     // sem direct: isenta
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado

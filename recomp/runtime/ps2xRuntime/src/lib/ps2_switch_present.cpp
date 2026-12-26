@@ -960,7 +960,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT49 barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT50 barrier_blit_cum=%llu mode=fragments blit=nearest",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -969,6 +969,10 @@ namespace ps2_switch_present
 
         uint32_t artifactBlitFilter()
         {
+            // rt50: nearest forcado no blit principal (antes
+            // linear por padrao, nearest so via flag opt-in).
+            if (ur::gs::gpu_rt50_blit_nearest())
+                return DkBlitFlag_FilterNearest;
             return g_artifactNearest ? DkBlitFlag_FilterNearest : DkBlitFlag_FilterLinear;
         }
 
