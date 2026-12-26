@@ -4029,6 +4029,16 @@ int main() {
   CHECK(gpu_rt54_residual_window_ok(5,10,30,2,2));
   CHECK(!gpu_rt54_residual_window_ok(0,10,30,2,2));
   CHECK(!gpu_rt54_residual_window_ok(5,10,30,1,2));
+  // rt55 tudo combinada
+  { bool sn=false; float v=gpu_rt55_uv_snap(10.0f,&sn);
+    CHECK(sn && v>10.0f && v<10.01f); }
+  { bool sn=true; float v=gpu_rt55_uv_snap(10.5f,&sn);
+    CHECK(!sn && v==10.5f); }
+  CHECK(gpu_rt55_date_refuse(1u<<14));
+  CHECK(!gpu_rt55_date_refuse(1u<<16));
+  CHECK(gpu_rt55_window_ok(5,100,0,0,5));
+  CHECK(!gpu_rt55_window_ok(0,100,0,0,5));
+  CHECK(!gpu_rt55_window_ok(5,100,2,1,5));
   CHECK(!gpu_rt53_all_window_ok(0,0,0,5,5,0,0,30,2,2));
   CHECK(!gpu_rt53_all_window_ok(10,3,2,5,5,0,0,30,2,2));
   CHECK(!gpu_rt53_all_window_ok(10,0,0,5,5,0,4,30,2,2));

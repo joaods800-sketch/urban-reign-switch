@@ -132,6 +132,12 @@ struct Deko3dSinkStats {
   uint64_t rt53_refresh_deferred = 0, rt53_interp_verts = 0;
   uint64_t rt53_order_cross = 0, rt53_order_flush = 0;
   uint64_t rt53_order_kept = 0;
+  // rt55: xform exato, uv snap seletivo, region+1, DATE
+  // recusado, subrect exato + gap bbox evitado (px).
+  uint64_t rt55_xform_segs = 0, rt55_uv_snapped = 0;
+  uint64_t rt55_uv_total = 0, rt55_region_expanded = 0;
+  uint64_t rt55_date_seen = 0, rt55_date_refused = 0;
+  uint64_t rt55_exact_subrects = 0, rt55_bbox_gap_px = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
   uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
   uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;

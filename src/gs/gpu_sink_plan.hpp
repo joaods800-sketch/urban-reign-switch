@@ -3262,6 +3262,30 @@ inline constexpr bool gpu_rt54_residual_window_ok(
   return depth > 0 && fill > 0 && uv > 0 &&
          order_flush >= order_cross;
 }
+// rt55 tudo combinada (base rt54 pisca melhorou, missao2 nao,
+// pacing med73/max114): pisca 1 xform x exato (sx=2/1024,
+// viewport 1024); 2 UV snap seletivo na fronteira inteira
+// (sem deslocar amostragem inteira); 3 region expandida 1px
+// dentro do scissor guest; 4 DATE recusado p/ replay CPU;
+// ms 1 subrect exato (uniao run_subs+1px, gap bbox fora de
+// valid/dirty = menos seed/readback/merge); missao2 diag
+// amostrado renomeado (aliasing provado no log rt54).
+inline constexpr float gpu_rt55_uv_snap(float v, bool* snapped) {
+  const float r = v >= 0.0f ? float(int(v + 0.5f)) : float(int(v - 0.5f));
+  const float dist = v > r ? v - r : r - v;
+  if (dist < 1.0f/64.0f) { if (snapped) *snapped = true; return r + 1.0f/512.0f; }
+  if (snapped) *snapped = false;
+  return v;
+}
+inline constexpr bool gpu_rt55_date_refuse(uint32_t test_reg) {
+  return ((test_reg >> 14) & 1u) != 0u;  // TEST.DATE
+}
+inline constexpr bool gpu_rt55_window_ok(
+    uint64_t xform, uint64_t uv_total, uint64_t date_seen,
+    uint64_t date_refused, uint64_t exact_subrects) {
+  return xform > 0 && uv_total > 0 && date_refused == date_seen &&
+         exact_subrects > 0;
+}
 inline constexpr bool gpu_rt53_atest_refuse(bool atest) {
   return atest;
 }

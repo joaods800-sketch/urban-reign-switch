@@ -3897,7 +3897,7 @@ void PS2Runtime::run()
                     "id1(st=%d inv=%u pc=0x%x ra=0x%x) run(thread=%d pc=0x%x ra=0x%x) "
                     "rt37aba(sets=%llu clears=%llu last_set(thread=%d pc=0x%x ra=0x%x) "
                     "last_clear(thread=%d pc=0x%x ra=0x%x)) "
-                    "rt40b(aba_age_s=%lld ac9_trans=%llu ab9_signed=%d "
+                    "rt55diag(aba_age_sampled_s=%lld ac9_trans_sampled=%llu ab9_signed=%d "
                     "submit_gif=%llu submit_dma=%llu handler_sig=%u handler_fin=%u "
                     "aba_sets=%llu aba_clears=%llu "
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
