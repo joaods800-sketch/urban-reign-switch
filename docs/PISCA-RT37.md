@@ -50,3 +50,15 @@ NRO 90947640 B sha256
 394134955dacc4e8a2944ccfa6acc96ff5af5c9535010f36d3e6035334887831
 NÃO entregue; revisão GPT pai. Correção NÃO declarada
 sem tela João mesma cena/clocks.
+
+Merge rt37 (pisca 5ad4f88 + quit 92bdcb5/89af297):
+labels rt37 coerentes, host sink_plan OK, golden
+D1195719, sync recomp OK/check, ps2_runtime TU
+-Wformat -Werror=format rc0, archive+relink libdeko3d
+nao-debug so build/switch, elf2nro --nacp rc0, strings
+GS-PRESENT/GS-LOGFULL rt37=1/1 rt37mat=2 QuitBegin/
+QuitEnd/flagB_clear presentes GS-PRESENT rt36=0, gates
+check_rt37/check_quit_rt37 reprovam log rt36 nomeado.
+NRO merge 90734648 B sha256
+5af34171ee5a62947867de966e1f5c3774e0fea19f85653e1b03c2142db84c3b
+NAO entregue; revisao GPT pai. Correcao NAO declarada.

@@ -3757,6 +3757,30 @@ void PS2Runtime::run()
             static auto rt32LastShort = presentStart;
             static uint32_t rt32ObsPc = 0u, rt32ObsRa = 0u;
             static int rt32ObsThread = -1;
+            // rt37 quit/missao2 observe: produtor ABA por transicao
+            // amostrada no present (leitura, NUNCA escrita). Registra
+            // ultimo set/clear observado com pc/ra do thread rodando.
+            static int rt37AbaPrev = -1;
+            static uint64_t rt37AbaSets = 0u, rt37AbaClears = 0u;
+            static uint32_t rt37SetPc = 0u, rt37SetRa = 0u;
+            static uint32_t rt37ClearPc = 0u, rt37ClearRa = 0u;
+            static int rt37SetThread = -1, rt37ClearThread = -1;
+            {
+                const uint8_t *rt37Rdram = m_memory.getRDRAM();
+                const int rt37Aba = rt37Rdram ? rt37Rdram[0x35A27Au] : -1;
+                if (rt37Aba >= 0 && rt37AbaPrev >= 0 && rt37Aba != rt37AbaPrev)
+                {
+                    const auto rt37Snap = eeScheduler().snapshot();
+                    uint32_t rt37Pc = 0u, rt37Ra = 0u;
+                    for (const auto &th : rt37Snap.threads)
+                        if (th.id == rt37Snap.runningThreadId) { rt37Pc = th.pc; rt37Ra = th.ra; }
+                    if (rt37AbaPrev == 0 && rt37Aba != 0)
+                    { ++rt37AbaSets; rt37SetPc = rt37Pc; rt37SetRa = rt37Ra; rt37SetThread = rt37Snap.runningThreadId; }
+                    if (rt37AbaPrev != 0 && rt37Aba == 0)
+                    { ++rt37AbaClears; rt37ClearPc = rt37Pc; rt37ClearRa = rt37Ra; rt37ClearThread = rt37Snap.runningThreadId; }
+                }
+                if (rt37Aba >= 0) rt37AbaPrev = rt37Aba;
+            }
             const auto rt32Now = PresentClock::now();
             const uint64_t rt32Gif = m_memory.gifCopyCount();
             const uint64_t rt32Dma = m_memory.dmaStartCount();
@@ -3793,6 +3817,7 @@ void PS2Runtime::run()
                     return v;
                 };
                 const unsigned ab9 = rdram ? rdram[0x35A279u] : 0u;
+                const unsigned flagB = rdram ? rdram[0x35A27Au] : 0u; // ABA: flag B real (handler GS 0x10bc38 seta); AB9 e byte vizinho, nao a flag
                 const int cri2e2c = static_cast<int>(guestU32(0x682E2Cu));
                 const auto snap = eeScheduler().snapshot();
                 int id1St = -1;
@@ -3817,7 +3842,7 @@ void PS2Runtime::run()
                 ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
                 ps2_stubs::audioHangDiag(audioDiag, sizeof(audioDiag));
                 const char *waitCandidate =
-                    ab9 != 0u ? "flagB_nonzero_gif_frozen"
+                    flagB == 0u ? "flagB_clear_no_producer_gif_frozen"
                     : cri2e2c != 0 ? "cri_stream_flag_gif_frozen"
                     : id1Inv != 0u ? "id1_invocation_gif_frozen"
                                    : "gif_frozen_unknown";
@@ -3826,17 +3851,19 @@ void PS2Runtime::run()
                     line, sizeof(line),
                     "hang-diag rt32-load: wait_candidate=%s gif=%llu dma=%llu gif_age_s=%lld "
                     "last_gif_obs(thread=%d pc=0x%x ra=0x%x) "
-                    "flags(AC8=%u AC9=%u AB9=%u ABA=%u ACA=%u) csr=0x%llx %s "
+                    "flags(AC8=%u AC9=%u AB9=%u ABA=%u ACA=%u) flagB=%u csr=0x%llx %s "
                     "cri(2dc8=0x%llx 2dd0=0x%llx 2d14=%d 2e2c=%d) "
-                    "id1(st=%d inv=%u pc=0x%x ra=0x%x) run(thread=%d pc=0x%x ra=0x%x) %s",
+                    "id1(st=%d inv=%u pc=0x%x ra=0x%x) run(thread=%d pc=0x%x ra=0x%x) "
+                    "rt37aba(sets=%llu clears=%llu last_set(thread=%d pc=0x%x ra=0x%x) "
+                    "last_clear(thread=%d pc=0x%x ra=0x%x)) %s",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
                     static_cast<long long>(rt32AgeS),
                     rt32ObsThread, rt32ObsPc, rt32ObsRa,
                     rdram ? rdram[0x35A288u] : 0u, rdram ? rdram[0x35A289u] : 0u,
-                    ab9, rdram ? rdram[0x35A27Au] : 0u,
-                    rdram ? rdram[0x35A28Au] : 0u,
+                    ab9, flagB,
+                    rdram ? rdram[0x35A28Au] : 0u, flagB,
                     static_cast<unsigned long long>(
                         m_memory.gs().csr.load(std::memory_order_acquire)),
                     gsDiag,
@@ -3846,7 +3873,11 @@ void PS2Runtime::run()
                         (static_cast<unsigned long long>(guestU32(0x682DD4u)) << 32),
                     static_cast<int>(guestU32(0x682D14u)), cri2e2c,
                     id1St, id1Inv, id1Pc, id1Ra,
-                    snap.runningThreadId, runPc, runRa, audioDiag);
+                    snap.runningThreadId, runPc, runRa,
+                    static_cast<unsigned long long>(rt37AbaSets),
+                    static_cast<unsigned long long>(rt37AbaClears),
+                    rt37SetThread, rt37SetPc, rt37SetRa,
+                    rt37ClearThread, rt37ClearPc, rt37ClearRa, audioDiag);
 #if defined(PLATFORM_SWITCH)
                 urban::log::write(urban::log::Category::Run, urban::log::Level::Info, line);
 #else
@@ -4216,7 +4247,9 @@ void PS2Runtime::run()
         }
     }
 
+    RUNTIME_LOG("[quit-rt37] QuitBegin requestStop");
     requestStop();
+    RUNTIME_LOG("[quit-rt37] JoinBegin gameThread");
 #if defined(PLATFORM_SWITCH)
     if (gameThreadHandle)
         pthread_join(gameThreadHandle, nullptr);
@@ -4226,6 +4259,7 @@ void PS2Runtime::run()
         gameThread.join();
     }
 #endif
+    RUNTIME_LOG("[quit-rt37] JoinEnd gameThread");
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {
@@ -4234,8 +4268,11 @@ void PS2Runtime::run()
     }
 #if defined(PLATFORM_SWITCH)
     // Fase 2 D3c (§8.90): ver o comentário no `~PS2Runtime()`.
+    RUNTIME_LOG("[quit-rt37] SwapchainShutdownBegin releaseRasterBackend");
     m_gs.releaseRasterBackend();
+    RUNTIME_LOG("[quit-rt37] SwapchainShutdown present::shutdown");
     ps2_switch_present::shutdown();
+    RUNTIME_LOG("[quit-rt37] SwapchainShutdownEnd");
 #else
     if (frameTex.id != 0)
         UnloadTexture(frameTex);
@@ -4244,5 +4281,6 @@ void PS2Runtime::run()
     GSSharedPresent::ShutdownHost();
     ps2_host_input::releaseMouse();
 
+    RUNTIME_LOG("[quit-rt37] QuitEnd");
     RUNTIME_LOG("[run] exiting loop");
 }
