@@ -1541,7 +1541,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt49 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt51 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1578,12 +1578,12 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt49snap_win=held%llu/live%llu rt49view=held%llu/live%llu "
-      "rt49blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt49blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt49order_win=cross%llu/flush%llu/kept%llu "
-      "rt49z_win=fixed%llu/test%llu/write%llu "
-      "rt49mat=%llu/fail%llu",
+      "rt51snap_win=held%llu/live%llu rt51view=held%llu/live%llu "
+      "rt51blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt51blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt51order_win=cross%llu/flush%llu/kept%llu "
+      "rt51z_win=fixed%llu/test%llu/write%llu "
+      "rt51mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,

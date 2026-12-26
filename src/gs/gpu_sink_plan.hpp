@@ -3197,6 +3197,24 @@ inline constexpr bool gpu_rt49_z_fixed(bool ztest, bool zwrite,
 inline constexpr bool gpu_rt49_z_window_ok(uint64_t fixed_win) {
   return fixed_win > 0;
 }
+// rt51 experimento formato pixel/alpha do frame, base rt49
+// (menu start 99% perfeito, cenario/HUD pisca preto; rt50
+// nearest regrediu o menu e foi descartada). Fato de codigo:
+// scanout CPU forca alpha FF, mas o RT GPU RGBA8 guarda o
+// alpha GS (seed FF, draw escreve src.a, blend alpha One/Zero)
+// e o blit direct copiava esse alpha p/ swapchain RGBA8 --
+// areas semeadas opacas alternando com areas desenhadas com
+// alpha GS menor podem escurecer/piscar no compositor.
+// Experimento unico: swapchain RGBX8_Unorm (X ignorado/opaco,
+// formato suportado na tabela de swapchain do deko3d); RT,
+// materialize/feedback e alpha GS internos intactos, filtro
+// linear da rt49 intacto. Gate: linha GS-RT51 swapchain=RGBX8
+// + barrier na janela direct.
+inline constexpr bool gpu_rt51_swapchain_rgbx() { return true; }
+inline constexpr bool gpu_rt51_alpha_window_ok(
+    uint64_t barrier_blit_win, uint64_t direct_win) {
+  return direct_win == 0 || barrier_blit_win > 0;
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

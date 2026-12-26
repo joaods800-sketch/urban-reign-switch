@@ -3990,6 +3990,11 @@ int main() {
   CHECK(!gpu_rt49_z_fixed(false, true, 1));
   CHECK(gpu_rt49_z_window_ok(5));
   CHECK(!gpu_rt49_z_window_ok(0));  // nao exercitada
+  // rt51: swapchain RGBX8 opaco, RT/alpha GS internos intactos
+  CHECK(gpu_rt51_swapchain_rgbx());
+  CHECK(gpu_rt51_alpha_window_ok(30, 30));
+  CHECK(!gpu_rt51_alpha_window_ok(0, 30));
+  CHECK(gpu_rt51_alpha_window_ok(0, 0));
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado

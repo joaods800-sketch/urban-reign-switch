@@ -960,7 +960,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT49 barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT51 barrier_blit_cum=%llu mode=fragments swapchain=RGBX8",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1172,7 +1172,11 @@ namespace ps2_switch_present
             dkImageLayoutMakerDefaults(&imageLayoutMaker, g_device);
             imageLayoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent |
                                      DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression;
-            imageLayoutMaker.format = DkImageFormat_RGBA8_Unorm;
+            // rt51: alpha GS do RT nao vai p/ o compositor;
+            // RGBX8 trata o 4o canal como X/opaco.
+            imageLayoutMaker.format = ur::gs::gpu_rt51_swapchain_rgbx()
+                                          ? DkImageFormat_RGBX8_Unorm
+                                          : DkImageFormat_RGBA8_Unorm;
             imageLayoutMaker.dimensions[0] = kScreenWidth;
             imageLayoutMaker.dimensions[1] = kScreenHeight;
             DkImageLayout framebufferLayout;
@@ -1211,6 +1215,8 @@ namespace ps2_switch_present
                 shutdownDeko3d();
                 return false;
             }
+            urban::log::write(urban::log::Category::Gs, urban::log::Level::Info,
+                              "GS-RT51 swapchain=RGBX8 alpha=opaque");
 
             // Staging buffer: CPU writes the frame, GPU reads it. Tightly
             // packed (rowLength 0 in the copy), CpuUncached so the GPU sees
