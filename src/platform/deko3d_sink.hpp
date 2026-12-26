@@ -123,6 +123,8 @@ struct Deko3dSinkStats {
   // rt49: segs zwrite sem ztest com ZTST residual corrigidos
   // p/ ALWAYS; test/write = segs com teste real / escrita Z.
   uint64_t rt49_z_fixed = 0, rt49_z_test = 0, rt49_z_write = 0;
+  // rt52: segs GEQUAL real e segs com depth bias aplicado
+  uint64_t rt52_z_gequal = 0, rt52_z_bias = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
   uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
   uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;

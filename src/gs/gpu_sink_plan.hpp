@@ -3197,6 +3197,29 @@ inline constexpr bool gpu_rt49_z_fixed(bool ztest, bool zwrite,
 inline constexpr bool gpu_rt49_z_window_ok(uint64_t fixed_win) {
   return fixed_win > 0;
 }
+// rt52 mapa novo, base rt49 (menu start 99%, cenario/HUD
+// pisca preto; rt50 nearest e rt51 alpha frame mortos).
+// Causa nova: igualdade/precisao do depth test REAL. Survey
+// antigo: ZTST so ALWAYS/GEQUAL (GREATER=0). CPU interpola Z
+// inteiro afim e GEQUAL passa no igual; GPU interpola z01
+// float no rasterizador -- superficie coplanar/redesenhada
+// pode cair 1 ulp abaixo do Z guardado e GEQUAL rejeita =
+// buraco preto intermitente onde a cena/HUD redesenha.
+// Experimento unico: depth bias constante positivo (maior =
+// mais perto no GS) so em seg com ztest GEQUAL real; ALWAYS/
+// zwrite-sem-teste intactos. HUD cap128/blend replay/flush
+// ordenado/Z efetivo rt49/atlas/ABA/captura intactos.
+// Gate janela: bias_win>0 e bias_win>=gequal_win (mecanismo
+// rodou em todo seg GEQUAL da janela).
+inline constexpr bool gpu_rt52_depth_bias(bool ztest,
+                                          uint32_t zfunc) {
+  return ztest && zfunc == 2u;  // 2 GEQUAL real
+}
+inline constexpr float gpu_rt52_bias_constant = 32.0f;
+inline constexpr bool gpu_rt52_bias_window_ok(
+    uint64_t gequal_win, uint64_t bias_win) {
+  return gequal_win > 0 && bias_win >= gequal_win;
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

@@ -3990,6 +3990,14 @@ int main() {
   CHECK(!gpu_rt49_z_fixed(false, true, 1));
   CHECK(gpu_rt49_z_window_ok(5));
   CHECK(!gpu_rt49_z_window_ok(0));  // nao exercitada
+  // rt52: bias so em GEQUAL real; ALWAYS/GREATER/sem teste fora
+  CHECK(gpu_rt52_depth_bias(true, 2));
+  CHECK(!gpu_rt52_depth_bias(true, 1));
+  CHECK(!gpu_rt52_depth_bias(true, 3));
+  CHECK(!gpu_rt52_depth_bias(false, 2));
+  CHECK(gpu_rt52_bias_window_ok(10, 10));
+  CHECK(!gpu_rt52_bias_window_ok(10, 9));
+  CHECK(!gpu_rt52_bias_window_ok(0, 0));
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado
