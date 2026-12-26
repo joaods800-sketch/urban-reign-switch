@@ -1497,10 +1497,10 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
       // interpolacao float/nearest na borda do crop amostravam
       // fora do slot do atlas (vizinho = lixo). Footprint e
       // hash incluem a margem via crop.
-      ux0 = std::max(0, std::min(tw, ux0 - 1));
-      uy0 = std::max(0, std::min(th, uy0 - 1));
-      ux1 = std::max(ux0, std::min(tw, ux1 + 1));
-      uy1 = std::max(uy0, std::min(th, uy1 + 1));
+      ux0 = std::max(0, std::min(tw, ux0 - 4));  // rt54 crop margem
+      uy0 = std::max(0, std::min(th, uy0 - 4));
+      ux1 = std::max(ux0, std::min(tw, ux1 + 4));
+      uy1 = std::max(uy0, std::min(th, uy1 + 4));
       if (ux1 > ux0 && uy1 > uy0 &&
           int64_t(ux1 - ux0) * (uy1 - uy0) * 4 <
               int64_t(tw) * th * 3) {
@@ -2347,7 +2347,7 @@ struct GpuHeldFrameGate {
   // rt28: 3->6 (stale 1-13/janela no 390v em rajada de
   // desenho; ver gpu_held_stale_reason). Idade contada,
   // snapshot novo e a unica renovacao.
-  static constexpr uint64_t kMaxAgePresents = 6;
+  static constexpr uint64_t kMaxAgePresents = 12;  // rt54 resíduo liveexp
   // rt31 pisca (log z5ml rt30: stale nosnap 9-13/30 nas
   // janelas pesadas de transicao, prepare_fail 6-8 nelas):
   // UM present nao-direct (fallback/gated/prepare_fail)
@@ -3239,8 +3239,29 @@ inline constexpr bool gpu_rt52_bias_window_ok(
 // 8 feedback/textoobig ordem: TODA recusa cruzando dirty
 //   faz flush ordenado completo antes do replay CPU
 //   (rt48 era so BlendReal; cross=0 no log rt52).
-inline constexpr float gpu_rt53_fill_expand_px = 1.0f/64.0f;
-inline constexpr float gpu_rt53_uv_epsilon = 1.0f/512.0f;
+inline constexpr float gpu_rt53_fill_expand_px = 1.0f/16.0f;  // rt54 forte
+inline constexpr float gpu_rt53_uv_epsilon = 1.0f/128.0f;    // rt54 forte
+// rt54 resíduo combinado (base rt53 melhorou, nao resolveu):
+// 1 depth bias forte+slope GEQUAL/GREATER; 2 fill 1/16 toda
+// prim incl sprite; 3 UV 1/128; 4 held idade 12 (liveexp/
+// snapblack parcial); 5 ordem total com dirty residente;
+// 6 crop textura margem 4; 7 seed subrect margem 1px.
+inline constexpr bool gpu_rt54_depth_bias(bool ztest, uint32_t zfunc) {
+  return ztest && zfunc >= 2u;
+}
+inline constexpr float gpu_rt54_bias_constant = 128.0f;
+inline constexpr float gpu_rt54_bias_slope = 1.0f;
+inline constexpr int gpu_rt54_crop_margin = 4;
+inline GpuRect gpu_rt54_expand_rect(GpuRect r, int w, int h) {
+  return GpuRect{std::max(0, r.x0 - 1), std::max(0, r.y0 - 1),
+                 std::min(w, r.x1 + 1), std::min(h, r.y1 + 1)};
+}
+inline constexpr bool gpu_rt54_residual_window_ok(
+    uint64_t depth, uint64_t fill, uint64_t uv,
+    uint64_t order_flush, uint64_t order_cross) {
+  return depth > 0 && fill > 0 && uv > 0 &&
+         order_flush >= order_cross;
+}
 inline constexpr bool gpu_rt53_atest_refuse(bool atest) {
   return atest;
 }

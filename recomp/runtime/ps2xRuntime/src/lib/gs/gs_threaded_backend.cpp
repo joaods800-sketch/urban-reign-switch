@@ -1139,7 +1139,7 @@ void GSThreadedBackend::WatchdogLoop()
     uint64_t contentionSuppressed = 0;
     while (!m_watchdogStop.load(std::memory_order_relaxed))
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));  // rt54 tick 1s missao2/ms
         const auto now = Clock::now();
         const uint64_t tickGapMs = msSince(lastTick, now);
         lastTick = now;
@@ -1283,7 +1283,7 @@ void GSThreadedBackend::WatchdogLoop()
         // do caminho quente (thread watchdog).
         {
             static uint64_t stageTick = 0;
-            if ((++stageTick % 4u) == 0u)
+            if ((++stageTick % 5u) == 0u  /* rt54 stage 5s */)
             {
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
                 char sbuf[384];

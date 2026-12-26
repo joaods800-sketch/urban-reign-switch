@@ -1563,7 +1563,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt53 id=rt53-all-causes-2-8 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt54 id=rt54-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1600,14 +1600,15 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt53snap_win=held%llu/live%llu rt53view=held%llu/live%llu "
-      "rt53blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt53blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt53order_win=cross%llu/flush%llu/kept%llu "
-      "rt53z_win=fixed%llu/test%llu/write%llu "
-      "rt53bias_win=gequal%llu/bias%llu "
+      "rt54snap_win=held%llu/live%llu rt54view=held%llu/live%llu "
+      "rt54blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt54blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt54order_win=cross%llu/flush%llu/kept%llu "
+      "rt54z_win=fixed%llu/test%llu/write%llu "
+      "rt54bias_win=gequal%llu/bias%llu "
       "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
-      "rt53mat=%llu/fail%llu",
+      "rt54res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldage12/crop4 "
+      "rt54mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1812,6 +1813,11 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt53_ord_cross, pr.rt53_ord_cross),
       (unsigned long long)d(cur.rt53_ord_flush, pr.rt53_ord_flush),
       (unsigned long long)d(cur.rt53_ord_kept, pr.rt53_ord_kept),
+      (unsigned long long)d(cur.rt52_bias, pr.rt52_bias),
+      (unsigned long long)d(cur.rt53_fill, pr.rt53_fill),
+      (unsigned long long)d(cur.rt53_interp, pr.rt53_interp),
+      (unsigned long long)d(cur.rt53_ord_flush, pr.rt53_ord_flush),
+      (unsigned long long)d(cur.rt53_ord_cross, pr.rt53_ord_cross),
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
@@ -2653,10 +2659,10 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       const auto& tri = plan.tris[i];
       const float cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
       const float cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
-      if (!plan.sprite_quads) ++stats.rt53_fill_tris;
+      ++stats.rt53_fill_tris;  // rt54 toda prim
       for (const auto& v : tri) {
         float vx = v.x, vy = v.y;
-        if (!plan.sprite_quads) {  // rt53 causa2 fill-rule
+        {  // rt54 fill toda prim
           const float dx = v.x - cx, dy = v.y - cy;
           const float len = std::sqrt(dx * dx + dy * dy);
           if (len > 0.0f) {
@@ -2696,16 +2702,15 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       } else if (afail == 2) seg.color_mask = 0;      // ZbOnly
     }
     seg.zfunc = gs::gpu_rt49_z_effective_func(g.ztest, g.zfunc);
-    seg.depth_bias = gs::gpu_rt52_depth_bias(g.ztest, g.zfunc);
+    seg.depth_bias = gs::gpu_rt54_depth_bias(g.ztest, g.zfunc);
     if (pass == 0) {
       if (gs::gpu_rt49_z_fixed(g.ztest, g.zwrite, g.zfunc))
         ++stats.rt49_z_fixed;
       if (g.ztest && g.zfunc != 1u) ++stats.rt49_z_test;
       if (g.zwrite) ++stats.rt49_z_write;
-      if (gs::gpu_rt52_depth_bias(g.ztest, g.zfunc)) {
-        ++stats.rt52_z_gequal;
-        ++stats.rt52_z_bias;
-      }
+      if (g.ztest && g.zfunc == 2u) ++stats.rt52_z_gequal;
+      if (gs::gpu_rt54_depth_bias(g.ztest, g.zfunc))
+        ++stats.rt52_z_bias;  // rt54 GEQUAL+GREATER
     }
     // rt11: ztest!=ALWAYS rejeita pixel: cor tem que semear
     // mesmo sprite/full-cover, senao merge devolve lixo do RT.
@@ -2724,7 +2729,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       ++stats.rt21b_seed_run;
     // rt53 causa5 seed/merge: bbox inteiro semeado/mesclado,
     // sem gap de subrect marcado valido.
-    seg.subrects = {run_region};
+    seg.subrects = {gs::gpu_rt54_expand_rect(run_region, fb_w, kGpuRtMaxH)};  // rt54 seed margem
     seg.seed_color = true;
     seg.seed_depth = seg.use_z || g.zwrite;
     if (pass == 0) ++stats.rt53_seed_full;
@@ -3228,8 +3233,8 @@ bool Deko3dSink::Impl::flush_aggregate() {
           s.depth_bias ? DkPolygonFlag_All : 0;
       dkCmdBufBindRasterizerState(cb, &raster);
       if (s.depth_bias)
-        dkCmdBufSetDepthBias(cb, gs::gpu_rt52_bias_constant,
-                             0.0f, 0.0f);
+        dkCmdBufSetDepthBias(cb, gs::gpu_rt54_bias_constant,
+                             0.0f, gs::gpu_rt54_bias_slope);
       raster_bias_on = s.depth_bias;
     }
     const DkShader* shaders[] = {&vsh, s.dual ? &fsh : &fsh_single};
@@ -3969,7 +3974,7 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
         rt48_cross = rt48_cross ||
                      im.epoch_dirty_overlaps(i, ranges);
     }
-    if (rt48_cross) {
+    if (rt48_cross) {  // rt54: ordem total revertida (ms)
       ++im.stats.rt53_order_cross;
       if (r == gs::GpuSinkRefusal::BlendReal)
         ++im.stats.rt48_order_cross;

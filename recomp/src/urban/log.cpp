@@ -109,12 +109,18 @@ namespace urban::log
             std::fprintf(g_switchLogFile, "[%9.4f][%.*s]%s %.*s\n", seconds,
                          static_cast<int>(name(category).size()), name(category).data(), prefix,
                          static_cast<int>(message.size()), message.data());
-            std::fflush(g_switchLogFile);
-            // rt28: fflush nao sobrevive a morte instantanea
-            // (cache do SD); evento critico fsync. Info segue
-            // so fflush (caminho quente nao paga fsync).
-            if (level <= Level::Warn)
-                ::fsync(::fileno(g_switchLogFile));
+            // rt54 missao2/ms: Info bufferizado (flush 250ms),
+            // Warn/Error imediato+fsync. Log completo mantido;
+            // risco declarado: morte instantanea perde <250ms
+            // de Info (crash line segue fsync).
+            static double lastFlush = 0;
+            if (level <= Level::Warn || seconds - lastFlush >= 0.25)
+            {
+                std::fflush(g_switchLogFile);
+                lastFlush = seconds;
+                if (level <= Level::Warn)
+                    ::fsync(::fileno(g_switchLogFile));
+            }
         }
 #endif
     }
@@ -198,7 +204,7 @@ namespace urban::log
                     break;
                 written += static_cast<size_t>(n);
             }
-            ::fsync(fd);
+            /* rt54 stage sem fsync (missao2/ms) */
         }
         ::close(fd);
     }

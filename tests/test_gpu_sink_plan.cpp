@@ -2832,7 +2832,8 @@ static void test_rt23_pure() {
     g.note_snapshot(10, 0, 10, 0, 640, 448);
     CHECK(g.decide(true, 11, 0, 10, 0, 640, 448) == Mode::Held);
     CHECK(g.decide(true, 16, 0, 10, 0, 640, 448) == Mode::Held);
-    CHECK(g.decide(true, 17, 0, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 22, 0, 10, 0, 640, 448) == Mode::Held);
+    CHECK(g.decide(true, 23, 0, 10, 0, 640, 448) == Mode::Live);
     CHECK(g.decide(true, 11, 140, 10, 0, 640, 448) == Mode::Live);
     CHECK(g.decide(true, 11, 0, 10, 10, 640, 448) == Mode::Live);
     // rt23b bloqueio GPT: fbw diferente nao reusa held.
@@ -2895,7 +2896,7 @@ static void test_rt31_pure() {
     CHECK(g.note_nondirect());
     CHECK(g.decide(true, 112, 0, 10, 0, 640, 448) == Mode::Held);
     // Idade teto continua mesmo com graca sobrando.
-    CHECK(g.decide(true, 117, 0, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 123, 0, 10, 0, 640, 448) == Mode::Live);
     // Chave diferente continua Live.
     CHECK(g.decide(true, 112, 140, 10, 0, 640, 448) ==
           Mode::Live);
@@ -2956,8 +2957,8 @@ static void test_rt32_pure() {
   using Mode = GpuDirectPresentMode;
   GpuHeldFrameGate g;
   g.note_snapshot(100, 0, 10, 0, 640, 448);
-  CHECK(g.decide(true, 106, 0, 10, 0, 640, 448) == Mode::Held);
-  CHECK(g.decide(true, 107, 0, 10, 0, 640, 448) == Mode::Live);
+  CHECK(g.decide(true, 112, 0, 10, 0, 640, 448) == Mode::Held);
+  CHECK(g.decide(true, 113, 0, 10, 0, 640, 448) == Mode::Live);
   std::printf("rt32_pure: snapblack held teto6/chave/"
               "idade-nao-renova OK\n");
 }
@@ -2997,7 +2998,7 @@ static void test_rt24_pure() {
     CHECK(g.decide(true, 101, 0, 8, 0, 640, 448) ==
           GpuDirectPresentMode::Live);
     // Idade estoura: Live, nunca congela HUD/cena.
-    CHECK(g.decide(true, 107, 0, 10, 0, 640, 448) ==
+    CHECK(g.decide(true, 113, 0, 10, 0, 640, 448) ==
           GpuDirectPresentMode::Live);
   }
   // Acquire: so com fila viva e fence do ultimo present done.
@@ -3546,7 +3547,7 @@ static void test_rt28_pure() {
         GpuHeldStaleReason::None);
   CHECK(gpu_held_stale_reason(true, true, 16, 9, 6) ==
         GpuHeldStaleReason::Expired);
-  CHECK(GpuHeldFrameGate::kMaxAgePresents == 6);
+  CHECK(GpuHeldFrameGate::kMaxAgePresents == 12);  // rt54
   // Clip worth: economia grande clipa, pequena merge full.
   CHECK(gpu_mat_clip_worth(10000, 60000));
   CHECK(!gpu_mat_clip_worth(40000, 60000));
@@ -4015,6 +4016,19 @@ int main() {
         {GpuRect{0,0,10,10}, GpuRect{50,50,60,60}}, &m);
     CHECK(c.size() == 2 && m == 0); }
   CHECK(gpu_rt53_all_window_ok(10,0,0,5,5,0,0,30,2,2));
+  // rt54 resíduo combinado
+  CHECK(gpu_rt54_depth_bias(true, 2));
+  CHECK(gpu_rt54_depth_bias(true, 3));
+  CHECK(!gpu_rt54_depth_bias(true, 1));
+  CHECK(!gpu_rt54_depth_bias(false, 2));
+  CHECK(gpu_rt54_bias_constant > gpu_rt52_bias_constant);
+  CHECK(gpu_rt54_bias_slope > 0.0f);
+  CHECK(gpu_rt54_crop_margin == 4);
+  { GpuRect e = gpu_rt54_expand_rect(GpuRect{0,0,10,10}, 640, 448);
+    CHECK(e.x0 == 0 && e.y0 == 0 && e.x1 == 11 && e.y1 == 11); }
+  CHECK(gpu_rt54_residual_window_ok(5,10,30,2,2));
+  CHECK(!gpu_rt54_residual_window_ok(0,10,30,2,2));
+  CHECK(!gpu_rt54_residual_window_ok(5,10,30,1,2));
   CHECK(!gpu_rt53_all_window_ok(0,0,0,5,5,0,0,30,2,2));
   CHECK(!gpu_rt53_all_window_ok(10,3,2,5,5,0,0,30,2,2));
   CHECK(!gpu_rt53_all_window_ok(10,0,0,5,5,0,4,30,2,2));
