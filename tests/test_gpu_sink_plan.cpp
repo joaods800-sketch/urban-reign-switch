@@ -3846,6 +3846,19 @@ int main() {
   test_rt14_pure();
   test_rt15_pure();
   test_rt16_pure();
+  {  // rt34 shelf pre-rt17: evict reusa origem da vitima
+    GpuTexAtlas at; at.set_dims(2048, 2048); at.shelf_mode = true;
+    CHECK(at.shelf_mode);
+    auto* a = at.alloc(1, 512, 512); CHECK(a && a->x == 0 && a->y == 0);
+    CHECK(at.alloc(2, 512, 512) != nullptr);
+    CHECK(at.alloc(3, 1024, 512) != nullptr);
+    CHECK(at.alloc(4, 2048, 1536) != nullptr);
+    at.clock += 1000;  // vitima fria (veto quente rt29)
+    auto* e = at.alloc_evict(5, 256, 256, {2, 3, 4});
+    CHECK(e && e->x == 0 && e->y == 0);  // origem da vitima LRU
+    CHECK(at.find(1) == nullptr && at.find(5) != nullptr);
+    std::printf("rt34 shelf OK\n");
+  }
   test_rt17_pure();
   test_rt18_pure();
   test_rt19_pure();

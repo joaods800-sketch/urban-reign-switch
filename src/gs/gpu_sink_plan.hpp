@@ -1658,6 +1658,15 @@ struct GpuTexAtlasT {
   // shelf) evictando vivo com free=0. Invariante em uso normal:
   // live_px + free_px == kW*kH (unrepresented == 0).
   int shelf_x = 0, shelf_y = 0, shelf_h = 0;
+  // rt34 experimento isolado (Joao rt33 sink OFF: pisca
+  // SUMIU, causa no caminho GPU/apresentacao; bisect rt17
+  // guillotine). GPU LIGADA, alocador shelf/free-slot
+  // pre-rt17: alloc em shelf + free-slot best-area com
+  // split teto32, evict reusa slot da vitima NA ORIGEM
+  // (sem liberar/coalescer/realocar best-fit). Veto quente
+  // rt29 e telemetria mantidos (protecao, nao alocacao).
+  // held/HUD/grace intocados. Correcao NAO declarada.
+  bool shelf_mode = false;  // sink liga no bringup (rt34)
   uint64_t clock = 0;
   uint64_t evictions = 0;
   uint64_t splits = 0;
@@ -1788,8 +1797,50 @@ struct GpuTexAtlasT {
                          r.y1 - r.y0, 0, false});
     slots.swap(out);
   }
+  void split_rest_shelf(Slot& sl, int w, int h) {
+    const size_t idx = size_t(&sl - slots.data());
+    const int rx = sl.x + w, rw = sl.w - w;
+    const int by = sl.y + h, bh = sl.h - h;
+    const int ox = sl.x, oy = sl.y, ow = sl.w;
+    if (rw >= 32 && h >= 32) {
+      slots.push_back(Slot{0, rx, oy, rw, h, 0, false});
+      ++splits;
+    }
+    if (bh >= 32 && ow >= 32) {
+      slots.push_back(Slot{0, ox, by, ow, bh, 0, false});
+      ++splits;
+    }
+    slots[idx].w = w; slots[idx].h = h;
+  }
+  Slot* alloc_shelf(uint64_t key, int w, int h) {
+    size_t best = slots.size();
+    for (size_t i = 0; i < slots.size(); ++i) {
+      const Slot& sl = slots[i];
+      if (sl.key != 0 || sl.w < w || sl.h < h) continue;
+      if (best == slots.size() ||
+          int64_t(sl.w) * sl.h <
+              int64_t(slots[best].w) * slots[best].h)
+        best = i;
+    }
+    if (best != slots.size()) {
+      split_rest_shelf(slots[best], w, h);
+      Slot& sl = slots[best];
+      sl.key = key; sl.uploaded = false;
+      sl.last_use = ++clock; ++alloc_ok;
+      return &sl;
+    }
+    int x = shelf_x, y = shelf_y, sh = shelf_h;
+    if (x + w > w_) { y += sh; x = 0; sh = 0; }
+    if (y + h > h_) return nullptr;
+    slots.push_back(Slot{key, x, y, w, h, ++clock, false});
+    shelf_x = x + w; shelf_y = y;
+    shelf_h = std::max(sh, h);
+    ++alloc_ok;
+    return &slots.back();
+  }
   Slot* alloc(uint64_t key, int w, int h) {
     if (w <= 0 || h <= 0 || w > w_ || h > h_) return nullptr;
+    if (shelf_mode) return alloc_shelf(key, w, h);
     if (slots.empty())
       slots.push_back(Slot{0, 0, 0, w_, h_, 0, false});
     // Best-fit: menor desperdicio; desempate encaixe exato de
@@ -1845,8 +1896,17 @@ struct GpuTexAtlasT {
       return nullptr;
     }
     note_victim(*best);
-    best->key = 0; best->uploaded = false;
     ++evictions;
+    if (shelf_mode) {
+      // pre-rt17: reusa a origem da vitima, split teto32.
+      const size_t idx = size_t(best - slots.data());
+      split_rest_shelf(slots[idx], w, h);
+      Slot& sl = slots[idx];
+      sl.key = key; sl.uploaded = false;
+      sl.last_use = ++clock; ++alloc_ok;
+      return &sl;
+    }
+    best->key = 0; best->uploaded = false;
     coalesce_free();
     return alloc(key, w, h);
   }
