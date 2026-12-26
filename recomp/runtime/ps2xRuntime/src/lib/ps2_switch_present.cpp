@@ -292,7 +292,7 @@ namespace ps2_switch_present
             const uint32_t newRate10 = g_newFrameRate10.load(std::memory_order_relaxed);
             if (!pollOverlayToggle() || (rate10 == 0u && newRate10 == 0u) || frame == nullptr)
                 return;
-            char text[24];
+            char text[32]; // rt40b: -Wformat limpo (truncation pre-existente)
             std::snprintf(text, sizeof(text), "V%u.%u N%u.%u", rate10 / 10u, rate10 % 10u,
                           newRate10 / 10u, newRate10 % 10u);
             const uint32_t needW = 8u + static_cast<uint32_t>(std::strlen(text)) * 12u;
@@ -950,7 +950,7 @@ namespace ps2_switch_present
             {
                 char b38[128];
                 std::snprintf(b38, sizeof(b38),
-                              "GS-RT40 barrier_blit count=%llu",
+                              "GS-RT40B barrier_blit count=%llu",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b38);

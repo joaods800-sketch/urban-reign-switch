@@ -45,6 +45,8 @@
 void ps2xSetLocalToHostGs(GS *gs); // ps2_memory.cpp: VIF1 FIFO image downloads
 void ps2xRequestVu1Trace(uint32_t fields); // vu/ps2_vu1_core.cpp: F8 debug capture
 void ps2xGsHangDiag(char *out, size_t outSize);    // ps2_memory.cpp
+uint32_t ps2xGsSignalSerial() noexcept;            // ps2_memory.cpp rt40b
+uint32_t ps2xGsFinishSerial() noexcept;            // ps2_memory.cpp rt40b
 void ps2xHangDiagIo(const PS2Memory &mem, char *out, size_t outSize); // ps2_memory.cpp
 void ps2xGsStallDiag(char *out, size_t outSize);   // gs/gs_frontend.cpp
 void ps2xSifDmaHangDiag(char *out, size_t outSize); // Kernel/Stubs/SIF.cpp
@@ -3827,7 +3829,7 @@ void PS2Runtime::run()
                 const uint8_t *rdram = m_memory.getRDRAM();
                 auto guestU32 = [rdram](uint32_t addr) {
                     uint32_t v = 0;
-                    if (rdram)
+                    if (rdram && addr <= PS2_RAM_SIZE - sizeof(v))
                         std::memcpy(&v, rdram + addr, sizeof(v));
                     return v;
                 };
@@ -3881,7 +3883,8 @@ void PS2Runtime::run()
                         rt32Now - rt40AbaLastTrans).count());
                 auto guestU16 = [rdram](uint32_t addr) {
                     uint16_t v = 0;
-                    if (rdram) std::memcpy(&v, rdram + addr, sizeof(v));
+                    if (rdram && addr <= PS2_RAM_SIZE - sizeof(v))
+                        std::memcpy(&v, rdram + addr, sizeof(v));
                     return v;
                 };
                 char line[4096];
@@ -3894,7 +3897,9 @@ void PS2Runtime::run()
                     "id1(st=%d inv=%u pc=0x%x ra=0x%x) run(thread=%d pc=0x%x ra=0x%x) "
                     "rt37aba(sets=%llu clears=%llu last_set(thread=%d pc=0x%x ra=0x%x) "
                     "last_clear(thread=%d pc=0x%x ra=0x%x)) "
-                    "rt40(aba_age_s=%lld ac9_trans=%llu ab9_signed=%d "
+                    "rt40b(aba_age_s=%lld ac9_trans=%llu ab9_signed=%d "
+                    "submit_gif=%llu submit_dma=%llu handler_sig=%u handler_fin=%u "
+                    "aba_sets=%llu aba_clears=%llu "
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
                     "threads[%s]) %s",
                     waitCandidate,
@@ -3922,6 +3927,11 @@ void PS2Runtime::run()
                     rt40AbaAgeS,
                     static_cast<unsigned long long>(rt40Ac9Trans),
                     static_cast<int>(static_cast<int8_t>(ab9)),
+                    static_cast<unsigned long long>(rt32Gif),
+                    static_cast<unsigned long long>(rt32Dma),
+                    ps2xGsSignalSerial(), ps2xGsFinishSerial(),
+                    static_cast<unsigned long long>(rt37AbaSets),
+                    static_cast<unsigned long long>(rt37AbaClears),
                     guestU16(0x930F6Au), guestU32(0x930F74u),
                     guestU16(0x930F7Cu),
                     rdram ? rdram[0x930F7Eu] : 0u,
@@ -4007,7 +4017,7 @@ void PS2Runtime::run()
                     const uint8_t *rdram = m_memory.getRDRAM();
                     auto guestU32 = [rdram](uint32_t addr) {
                         uint32_t v = 0;
-                        if (rdram)
+                        if (rdram && addr <= PS2_RAM_SIZE - sizeof(v))
                             std::memcpy(&v, rdram + addr, sizeof(v));
                         return v;
                     };
