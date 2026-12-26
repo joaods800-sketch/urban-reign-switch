@@ -344,19 +344,19 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
                                        "worker thread exception rt32");
                                }
                            });
-    // rt27b watchdog independente (crash silencioso w1g6: EE
-    // girando sem publish nunca avaliava o watchdog rt24b).
-    m_watchdog = std::thread([this]
-                             {
-                                 try { WatchdogLoop(); }
-                                 catch (...)
-                                 {
+    // rt52m experimento missao2/quit (bisect 23/12): a build
+    // a23a3f6e que carregou a missao 2 nao tinha thread watchdog
+    // (rt27b, 25/12) nem stage fsync 1s (rt28) nem try_lock na
+    // fila a cada 250ms; log rt33 mostra queue_lock_contention
+    // ~250ms repetido. Desligar SO esta thread sobre a base rt49
+    // (pisca intacto) testa se ela muda o timing da transicao
+    // onde o guest para de submeter GIF (ABA=0 sem produtor).
+    // Cobertura de crash silencioso perdida NOMEADA: experimento
+    // diagnostico, nao promover sem tela do Joao.
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
-                                     urban::log::appendCrashLine(
-                                         "GS-WATCHDOG rt32 watchdog_thread_exception: cobertura perdida nomeada");
+    urban::log::write(urban::log::Category::Gs, urban::log::Level::Info,
+                      "GS-RT52M watchdog_thread=off experimento missao2 bisect 23/12");
 #endif
-                                 }
-                             });
 }
 
 GSThreadedBackend::~GSThreadedBackend()
