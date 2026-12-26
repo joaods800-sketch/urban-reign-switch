@@ -15,3 +15,9 @@ drawn_win=0, cumulativo drawn=0, labels rt47b.
 Artefato menor/sumido = blend GPU participava; igual/
 pior = alpha morto, foco Z/formato/escala. Correcao
 NAO declarada; tela do Joao decide.
+Rebuild limpo completo (vtable nova): sync OK, 90 TUs
+(74 archive + 16 main) -Wformat -Werror=format rc0,
+archive fresco 74, relink libdeko3d nao-debug, elf2nro
+rc0, strings rt47b/rt47bblend_win presentes. Hash mudou:
+b7d1e487 (parcial 5 TUs) -> 38be54a88a96280ac931791612efa572d40f3a544782491c94003470a53f2228,
+90951736 B. NAO entregue; revisao pai/GPT decide.
