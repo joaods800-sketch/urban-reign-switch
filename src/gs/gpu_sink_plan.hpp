@@ -3282,6 +3282,20 @@ inline constexpr bool gpu_snapblack_show_held(
   return held_valid && key_match && streak >= 0 &&
          streak < kGpuSnapblackHeldMaxStreak;
 }
+// rt36 pisca (Joao: rt33 GPU off sumiu, rt34 GPU shelf
+// voltou, rt35 GPU desenha direct off melhorou menor
+// quantidade): interacao apresentacao direct x desenho/
+// materialize. SnapshotLive copiava o frame completo p/
+// held mas exibia o RT VIVO (seed/parcial/preto possivel);
+// held exibido so no desenho/snapblack = alternancia
+// live/held. Correcao isolada: snapshot aceito exibe a
+// imagem HELD copiada (fence ja confirmada), nunca o RT
+// vivo nesse present. GPU+direct mantidos, HUD/atlas
+// intocados. Sem held valido/mesma chave = Live contado.
+inline constexpr bool gpu_snapshot_show_held(
+    bool snapshot_accepted, bool held_valid, bool key_match) {
+  return snapshot_accepted && held_valid && key_match;
+}
 // Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
 // dims divergentes = kill contado/fallback, nunca copy fora
 // do slot/atlas (GPU fault sem nome no log).

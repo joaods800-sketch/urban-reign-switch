@@ -3870,6 +3870,11 @@ int main() {
   test_rt23_pure();
   test_rt31_pure();
   test_rt32_pure();
+  // rt36: snapshot aceito+held mesma chave exibe held.
+  CHECK(gpu_snapshot_show_held(true, true, true));
+  CHECK(!gpu_snapshot_show_held(false, true, true));
+  CHECK(!gpu_snapshot_show_held(true, false, true));
+  CHECK(!gpu_snapshot_show_held(true, true, false));
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();
