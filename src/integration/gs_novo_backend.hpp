@@ -376,7 +376,7 @@ class GsNovoBackend final : public GSRasterBackend {
                 fbp == rt43_snap_disp_)) {
           pmode23 = GpuDirectPresentMode::SnapshotLive;
           rt43_recapture_this = true;
-          ++rt43_recaptures_;
+          ++rt43_recap_attempt_;
         } else if (drawing_phase &&
                    pmode23 == GpuDirectPresentMode::Live) {
           ++rt43_live_expired_;
@@ -500,6 +500,11 @@ class GsNovoBackend final : public GSRasterBackend {
               rt43_snap_vsync_ = stats_.vsync_count;
               rt43_snap_disp_ = fbp;
               rt43_snap_content_valid_ = true;
+              // rt43b: recap_ok SO aqui, pos note_snapshot e
+              // snap_state27==1 confirmado neste present.
+              if (gpu_rt43b_recap_ok(rt43_recapture_this,
+                                     cb_ok, snap_state27))
+                ++rt43_recap_ok_;
               ++stats_.rt23_snapshots;
             } else if (snap_state27 == 2) {
               // rt27b preto rejeitado: held velho segue, idade
@@ -1463,7 +1468,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt43 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt43b win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1476,12 +1481,12 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt43=grace%llu/graceinv%llu/directoff%llu "
-      "rt43trans=mode%llu/key%llu/cand%llu "
-      "rt43swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt43win=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/newc%llu "
-      "rt43=recap%llu/liveexp%llu/agewin%llu "
-      "rt43win2=recap%llu/liveexp%llu\n",
+      "rt43b=grace%llu/graceinv%llu/directoff%llu "
+      "rt43btrans=mode%llu/key%llu/cand%llu "
+      "rt43bswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt43bwin=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/newc%llu "
+      "rt43b=recap_attempt%llu/recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt43bwin2=recap_attempt%llu/recap_ok%llu/liveexp%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1563,10 +1568,14 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(rt42d_snap_complete_ - rt42d_prev_snapc_),
       (unsigned long long)(rt42d_snap_drawing_ - rt42d_prev_snapd_),
       (unsigned long long)(rt42d_new_complete_ - rt42d_prev_newc_),
-      (unsigned long long)rt43_recaptures_,
+      (unsigned long long)rt43_recap_attempt_,
+      (unsigned long long)rt43_recap_ok_,
       (unsigned long long)rt43_live_expired_,
       (unsigned long long)rt43_age_win_max_,
-      (unsigned long long)(rt43_recaptures_ - rt43_prev_recap_),
+      (unsigned long long)(rt43_recap_attempt_ -
+                           rt43_prev_recap_attempt_),
+      (unsigned long long)(rt43_recap_ok_ -
+                           rt43_prev_recap_ok_),
       (unsigned long long)(rt43_live_expired_ -
                            rt43_prev_liveexp_));
 #ifdef UR_NOVO_HAS_LOG
@@ -1594,7 +1603,8 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42d_prev_snapc_ = rt42d_snap_complete_;
     rt42d_prev_snapd_ = rt42d_snap_drawing_;
     rt42d_prev_newc_ = rt42d_new_complete_;
-    rt43_prev_recap_ = rt43_recaptures_;
+    rt43_prev_recap_attempt_ = rt43_recap_attempt_;
+    rt43_prev_recap_ok_ = rt43_recap_ok_;
     rt43_prev_liveexp_ = rt43_live_expired_;
     rt43_age_win_max_ = 0;
     rt22_prev_direct_ = stats_.direct_frame;
@@ -1674,9 +1684,11 @@ class GsNovoBackend final : public GSRasterBackend {
   bool rt43_snap_content_valid_ = false;
   uint64_t rt43_snap_content_ = 0, rt43_snap_vsync_ = 0;
   uint32_t rt43_snap_disp_ = 0;
-  uint64_t rt43_recaptures_ = 0, rt43_live_expired_ = 0;
+  uint64_t rt43_recap_attempt_ = 0, rt43_recap_ok_ = 0;
+  uint64_t rt43_live_expired_ = 0;
   uint64_t rt43_age_win_max_ = 0;
-  uint64_t rt43_prev_recap_ = 0, rt43_prev_liveexp_ = 0;
+  uint64_t rt43_prev_recap_attempt_ = 0;
+  uint64_t rt43_prev_recap_ok_ = 0, rt43_prev_liveexp_ = 0;
 };
 
 }  // namespace ur::gs

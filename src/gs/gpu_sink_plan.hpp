@@ -3365,6 +3365,16 @@ inline constexpr bool gpu_rt43_recapture_ok(
          held_valid_same_key && content_same_since_snap &&
          vsync_advanced_since_snap && disp_same_since_snap;
 }
+// rt43b (GPT): tentativa de recaptura NAO e recaptura.
+// recap_ok so depois do present confirmado (cb_ok) com
+// snap_state27==1 (copia aceita; preto=2/invalido=0 recusam,
+// falha de materializacao cai em prepare/snap recusado) e
+// note_snapshot renovando o held. Gate exige recap_ok na
+// janela congelada e mat_fail=0 a parte.
+inline constexpr bool gpu_rt43b_recap_ok(
+    bool recap_attempt, bool present_cb_ok, int snap_state27) {
+  return recap_attempt && present_cb_ok && snap_state27 == 1;
+}
 inline constexpr int gpu_rt38_source_transition(
     int prev_mode, int cur_mode) {
   if (prev_mode < 0 || prev_mode == cur_mode) return 0;
