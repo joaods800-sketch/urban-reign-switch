@@ -960,7 +960,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT45 barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT45B barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);

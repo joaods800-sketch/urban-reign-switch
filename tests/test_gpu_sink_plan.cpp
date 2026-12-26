@@ -3921,41 +3921,41 @@ int main() {
   CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, false, true, true, true, 5)); // held invalido
   CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, true, true, true, true, 3)); // idade abaixo limite
   CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Live, true, false, true, true, 99)); // Live+GIF novo nao libera parcial
-  // rt45 chamador completo dois estados (sem && externo):
+  // rt45b chamador completo dois estados (sem && externo):
   {
     using K = GpuRt43fCaptureKind;
     using M = GpuDirectPresentMode;
     // false: snapshot normal mesmo sem protecoes de recaptura.
-    auto d0 = gpu_rt45_caller_decide(false, M::Held, false, false, false, false, 0);
+    auto d0 = gpu_rt45b_caller_decide(false, M::Held, false, false, false, false, 0);
     CHECK(d0.mode == M::SnapshotLive && d0.kind == K::NormalSnapshot && !d0.live_expired);
-    auto a0 = gpu_rt45_capture_accepted(d0.kind, true, 1);
+    auto a0 = gpu_rt45b_capture_accepted(d0.kind, true, 1);
     CHECK(a0.false_ok && !a0.true_ok);  // normal aceito
-    CHECK(!gpu_rt45_capture_accepted(d0.kind, true, 2).false_ok);  // preto
-    CHECK(!gpu_rt45_capture_accepted(d0.kind, true, 0).false_ok);  // invalido
-    CHECK(!gpu_rt45_capture_accepted(d0.kind, false, 1).false_ok); // cb falho
+    CHECK(!gpu_rt45b_capture_accepted(d0.kind, true, 2).false_ok);  // preto
+    CHECK(!gpu_rt45b_capture_accepted(d0.kind, true, 0).false_ok);  // invalido
+    CHECK(!gpu_rt45b_capture_accepted(d0.kind, false, 1).false_ok); // cb falho
     // true protegido: Held idade>=4 e Live recapturam.
-    auto d1 = gpu_rt45_caller_decide(true, M::Held, true, true, true, true, 4);
+    auto d1 = gpu_rt45b_caller_decide(true, M::Held, true, true, true, true, 4);
     CHECK(d1.mode == M::SnapshotLive && d1.kind == K::Recapture && !d1.live_expired);
-    auto a1 = gpu_rt45_capture_accepted(d1.kind, true, 1);
+    auto a1 = gpu_rt45b_capture_accepted(d1.kind, true, 1);
     CHECK(a1.true_ok && !a1.false_ok);  // recaptura aceita
-    CHECK(!gpu_rt45_capture_accepted(d1.kind, true, 2).true_ok);
-    CHECK(!gpu_rt45_capture_accepted(d1.kind, false, 1).true_ok);
-    auto d2 = gpu_rt45_caller_decide(true, M::Live, true, true, true, true, 99);
+    CHECK(!gpu_rt45b_capture_accepted(d1.kind, true, 2).true_ok);
+    CHECK(!gpu_rt45b_capture_accepted(d1.kind, false, 1).true_ok);
+    auto d2 = gpu_rt45b_caller_decide(true, M::Live, true, true, true, true, 99);
     CHECK(d2.kind == K::Recapture && d2.mode == M::SnapshotLive);
     // true sem protecao: None, parcial nunca liberado.
-    auto g = gpu_rt45_caller_decide(true, M::Held, true, false, true, true, 5);
+    auto g = gpu_rt45b_caller_decide(true, M::Held, true, false, true, true, 5);
     CHECK(g.kind == K::None && g.mode == M::Held);  // GIF novo
-    auto dp = gpu_rt45_caller_decide(true, M::Held, true, true, true, false, 5);
+    auto dp = gpu_rt45b_caller_decide(true, M::Held, true, true, true, false, 5);
     CHECK(dp.kind == K::None && dp.mode == M::Held);  // DISPFB alterado
-    auto hi = gpu_rt45_caller_decide(true, M::Held, false, true, true, true, 5);
+    auto hi = gpu_rt45b_caller_decide(true, M::Held, false, true, true, true, 5);
     CHECK(hi.kind == K::None && hi.mode == M::Held);  // held invalido
-    auto id = gpu_rt45_caller_decide(true, M::Held, true, true, true, true, 3);
+    auto id = gpu_rt45b_caller_decide(true, M::Held, true, true, true, true, 3);
     CHECK(id.kind == K::None && id.mode == M::Held);  // idade<4
-    auto vs = gpu_rt45_caller_decide(true, M::Held, true, true, false, true, 5);
+    auto vs = gpu_rt45b_caller_decide(true, M::Held, true, true, false, true, 5);
     CHECK(vs.kind == K::None && vs.mode == M::Held);  // vsync parado
-    auto lv = gpu_rt45_caller_decide(true, M::Live, true, false, true, true, 99);
+    auto lv = gpu_rt45b_caller_decide(true, M::Live, true, false, true, true, 99);
     CHECK(lv.kind == K::None && lv.mode == M::Live && lv.live_expired);  // Live+GIF
-    auto an = gpu_rt45_capture_accepted(K::None, true, 1);
+    auto an = gpu_rt45b_capture_accepted(K::None, true, 1);
     CHECK(!an.false_ok && !an.true_ok);
   }
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
@@ -3987,28 +3987,57 @@ int main() {
   test_rt27b_pure();
   test_rt28_pure();
   test_rt28b_pure();
-  // rt45 refresh HUD sem cap/orcamento: lote alem do cap128
+  // rt45b refresh HUD sem cap/orcamento: lote alem do cap128
   // e alem do frame entra todo, deferred=0; skip antigo
   // rect>32/px>1-8 nao recusa; chunks respeitam staging.
   {
     std::vector<GpuRect> many;
     for (int i=0;i<300;++i) many.push_back({(i%10)*60,(i/10%4)*100,(i%10)*60+50,(i/10%4)*100+40});
-    auto full=gpu_rt45_hud_refresh_all(many);
+    auto full=gpu_rt45b_hud_refresh_all(many);
     CHECK(full.rects.size()==300 && full.deferred_rects==0);
     auto sliced=gpu_hud_refresh_slice(many,640*448);
     CHECK(sliced.deferred_rects>0);  // contraste fatiado
-    auto over=gpu_rt45_hud_refresh_all({{0,0,640,448},{0,0,640,448},{0,0,640,448}});
+    auto over=gpu_rt45b_hud_refresh_all({{0,0,640,448},{0,0,640,448},{0,0,640,448}});
     CHECK(over.rects.size()==3 && over.deferred_rects==0);
-    CHECK(gpu_rt45_hud_refresh_all({}).px==0);
-    CHECK(gpu_rt45_hud_skip_reason(full.px,0)==GpuHudSkipReason::None);
-    CHECK(gpu_rt45_hud_skip_reason(0,100)==GpuHudSkipReason::SceneOnly);
-    CHECK(gpu_rt45_hud_skip_reason(0,0)==GpuHudSkipReason::None);
-    auto chunks=gpu_rt45_hud_copy_chunks(over.rects,640*448);
+    CHECK(gpu_rt45b_hud_refresh_all({}).px==0);
+    CHECK(gpu_rt45b_hud_skip_reason(full.px,0)==GpuHudSkipReason::None);
+    CHECK(gpu_rt45b_hud_skip_reason(0,100)==GpuHudSkipReason::SceneOnly);
+    CHECK(gpu_rt45b_hud_skip_reason(0,0)==GpuHudSkipReason::None);
+    auto chunks=gpu_rt45b_hud_copy_chunks(over.rects,640*448);
     CHECK(chunks.size()==3);
     for (auto& c:chunks) CHECK(c.second-c.first==1);
-    auto ch2=gpu_rt45_hud_copy_chunks(full.rects,1024*512);
+    auto ch2=gpu_rt45b_hud_copy_chunks(full.rects,1024*512);
     size_t covered=0; for (auto& c:ch2) covered+=c.second-c.first;
     CHECK(covered==300);
+    // rt45b GPT: chunk <=128 rects E cmd estimado (2
+    // copies/rect) <=192KB, ordem contigua preservada.
+    for (auto& c:ch2) {
+      CHECK(c.second-c.first<=128u);
+      CHECK(gpu_rt45b_hud_chunk_cmd_bytes(c.second-c.first)
+            <=kGpuCmdBudgetBytes);
+    }
+    CHECK(ch2.size()==3);  // 128+128+44
+    CHECK(ch2[0].first==0 && ch2[1].first==128 &&
+          ch2[2].first==256 && ch2[2].second==300);
+    // Pior caso 256 areas MAXIMAS (1024x512 cada): staging
+    // admite 1/chunk -> 256 chunks, nenhum estoura cmd.
+    std::vector<GpuRect> worst(256,{0,0,1024,512});
+    auto chw=gpu_rt45b_hud_copy_chunks(worst,1024*512);
+    CHECK(chw.size()==256);
+    for (auto& c:chw) {
+      CHECK(c.second-c.first==1);
+      CHECK(gpu_rt45b_hud_chunk_cmd_bytes(1)==8704u);
+    }
+    // 256 rects pequenos: 2 chunks de 128, command list
+    // estimada 8192+256 copies*256=73728 <=192KB/slot256KB.
+    std::vector<GpuRect> small(256,{0,0,8,8});
+    auto chs=gpu_rt45b_hud_copy_chunks(small,1024*512);
+    CHECK(chs.size()==2);
+    CHECK(chs[0].second-chs[0].first==128u);
+    CHECK(chs[1].second-chs[1].first==128u);
+    CHECK(gpu_rt45b_hud_chunk_cmd_bytes(128)==73728u);
+    CHECK(gpu_rt45b_hud_chunk_cmd_bytes(128)
+          <=kGpuCmdBudgetBytes);
   }
   test_rt29_pure();
   std::printf("test_gpu_sink_plan: %s\n",

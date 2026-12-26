@@ -3105,12 +3105,12 @@ inline GpuHudRefreshSlice gpu_hud_refresh_slice(
 // menu pause quase nao buga, cenario menor. Log rt44:
 // huddefer_win 18-257 nas janelas de combate -- cap128 e
 // orcamento frame inteiro ainda adiavam parte do refresh.
-// rt45: SEM cap e SEM orcamento, todo rect entra no mesmo
+// rt45/rt45b: SEM cap de refresh, todo rect entra no mesmo
 // present (deferred sempre 0); staging/cmdbuf limitam so
-// o chunk de copia (gpu_rt45_hud_copy_chunks), nunca o
+// o chunk de copia (gpu_rt45b_hud_copy_chunks), nunca o
 // conjunto refrescado. Skip antigo rect>32/px>1-8 tambem
 // sai: com refresh inteiro ele recusaria o lote todo.
-inline GpuHudRefreshSlice gpu_rt45_hud_refresh_all(
+inline GpuHudRefreshSlice gpu_rt45b_hud_refresh_all(
     std::vector<GpuRect> rects) {
   GpuHudRefreshSlice out;
   std::sort(rects.begin(), rects.end(),
@@ -3123,25 +3123,42 @@ inline GpuHudRefreshSlice gpu_rt45_hud_refresh_all(
   }
   return out;
 }
-inline constexpr GpuHudSkipReason gpu_rt45_hud_skip_reason(
+inline constexpr GpuHudSkipReason gpu_rt45b_hud_skip_reason(
     int64_t small_px, int64_t scene_px) {
   if (small_px <= 0)
     return scene_px > 0 ? GpuHudSkipReason::SceneOnly
                         : GpuHudSkipReason::None;
   return GpuHudSkipReason::None;
 }
-// Chunks de copia [begin,end): soma px <= cap_px do staging
-// e <=512 rects/chunk (cmdbuf); rect sozinho maior que o
-// cap vai sozinho (frame <=1024x512=cap, nao estoura).
+// rt45b (GPT): chunks de copia [begin,end) respeitam TODOS
+// os tetos ao mesmo tempo -- soma px <= cap_px do staging,
+// <=128 rects/chunk (kChunkMaxRects do sink) e orcamento de
+// bytes do cmdbuf: cada rect emite 2 copies (RT->staging e
+// staging->held), entao o chunk estima
+// gpu_cmd_estimate_bytes(2*n,0) <= kGpuCmdBudgetBytes
+// (192KB do slot de 256KB, margem p/ barreiras/estado).
+// Rect sozinho maior que o cap_px vai sozinho (frame
+// <=1024x512=cap, nao estoura staging); contagem/orcamento
+// nunca sao furados nem por rect unico (1 rect = 2 copies
+// estima 8704B, sempre cabe). Ordem dos rects preservada:
+// chunks sao fatias contiguas na ordem do refresh.
+inline constexpr size_t kGpuHudChunkMaxRects = 128;
+inline constexpr uint32_t gpu_rt45b_hud_chunk_cmd_bytes(
+    size_t rects) {
+  return gpu_cmd_estimate_bytes(rects * 2, 0);
+}
 inline std::vector<std::pair<size_t, size_t>>
-gpu_rt45_hud_copy_chunks(const std::vector<GpuRect>& rects,
-                         int64_t cap_px) {
+gpu_rt45b_hud_copy_chunks(const std::vector<GpuRect>& rects,
+                          int64_t cap_px) {
   std::vector<std::pair<size_t, size_t>> out;
   size_t begin = 0;
   while (begin < rects.size()) {
     size_t end = begin;
     int64_t px = 0;
-    while (end < rects.size() && end - begin < 512 &&
+    while (end < rects.size() &&
+           end - begin < kGpuHudChunkMaxRects &&
+           gpu_rt45b_hud_chunk_cmd_bytes(end - begin + 1) <=
+               kGpuCmdBudgetBytes &&
            (end == begin || cap_px <= 0 ||
             px + rects[end].area() <= cap_px)) {
       px += rects[end].area();
@@ -3458,7 +3475,7 @@ inline constexpr bool gpu_rt43e_menu_capture_ok(
       content_same_since_snap, vsync_advanced_since_snap,
       disp_same_since_snap, held_age_presents);
 }
-// rt45 (GPT): chamador completo, sem drawing_phase &&
+// rt45b (GPT): chamador completo, sem drawing_phase &&
 // externo escondendo o estado false. A decisao pura devolve
 // modo + tipo de captura; backend so aplica/conta.
 // false: NormalSnapshot (snapshot normal fase completa).
@@ -3470,7 +3487,7 @@ struct GpuRt43fCallerDecision {
   GpuRt43fCaptureKind kind;
   bool live_expired;
 };
-inline constexpr GpuRt43fCallerDecision gpu_rt45_caller_decide(
+inline constexpr GpuRt43fCallerDecision gpu_rt45b_caller_decide(
     bool drawing_phase, GpuDirectPresentMode gate_mode,
     bool held_valid_same_key, bool content_same_since_snap,
     bool vsync_advanced_since_snap, bool disp_same_since_snap,
@@ -3493,7 +3510,7 @@ inline constexpr GpuRt43fCallerDecision gpu_rt45_caller_decide(
 // (cb_ok) + copia aceita snap_state27==1 (preto=2/invalido=0
 // e cb falho recusam nos dois estados; None nunca conta).
 struct GpuRt43fAccepted { bool false_ok; bool true_ok; };
-inline constexpr GpuRt43fAccepted gpu_rt45_capture_accepted(
+inline constexpr GpuRt43fAccepted gpu_rt45b_capture_accepted(
     GpuRt43fCaptureKind kind, bool present_cb_ok, int snap_state27) {
   const bool accepted = present_cb_ok && snap_state27 == 1;
   return {accepted &&

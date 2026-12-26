@@ -300,6 +300,14 @@ struct Deko3dSinkStats {
   uint64_t rt32_snapblack_held = 0, rt32_snapblack_live = 0;
   uint64_t rt36_snap_held_view = 0, rt36_snap_live_view = 0;
   uint64_t rt37_mat_before_direct = 0, rt37_mat_fail = 0;
+  // rt45b (GPT): telemetria dos chunks de copia HUD
+  // (<=128 rects, cmd <=192KB estimados): contagem de
+  // chunks, maior command list estimada, maior espera de
+  // fence por chunk e falhas de fence no caminho HUD.
+  uint64_t rt45b_hud_chunks = 0;
+  uint64_t rt45b_hud_cmd_bytes_max = 0;
+  uint64_t rt45b_hud_wait_us_max = 0;
+  uint64_t rt45b_hud_fence_fail = 0;
   uint64_t rt28_snap_cell_min_pct = 100;
   // rt28b (bloqueio GPT rt28): skip do refresh descartava
   // hud_deferred no clear. Acumulador so consumido apos

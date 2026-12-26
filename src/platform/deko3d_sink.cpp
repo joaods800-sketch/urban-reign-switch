@@ -293,12 +293,16 @@ struct Deko3dSink::Impl {
     uint64_t rt29_hud_drop0 = 0, rt29_hud_drop1 = 0;
     uint64_t rt29_hud_drop2 = 0;
     uint64_t rt32_snap_held = 0, rt32_snap_live = 0;
+    uint64_t rt45b_chunks = 0, rt45b_fence_fail = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
     uint64_t refusal_prims[gs::kGpuSinkRefusals] = {};
     bool valid = false;
   } win_snap;
+  // rt45b: maximos da janela corrente (reset no log).
+  uint64_t rt45b_win_cmd_bytes_max = 0;
+  uint64_t rt45b_win_wait_us_max = 0;
   uint64_t win_start_us = 0;  // steady_clock epoch us
   uint64_t draw_seq_ = 0;
   bool pend_has_tex(uint64_t k) const {
@@ -1100,8 +1104,9 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "discard_kill%llu/hudpend%llu "
       "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
-      "rt45snap=held%llu/live%llu rt45view=held%llu/live%llu "
-      "rt45mat=%llu/fail%llu",
+      "rt45bsnap=held%llu/live%llu rt45bview=held%llu/live%llu "
+      "rt45bmat=%llu/fail%llu "
+      "rt45bchunk=chunk_count%llu/cmd_bytes_max%llu/wait_us_max%llu/fence_fail%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1390,7 +1395,11 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt36_snap_held_view,
       (unsigned long long)s.rt36_snap_live_view,
       (unsigned long long)s.rt37_mat_before_direct,
-      (unsigned long long)s.rt37_mat_fail);
+      (unsigned long long)s.rt37_mat_fail,
+      (unsigned long long)s.rt45b_hud_chunks,
+      (unsigned long long)s.rt45b_hud_cmd_bytes_max,
+      (unsigned long long)s.rt45b_hud_wait_us_max,
+      (unsigned long long)s.rt45b_hud_fence_fail);
 }
 
 
@@ -1466,6 +1475,8 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt29_hud_drop1 = s.rt29_hud_drop_class[1];
   cur.rt29_hud_drop2 = s.rt29_hud_drop_class[2];
   cur.rt32_snap_held = s.rt32_snapblack_held;
+  cur.rt45b_chunks = s.rt45b_hud_chunks;
+  cur.rt45b_fence_fail = s.rt45b_hud_fence_fail;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
     cur.refusals[i] = s.refusals[i];
@@ -1525,7 +1536,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt45 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt45b win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1562,8 +1573,9 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt45snap_win=held%llu/live%llu rt45view=held%llu/live%llu "
-      "rt45mat=%llu/fail%llu",
+      "rt45bsnap_win=held%llu/live%llu rt45bview=held%llu/live%llu "
+      "rt45bmat=%llu/fail%llu "
+      "rt45bchunk_win=chunk_count%llu/cmd_bytes_max%llu/wait_us_max%llu/fence_fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1740,7 +1752,14 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)s.rt36_snap_held_view,
       (unsigned long long)s.rt36_snap_live_view,
       (unsigned long long)s.rt37_mat_before_direct,
-      (unsigned long long)s.rt37_mat_fail);
+      (unsigned long long)s.rt37_mat_fail,
+      (unsigned long long)d(cur.rt45b_chunks, pr.rt45b_chunks),
+      (unsigned long long)im.rt45b_win_cmd_bytes_max,
+      (unsigned long long)im.rt45b_win_wait_us_max,
+      (unsigned long long)d(cur.rt45b_fence_fail,
+                            pr.rt45b_fence_fail));
+  im.rt45b_win_cmd_bytes_max = 0;
+  im.rt45b_win_wait_us_max = 0;
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -4147,11 +4166,11 @@ bool Deko3dSink::direct_present_prepare5(
         const int64_t frame_px = int64_t(w) * int64_t(h);
         const GpuHeldHudFresh hf =
             gpu_held_hud_fresh_filter(fresh_all, frame_px);
-        // rt45: refresh inteiro sem cap/orcamento (rt44
+        // rt45b: refresh inteiro sem cap/orcamento (rt44
         // cap128/frame ainda adiava 18-257/janela); copia
         // chunkada pelo staging, deferred sempre 0.
         const GpuHudRefreshSlice slice =
-            gpu_rt45_hud_refresh_all(hf.rects);
+            gpu_rt45b_hud_refresh_all(hf.rects);
         const std::vector<GpuRect> hud_deferred =
             slice.deferred;  // rt28b: nao perder no clear
         const std::vector<GpuRect>& fresh = slice.rects;
@@ -4168,7 +4187,7 @@ bool Deko3dSink::direct_present_prepare5(
         if (fresh_px + hf.scene_px > 0)
           ++im.stats.rt26_hud_redraw_seen;
         const GpuHudSkipReason skip_reason =
-            gpu_rt45_hud_skip_reason(fresh_px, hf.scene_px);
+            gpu_rt45b_hud_skip_reason(fresh_px, hf.scene_px);
         if (skip_reason != GpuHudSkipReason::None) {
           ++im.stats.rt24b_hud_gpu_skipped;
           ++im.stats.rt26_hud_redraw_skip;
@@ -4197,8 +4216,9 @@ bool Deko3dSink::direct_present_prepare5(
         else if (fresh_px > 0) {
           // RT->staging->held por rect (sem CopyImageToImage
           // no caminho provado; fila ordena, 1 fence/wait).
-          // rt45: copia em chunks (staging/cmdbuf), todos
-          // os rects no mesmo present, fence por chunk.
+          // rt45b: copia em chunks <=128 rects e cmd
+          // estimado <=192KB (2 copies/rect), todos os
+          // rects no mesmo present, fence por chunk.
           DkImageView rt_view, held_view;
           dkImageViewDefaults(&rt_view,
                               &im.rt_color_[epoch_i]);
@@ -4211,12 +4231,20 @@ bool Deko3dSink::direct_present_prepare5(
                                 DkInvalidateFlags_Descriptors |
                                 DkInvalidateFlags_Zcull);
           };
-          const auto chunks = gpu_rt45_hud_copy_chunks(
+          const auto chunks = gpu_rt45b_hud_copy_chunks(
               fresh, int64_t(kRegionBytes / 4));
           uint64_t hw_us_total = 0;
           for (const auto& ch : chunks) {
+            ++im.stats.rt45b_hud_chunks;
+            const uint64_t cmd_bytes =
+                gpu_rt45b_hud_chunk_cmd_bytes(ch.second - ch.first);
+            im.stats.rt45b_hud_cmd_bytes_max = std::max(
+                im.stats.rt45b_hud_cmd_bytes_max, cmd_bytes);
+            im.rt45b_win_cmd_bytes_max = std::max(
+                im.rt45b_win_cmd_bytes_max, cmd_bytes);
             const uint32_t slot = uint32_t(im.seq % 3);
             if (im.seq >= 3 && !im.wait_fence(slot)) {
+              ++im.stats.rt45b_hud_fence_fail;
               im.stats.rt28b_hud_retained_fail +=
                   gpu_hud_accum_settle(
                       im.held_redraw,
@@ -4279,6 +4307,7 @@ bool Deko3dSink::direct_present_prepare5(
             ++im.seq;
             const auto t_hw = Clock::now();
             if (!im.wait_fence(slot)) {
+              ++im.stats.rt45b_hud_fence_fail;
               im.stats.rt28b_hud_retained_fail +=
                   gpu_hud_accum_settle(
                       im.held_redraw,
@@ -4287,7 +4316,12 @@ bool Deko3dSink::direct_present_prepare5(
               im.kill("deko3d sink fence timeout (held hud gpu)");
               return fallback();
             }
-            hw_us_total += us_since(t_hw);
+            const uint64_t chunk_wait_us = us_since(t_hw);
+            hw_us_total += chunk_wait_us;
+            im.stats.rt45b_hud_wait_us_max = std::max(
+                im.stats.rt45b_hud_wait_us_max, chunk_wait_us);
+            im.rt45b_win_wait_us_max = std::max(
+                im.rt45b_win_wait_us_max, chunk_wait_us);
           }
           const uint64_t hw_us = hw_us_total;
           im.stats.rt24_held_wait_us += hw_us;
