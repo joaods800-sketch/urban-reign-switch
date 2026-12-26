@@ -116,6 +116,10 @@ struct Deko3dSinkStats {
   // rt47b: batches blend recusados replayados CPU (core
   // reporta via note_rt47b_blend_replay).
   uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
+  // rt48: BlendReal cruzando dirty residente -> flush ordenado
+  // completo antes do replay CPU; kept = sem cruzamento (parcial).
+  uint64_t rt48_order_cross = 0, rt48_order_flush = 0;
+  uint64_t rt48_order_kept = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
   uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
   uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;

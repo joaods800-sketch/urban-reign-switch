@@ -3150,6 +3150,32 @@ inline constexpr bool gpu_rt47b_blend_window_ok(
          replay_ok_win >= refused_win && replay_fail_win == 0 &&
          drawn_win == 0;
 }
+// rt48 experimento ordem camadas cena, base rt47b (melhora
+// consideravel, pisca residual em certas areas). Fato: runs/
+// segmentos/pend desenham na ordem do guest e materialize_all
+// mergeia epoch velho antes do novo; mas na fronteira cena GPU
+// x camada transparente CPU (replay blend rt47) o refuse_fine
+// so materializa PARCIAL clipado as paginas do batch -- dirty
+// anterior restante segue residente e mergeia DEPOIS do replay
+// (keep rects/clip/subtract exato decidem o que cruza). Hipotese:
+// esse resto reordena camada em certas areas. Experimento unico:
+// batch BlendReal recusado cujo bbox/footprint/touch cruza dirty
+// residente (pend incluso) faz flush ordenado COMPLETO
+// (materialize_all keep, cronologia dos epochs) ANTES do replay
+// CPU; sem cruzamento mantem parcial. Blend replay/HUD/atlas/
+// ABA/captura intactos. Gate janela: refused>0 exige cross>0 e
+// flush>=cross (mecanismo rodou na janela); refused=0 isenta
+// (janela menu rt47b). Igual/pior = ordem nessa fronteira morta.
+inline constexpr bool gpu_rt48_order_flush_needed(
+    bool blend_real_refusal, bool crosses_dirty) {
+  return blend_real_refusal && crosses_dirty;
+}
+inline constexpr bool gpu_rt48_order_window_ok(
+    uint64_t refused_win, uint64_t cross_win,
+    uint64_t flush_win) {
+  return refused_win == 0 ||
+         (cross_win > 0 && flush_win >= cross_win);
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

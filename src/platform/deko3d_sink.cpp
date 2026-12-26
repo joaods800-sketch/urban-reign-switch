@@ -296,6 +296,7 @@ struct Deko3dSink::Impl {
     uint64_t rt47b_refused = 0, rt47b_segs = 0;
     uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
     uint64_t rt47b_drawn = 0;
+    uint64_t rt48_cross = 0, rt48_flush = 0, rt48_kept = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1473,6 +1474,9 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt47b_replay_ok = s.rt47b_replay_ok;
   cur.rt47b_replay_fail = s.rt47b_replay_fail;
   cur.rt47b_drawn = s.rt47_blend_drawn_segs;
+  cur.rt48_cross = s.rt48_order_cross;
+  cur.rt48_flush = s.rt48_order_flush;
+  cur.rt48_kept = s.rt48_order_kept;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1533,7 +1537,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt47b win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt48 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1570,10 +1574,11 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt47bsnap_win=held%llu/live%llu rt47bview=held%llu/live%llu "
-      "rt47bblend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt47bblend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt47bmat=%llu/fail%llu",
+      "rt48snap_win=held%llu/live%llu rt48view=held%llu/live%llu "
+      "rt48blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt48blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt48order_win=cross%llu/flush%llu/kept%llu "
+      "rt48mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1759,6 +1764,9 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt47b_replay_fail,
                             pr.rt47b_replay_fail),
       (unsigned long long)d(cur.rt47b_drawn, pr.rt47b_drawn),
+      (unsigned long long)d(cur.rt48_cross, pr.rt48_cross),
+      (unsigned long long)d(cur.rt48_flush, pr.rt48_flush),
+      (unsigned long long)d(cur.rt48_kept, pr.rt48_kept),
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
@@ -3842,13 +3850,38 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
       ++im.stats.rt12c_refuse_touch;
       im.stats.rt12c_refuse_touch_pages += tp.mat_pages.size();
     }
-    // rt14: parcial ordenado + guard cross-epoch A-B-A.
+    // rt48: BlendReal cruzando dirty residente (pend incluso,
+    // paginas bbox/footprint/touch) = flush ordenado COMPLETO
+    // antes do replay CPU (materialize_all keep: epoch velho
+    // mergeia antes do novo, nada de keep rect p/ depois do
+    // replay). Sem cruzamento/outra recusa: parcial rt14 igual.
     // rt11b: falha de materialize NAO replaya sobre VRAM
     // velha em silencio: sink morto, lost contado, Dead.
     int refuse_mats = 0;
-    if (!im.materialize_partial_ordered(tp.mat_pages,
-                                        &refuse_mats))
-      return im.refuse(gs::GpuSinkRefusal::Dead, batch.prims());
+    bool rt48_cross = false;
+    if (r == gs::GpuSinkRefusal::BlendReal) {
+      std::vector<std::pair<uint32_t, uint32_t>> ranges;
+      ranges.reserve(tp.mat_pages.size());
+      for (uint32_t pg : tp.mat_pages)
+        ranges.push_back({pg, pg + 1u});
+      for (int i = 0; i < im.epochs_; ++i)
+        rt48_cross = rt48_cross ||
+                     im.epoch_dirty_overlaps(i, ranges);
+    }
+    if (gs::gpu_rt48_order_flush_needed(
+            r == gs::GpuSinkRefusal::BlendReal, rt48_cross)) {
+      ++im.stats.rt48_order_cross;
+      if (!im.materialize_all(true))
+        return im.refuse(gs::GpuSinkRefusal::Dead, batch.prims());
+      ++im.stats.rt48_order_flush;
+      refuse_mats = 1;
+    } else {
+      if (r == gs::GpuSinkRefusal::BlendReal)
+        ++im.stats.rt48_order_kept;
+      if (!im.materialize_partial_ordered(tp.mat_pages,
+                                          &refuse_mats))
+        return im.refuse(gs::GpuSinkRefusal::Dead, batch.prims());
+    }
     im.stats.rt11_refuse_mat += uint64_t(refuse_mats);
     im.stats.barrier_keeps += uint64_t(refuse_mats);
     // bbox_wr u touch_write: subtract + memo (note_write_ranges
