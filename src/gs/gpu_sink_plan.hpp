@@ -2352,7 +2352,7 @@ struct GpuHeldFrameGate {
   // infinita (rt56) nem 12 (liveexp30 camada inteira).
   // rt57: default 180 (log rt56d blocked7/janela = troca
   // held->fallback CPU, resíduo do pisca); clamp [12,600].
-  static constexpr uint64_t kDefaultMaxAgePresents = 180;  // rt60: 180->240, troca de fonte held<->CPU e o pisca residuo (blocked3/janela combate rt57); ainda limitado
+  static constexpr uint64_t kDefaultMaxAgePresents = 180;  // rt61b: held180 rt60 (GPT bloqueou 240: repete rt58 preto)
   static constexpr uint64_t kMinMaxAgePresents = 12;
   static constexpr uint64_t kMaxMaxAgePresents = 600;
   uint64_t max_age_presents = kDefaultMaxAgePresents;
@@ -2370,7 +2370,7 @@ struct GpuHeldFrameGate {
   // sobrevive a um nao-direct isolado (chave+idade<=6 seguem
   // gateando); 2o nao-direct consecutivo invalida (cena pode
   // ter mudado de verdade; fallback preservado).
-  static constexpr int kNonDirectGrace = 3;  // rt60: 3->4, fallback isolado nao invalida held
+  static constexpr int kNonDirectGrace = 3;  // rt61b: grace3 rt60 (GPT bloqueou 4)
   int nondirect_streak = 0;
   void reset() { valid = false; snap_present = 0; nondirect_streak = 0; }
   void invalidate() { valid = false; nondirect_streak = 0; }
@@ -3154,13 +3154,13 @@ inline constexpr bool gpu_rt47_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg);
 }
-// rt60 caminho 33ms, fatia segura blend GPU: so subset
+// rt61b caminho 33ms, fatia segura blend GPU: so subset
 // exato sem dual-source (dst Zero/One, op Add) e coef src
 // em [0,1] p/ todo C possivel (premul shader nao clampa
 // fora do modelo; prova host exaustiva vs gs_alpha_blend).
 // Blend dual 0x44 (maioria, suspeito rt47) segue replay
 // CPU: reabrir tudo arrisca o pisca que rt47 curou.
-inline bool gpu_rt60_blend_gpu_safe(bool abe,
+inline bool gpu_rt61b_blend_gpu_safe(bool abe,
                                     uint64_t alpha_reg) {
   if (!abe || gs_alpha_identity(alpha_reg)) return false;
   const GpuBlendState s = gpu_blend_state(alpha_reg);
@@ -3174,10 +3174,10 @@ inline bool gpu_rt60_blend_gpu_safe(bool abe,
   const double p1 = s.src_coef_base + s.src_coef_k * cmax;
   return p0 >= 0.0 && p0 <= 1.0 && p1 >= 0.0 && p1 <= 1.0;
 }
-inline constexpr bool gpu_rt60_blend_refuse(bool abe,
+inline constexpr bool gpu_rt61b_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg) &&
-         !gpu_rt60_blend_gpu_safe(abe, alpha_reg);
+         !gpu_rt61b_blend_gpu_safe(abe, alpha_reg);
 }
 // rt47b gate janela (GPT): recusa e replay CPU na MESMA
 // janela de log. refused/segs/replay/drawn sao deltas da
@@ -3738,32 +3738,40 @@ inline constexpr bool gpu_rt57_window_ok(
                                  cache, fail, live) &&
          max_age >= 180u && max_age <= 600u;
 }
-// rt60: fbp=0 e endereco LEGITIMO (testes held usam fbp0;
-// guard rt60 invalidava held todo present: held desenho=0,
+// rt61b: fbp=0 e endereco LEGITIMO (testes held usam fbp0;
+// guard rt61b invalidava held todo present: held desenho=0,
 // pisca voltou, overlay alternava fonte). So fbw=0 invalida.
-inline constexpr bool gpu_rt60_held_black_guard(uint32_t fbp,uint32_t fbw){(void)fbp;return fbw==0u;}
-// rt60 tudo combinada (base rt57: menu pause estavel nos
+inline constexpr bool gpu_rt61b_held_black_guard(uint32_t fbp,uint32_t fbw){(void)fbp;return fbw==0u;}
+// rt61b tudo combinada (base rt57: menu pause estavel nos
 // videos, quit travou de novo, missao2 nao confirmado,
 // gate rt57 falhou janela menu sem desenho 930-990).
-// Pisca: held 180->240 + grace 3->4 (troca de fonte).
+// Pisca: held180/grace3 rt60 intocados (240/4 bloqueados).
 // Janela elegivel p/ protecoes de desenho: submits/tris>0;
 // menu/loading sem desenho nao reprova (blend replay segue
 // exigido em qualquer janela com refused>0).
-inline constexpr bool gpu_rt60_window_ok(
+inline constexpr bool gpu_rt61b_window_ok(
     uint64_t blocked, uint64_t attempt, uint64_t ok,
     uint64_t cache, uint64_t fail, uint64_t live,
     uint64_t max_age) {
   return gpu_rt56d_cpu_window_ok(blocked, attempt, ok,
                                  cache, fail, live) &&
-         max_age >= 180u && max_age <= 600u;
+         max_age == 180u;  // rt61b prova held180, 240 reprova
 }
-inline constexpr bool gpu_rt60_draw_window_eligible(
+// rt61b overlay estavel: chave quantizada em fps inteiro
+// (decimos mudavam a cada present -> re-upload/pisca do
+// contador; texto V/N inteiro igual CPU e direct).
+inline constexpr uint32_t gpu_rt61b_overlay_key(
+    uint32_t vsync_rate10, uint32_t new_rate10) {
+  return ((vsync_rate10 / 10u) << 16) |
+         ((new_rate10 / 10u) & 0xFFFFu);
+}
+inline constexpr bool gpu_rt61b_draw_window_eligible(
     uint64_t submits, uint64_t tris) {
   return submits > 0u || tris > 0u;
 }
-// rt60 ms: rb_ms exclui merge (antes rb incluia merge,
+// rt61b ms: rb_ms exclui merge (antes rb incluia merge,
 // conta dupla no log: rb med269 ja continha merge med181).
-inline constexpr uint64_t gpu_rt60_rb_excl_merge_us(
+inline constexpr uint64_t gpu_rt61b_rb_excl_merge_us(
     uint64_t total_us, uint64_t merge_us) {
   return total_us > merge_us ? total_us - merge_us : 0u;
 }

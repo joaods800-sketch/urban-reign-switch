@@ -293,8 +293,7 @@ namespace ps2_switch_present
             if (!pollOverlayToggle() || (rate10 == 0u && newRate10 == 0u) || frame == nullptr)
                 return;
             char text[32]; // rt40b: -Wformat limpo (truncation pre-existente)
-            std::snprintf(text, sizeof(text), "V%u.%u N%u.%u", rate10 / 10u, rate10 % 10u,
-                          newRate10 / 10u, newRate10 % 10u);
+            std::snprintf(text, sizeof(text), "V%u N%u", rate10 / 10u, newRate10 / 10u); // rt61b inteiro estavel
             const uint32_t needW = 8u + static_cast<uint32_t>(std::strlen(text)) * 12u;
             if (width < needW || height < 24u)
                 return;
@@ -960,7 +959,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT60 id=rt60-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT61B id=rt61b-blend-contador barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1424,7 +1423,7 @@ namespace ps2_switch_present
             }
             const auto ringT0 = std::chrono::steady_clock::now();
             std::memcpy(stageCpu, rgba, static_cast<size_t>(width) * height * 4u);
-            g_overlayRate = 0xFFFFFFFFu; // rt60: staging sempre invalida overlay (contador nao pisca na troca de fonte)
+            if (!g_dekoPresentRing) g_overlayRate = 0xFFFFFFFFu; // rt61b: ring nao sobrescreve tex overlay; sem ring invalida
 
             g_cmdSlot = g_dekoPresentRing ? ringStep.slot : (g_cmdSlot + 1u) % kCmdSlots;
             dkCmdBufClear(g_cmdbuf);
@@ -1508,8 +1507,8 @@ namespace ps2_switch_present
         bool uploadOverlayIfNeeded()
         {
             // Chave combinada V+N: re-upload quando qualquer um muda.
-            const uint32_t rate10 = (g_vsyncRate10.load(std::memory_order_relaxed) << 16) |
-                                    (g_newFrameRate10.load(std::memory_order_relaxed) & 0xFFFFu);
+            const uint32_t rate10 = ((g_vsyncRate10.load(std::memory_order_relaxed) / 10u) << 16) |
+                                    ((g_newFrameRate10.load(std::memory_order_relaxed) / 10u) & 0xFFFFu); // rt61b chave fps inteiro
             if (rate10 == g_overlayRate)
                 return true;
             uint8_t *stage = static_cast<uint8_t *>(g_stageCpu);
@@ -1633,7 +1632,7 @@ namespace ps2_switch_present
             DkImageView texView;
             dkImageViewDefaults(&texView, &g_texImage);
             const DkImageRect ovSrc{0u, 0u, 0u, kOverlayW, kOverlayH, 1u};
-            // rt60: overlay direct na mesma posicao/escala do CPU
+            // rt61b: overlay direct na mesma posicao/escala do CPU
             // (origem 2,2 no frame fonte, escalado p/ dst): sem salto
             // do contador ao alternar held direct <-> fallback CPU.
             const uint32_t ovW = srcWidth ? kOverlayW * dstWidth / srcWidth : kOverlayW;
