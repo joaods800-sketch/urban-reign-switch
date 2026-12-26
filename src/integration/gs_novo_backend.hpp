@@ -354,7 +354,7 @@ class GsNovoBackend final : public GSRasterBackend {
         // cand191 (alternancia Held/Snapshot mesma chave).
         // Sempre SnapshotLive: o MODO Held nunca e selecionado
         // aqui; a imagem exibida e a copia held (rt36) quando o
-        // snapshot e aceito. rt42cview=held conta essa imagem
+        // snapshot e aceito. rt42dview=held conta essa imagem
         // exibida, nao presents em modo Held. Parcial em desenho
         // e o confundidor declarado do experimento.
         const GpuDirectPresentMode pmode23 =
@@ -408,41 +408,41 @@ class GsNovoBackend final : public GSRasterBackend {
           rt38_prev_mode_ = cur38; rt38_prev_fbp_ = choice.fbp;
           rt38_prev_fbw_ = choice.fbw; rt38_prev_psm_ = choice.psm;
           rt38_prev_cand_ = choice.cand;
-          // rt42c: DISPFB transicao + drawing->complete (swap
+          // rt42d: DISPFB transicao + drawing->complete (swap
           // real do guest), SnapshotLive so fase completa,
           // capturas novas e idade maxima do held exibido.
-          const bool disp42c = rt42c_prev_drawing_ >= 0 &&
-              fbp != rt42c_prev_disp_;
-          const bool swap42c = rt42c_prev_drawing_ == 1 &&
+          const bool disp42c = rt42d_prev_drawing_ >= 0 &&
+              fbp != rt42d_prev_disp_;
+          const bool swap42c = rt42d_prev_drawing_ == 1 &&
               !drawing_phase;
           if (disp42c) {
-            ++rt42c_disp_trans_;
-            rt42c_last_disp_present_ = stats_.present_count;
+            ++rt42d_disp_trans_;
+            rt42d_last_disp_present_ = stats_.present_count;
           }
           if (swap42c) {
-            ++rt42c_swap_trans_;
+            ++rt42d_swap_trans_;
             // Correlacao: DISPFB mudou neste present ou no
             // imediatamente anterior ao drawing->complete.
-            if (disp42c || (rt42c_last_disp_present_ != ~0ull &&
-                stats_.present_count - rt42c_last_disp_present_ <= 1))
-              ++rt42c_corr_trans_;
+            if (disp42c || (rt42d_last_disp_present_ != ~0ull &&
+                stats_.present_count - rt42d_last_disp_present_ <= 1))
+              ++rt42d_corr_trans_;
           }
           if (pmode23 == GpuDirectPresentMode::SnapshotLive) {
-            if (drawing_phase) ++rt42c_snap_drawing_;
-            else ++rt42c_snap_complete_;
+            if (drawing_phase) ++rt42d_snap_drawing_;
+            else ++rt42d_snap_complete_;
             if (snap_state27 == 1) {
-              ++rt42c_new_captures_;
-              if (!drawing_phase) ++rt42c_new_complete_;
+              ++rt42d_new_captures_;
+              if (!drawing_phase) ++rt42d_new_complete_;
             }
           }
           if (held_gate_.valid) {
             const uint64_t age42c = gpu_held_age_presents(
                 stats_.present_count, held_gate_.snap_present);
-            if (age42c > rt42c_held_age_max_)
-              rt42c_held_age_max_ = age42c;
+            if (age42c > rt42d_held_age_max_)
+              rt42d_held_age_max_ = age42c;
           }
-          rt42c_prev_drawing_ = drawing_phase ? 1 : 0;
-          rt42c_prev_disp_ = fbp;
+          rt42d_prev_drawing_ = drawing_phase ? 1 : 0;
+          rt42d_prev_disp_ = fbp;
         }
         if (prepared && !cb_ok) ++stats_.rt11_direct_cb_fail;
         if (cb_ok) {
@@ -1432,9 +1432,9 @@ class GsNovoBackend final : public GSRasterBackend {
         barrier_cum41 >= rt42_prev_barrier_
             ? barrier_cum41 - rt42_prev_barrier_ : barrier_cum41;
     rt42_prev_barrier_ = barrier_cum41;
-    char line[1152];
+    char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt42c win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt42d win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1447,9 +1447,10 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt42c=grace%llu/graceinv%llu/directoff%llu "
-      "rt42ctrans=mode%llu/key%llu/cand%llu "
-      "rt42cswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu\n",
+      "rt42d=grace%llu/graceinv%llu/directoff%llu "
+      "rt42dtrans=mode%llu/key%llu/cand%llu "
+      "rt42dswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt42dwin=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/newc%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1517,14 +1518,20 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)rt38_mode_trans_,
       (unsigned long long)rt38_key_trans_,
       (unsigned long long)rt38_cand_trans_,
-      (unsigned long long)rt42c_disp_trans_,
-      (unsigned long long)rt42c_swap_trans_,
-      (unsigned long long)rt42c_corr_trans_,
-      (unsigned long long)rt42c_snap_complete_,
-      (unsigned long long)rt42c_snap_drawing_,
-      (unsigned long long)rt42c_new_captures_,
-      (unsigned long long)rt42c_new_complete_,
-      (unsigned long long)rt42c_held_age_max_);
+      (unsigned long long)rt42d_disp_trans_,
+      (unsigned long long)rt42d_swap_trans_,
+      (unsigned long long)rt42d_corr_trans_,
+      (unsigned long long)rt42d_snap_complete_,
+      (unsigned long long)rt42d_snap_drawing_,
+      (unsigned long long)rt42d_new_captures_,
+      (unsigned long long)rt42d_new_complete_,
+      (unsigned long long)rt42d_held_age_max_,
+      (unsigned long long)(rt42d_disp_trans_ - rt42d_prev_disp_t_),
+      (unsigned long long)(rt42d_swap_trans_ - rt42d_prev_swap_t_),
+      (unsigned long long)(rt42d_corr_trans_ - rt42d_prev_corr_t_),
+      (unsigned long long)(rt42d_snap_complete_ - rt42d_prev_snapc_),
+      (unsigned long long)(rt42d_snap_drawing_ - rt42d_prev_snapd_),
+      (unsigned long long)(rt42d_new_complete_ - rt42d_prev_newc_));
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1544,6 +1551,12 @@ class GsNovoBackend final : public GSRasterBackend {
         std::fprintf(stderr, "%s\n", wl);
     }
 #endif
+    rt42d_prev_disp_t_ = rt42d_disp_trans_;
+    rt42d_prev_swap_t_ = rt42d_swap_trans_;
+    rt42d_prev_corr_t_ = rt42d_corr_trans_;
+    rt42d_prev_snapc_ = rt42d_snap_complete_;
+    rt42d_prev_snapd_ = rt42d_snap_drawing_;
+    rt42d_prev_newc_ = rt42d_new_complete_;
     rt22_prev_direct_ = stats_.direct_frame;
     rt22_prev_prepare_fail_ = stats_.rt11_direct_prepare_fail;
     rt22_prev_gated_ = direct_hyst_.gated;
@@ -1606,13 +1619,17 @@ class GsNovoBackend final : public GSRasterBackend {
   // rt42 (fim da classe): instrumentacao barrier por janela.
   std::function<uint64_t()> barrier_count_cb_;
   uint64_t rt42_prev_barrier_ = 0;
-  // rt42c gate GPT: prova captura swap real (so leitura).
-  int rt42c_prev_drawing_ = -1; uint32_t rt42c_prev_disp_ = 0;
-  uint64_t rt42c_disp_trans_ = 0, rt42c_swap_trans_ = 0;
-  uint64_t rt42c_snap_complete_ = 0, rt42c_snap_drawing_ = 0;
-  uint64_t rt42c_new_captures_ = 0, rt42c_new_complete_ = 0;
-  uint64_t rt42c_corr_trans_ = 0, rt42c_held_age_max_ = 0;
-  uint64_t rt42c_last_disp_present_ = ~0ull;
+  // rt42d gate GPT: prova captura swap real (so leitura).
+  int rt42d_prev_drawing_ = -1; uint32_t rt42d_prev_disp_ = 0;
+  uint64_t rt42d_disp_trans_ = 0, rt42d_swap_trans_ = 0;
+  uint64_t rt42d_snap_complete_ = 0, rt42d_snap_drawing_ = 0;
+  uint64_t rt42d_new_captures_ = 0, rt42d_new_complete_ = 0;
+  uint64_t rt42d_corr_trans_ = 0, rt42d_held_age_max_ = 0;
+  uint64_t rt42d_last_disp_present_ = ~0ull;
+  // rt42d gate por janela: prev p/ delta rt42dwin (so leitura).
+  uint64_t rt42d_prev_disp_t_ = 0, rt42d_prev_swap_t_ = 0;
+  uint64_t rt42d_prev_corr_t_ = 0, rt42d_prev_snapc_ = 0;
+  uint64_t rt42d_prev_snapd_ = 0, rt42d_prev_newc_ = 0;
 };
 
 }  // namespace ur::gs
