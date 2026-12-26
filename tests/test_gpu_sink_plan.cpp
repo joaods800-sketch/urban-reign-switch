@@ -3963,6 +3963,14 @@ int main() {
   CHECK(gpu_rt47_blend_refuse(true, 0x48));   // blend real qualquer
   CHECK(!gpu_rt47_blend_refuse(true, 0x05));  // identidade a=b d=0
   CHECK(!gpu_rt47_blend_refuse(false, 0x44)); // sem ABE
+  // rt47b gate janela: recusa+replay mesma janela, drawn=0.
+  CHECK(gpu_rt47b_blend_window_ok(10, 25, 10, 0, 0));
+  CHECK(gpu_rt47b_blend_window_ok(10, 10, 13, 0, 0)); // replay extra outra recusa
+  CHECK(!gpu_rt47b_blend_window_ok(0, 0, 0, 0, 0));    // experimento nao rodou
+  CHECK(!gpu_rt47b_blend_window_ok(10, 25, 9, 0, 0));  // recusado sem replay
+  CHECK(!gpu_rt47b_blend_window_ok(10, 25, 10, 1, 0)); // replay falhou
+  CHECK(!gpu_rt47b_blend_window_ok(10, 25, 10, 0, 1)); // GPU desenhou blend
+  CHECK(!gpu_rt47b_blend_window_ok(10, 9, 10, 0, 0));  // segs < batches
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado

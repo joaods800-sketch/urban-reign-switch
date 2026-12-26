@@ -113,6 +113,9 @@ struct Deko3dSinkStats {
   // rt47: blend real recusado (batch/segs) vs desenhado GPU.
   uint64_t rt47_blend_refused = 0, rt47_blend_refused_segs = 0;
   uint64_t rt47_blend_drawn_segs = 0;
+  // rt47b: batches blend recusados replayados CPU (core
+  // reporta via note_rt47b_blend_replay).
+  uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
   uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
   uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;
@@ -383,6 +386,7 @@ class Deko3dSink final : public gs::GpuDrawSink {
   // batch pendente vazio p/ isto ser seguro (integracao gs_core).
   bool submit_reason(const gs::GpuTriBatch& batch,
                      gs::GpuFlushReason reason) override;
+  void note_rt47b_blend_replay(bool ok) override;
   bool barrier(gs::GpuFlushReason reason) override;
   void set_barrier_touch(
       const std::vector<std::pair<uint32_t, uint32_t>>& ranges) override;

@@ -293,6 +293,9 @@ struct Deko3dSink::Impl {
     uint64_t rt29_hud_drop0 = 0, rt29_hud_drop1 = 0;
     uint64_t rt29_hud_drop2 = 0;
     uint64_t rt32_snap_held = 0, rt32_snap_live = 0;
+    uint64_t rt47b_refused = 0, rt47b_segs = 0;
+    uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
+    uint64_t rt47b_drawn = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1465,6 +1468,11 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt29_hud_drop0 = s.rt29_hud_drop_class[0];
   cur.rt29_hud_drop1 = s.rt29_hud_drop_class[1];
   cur.rt29_hud_drop2 = s.rt29_hud_drop_class[2];
+  cur.rt47b_refused = s.rt47_blend_refused;
+  cur.rt47b_segs = s.rt47_blend_refused_segs;
+  cur.rt47b_replay_ok = s.rt47b_replay_ok;
+  cur.rt47b_replay_fail = s.rt47b_replay_fail;
+  cur.rt47b_drawn = s.rt47_blend_drawn_segs;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1525,7 +1533,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt47 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt47b win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1562,9 +1570,10 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt47snap_win=held%llu/live%llu rt47view=held%llu/live%llu "
-      "rt47blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt47mat=%llu/fail%llu",
+      "rt47bsnap_win=held%llu/live%llu rt47bview=held%llu/live%llu "
+      "rt47bblend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt47bblend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt47bmat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1743,6 +1752,13 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)s.rt47_blend_refused,
       (unsigned long long)s.rt47_blend_refused_segs,
       (unsigned long long)s.rt47_blend_drawn_segs,
+      (unsigned long long)d(cur.rt47b_refused, pr.rt47b_refused),
+      (unsigned long long)d(cur.rt47b_segs, pr.rt47b_segs),
+      (unsigned long long)d(cur.rt47b_replay_ok,
+                            pr.rt47b_replay_ok),
+      (unsigned long long)d(cur.rt47b_replay_fail,
+                            pr.rt47b_replay_fail),
+      (unsigned long long)d(cur.rt47b_drawn, pr.rt47b_drawn),
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
@@ -3737,6 +3753,11 @@ bool Deko3dSink::Impl::materialize_partial_ordered(
 
 bool Deko3dSink::submit(const gs::GpuTriBatch& batch) {
   return submit_reason(batch, gs::GpuFlushReason::FlagOff);
+}
+
+void Deko3dSink::note_rt47b_blend_replay(bool ok) {
+  if (ok) ++impl_->stats.rt47b_replay_ok;
+  else ++impl_->stats.rt47b_replay_fail;
 }
 
 bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,

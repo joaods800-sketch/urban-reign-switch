@@ -3137,6 +3137,19 @@ inline constexpr bool gpu_rt47_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg);
 }
+// rt47b gate janela (GPT): recusa e replay CPU na MESMA
+// janela de log. refused/segs/replay/drawn sao deltas da
+// janela; replay_ok>=refused prova todo batch recusado
+// replayado (replay extra de outra recusa nao mascara),
+// fail=0 e drawn_win=0 (GPU nunca desenhou blend real).
+inline constexpr bool gpu_rt47b_blend_window_ok(
+    uint64_t refused_win, uint64_t segs_win,
+    uint64_t replay_ok_win, uint64_t replay_fail_win,
+    uint64_t drawn_win) {
+  return refused_win > 0 && segs_win >= refused_win &&
+         replay_ok_win >= refused_win && replay_fail_win == 0 &&
+         drawn_win == 0;
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

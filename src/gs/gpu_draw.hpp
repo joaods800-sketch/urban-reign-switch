@@ -1011,6 +1011,11 @@ struct GpuDrawSink {
     if (snap_state_out) *snap_state_out = valid ? 1 : 0;
     return ok;
   }
+  // rt47b (append-only, fim da vtable): core reporta o
+  // desfecho do replay CPU de batch blend real recusado
+  // (ok = todas as prims replayadas). Sink conta p/ o gate
+  // janela recusa+replay; default ignora (host/modelo).
+  virtual void note_rt47b_blend_replay(bool /*ok*/) {}
 };
 
 }  // namespace ur::gs

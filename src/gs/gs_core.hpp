@@ -3851,6 +3851,20 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
     // teria feito sem a diversao.
     ++st_.gpu_fallback_replays;
     st_.gpu_fallback_tris += gpu_batch_.prims();
+    // rt47b: batch blend real (ABE nao-identidade, mesma
+    // regra gpu_rt47_blend_refuse) recusado: desfecho do
+    // replay reportado ao sink p/ gate janela. Ok = todas
+    // as prims (tris+sprites) replayadas abaixo.
+    bool rt47b_blend_batch = false;
+    for (const auto& g : gpu_batch_.tri_segs)
+      if (g.abe && !gs_alpha_identity(g.alpha_reg))
+        rt47b_blend_batch = true;
+    for (const auto& g : gpu_batch_.sprite_segs)
+      if (g.abe && !gs_alpha_identity(g.alpha_reg))
+        rt47b_blend_batch = true;
+    const size_t rt47b_prims =
+        gpu_batch_.tris.size() + gpu_batch_.sprites.size();
+    size_t rt47b_replayed = 0;
     if (tier >= 1 && tier < kGpuTierCount)
       st_.gpu_tier_replay[tier] += gpu_batch_.prims();
     const GpuBatchState bs = gpu_batch_.st;
@@ -3911,7 +3925,7 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
                 (g.fge ? (1u << 5) : 0u) | (g.abe ? (1u << 6) : 0u);
         pabe_ = g.pabe; colclamp_ = g.colclamp;  // rt11
       }
-      ++tri_i;
+      ++tri_i; ++rt47b_replayed;
       Vertex vs[3];
       for (int i = 0; i < 3; ++i) {
         vs[i] = gpu_vertex_back(t[i]);
@@ -3942,7 +3956,7 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
                 (g.fge ? (1u << 5) : 0u) | (g.abe ? (1u << 6) : 0u);
         pabe_ = g.pabe; colclamp_ = g.colclamp;  // rt11
       }
-      ++spr_i;
+      ++spr_i; ++rt47b_replayed;
       for (int i = 0; i < 2; ++i) {
         const Vertex v = gpu_vertex_back(sp.v[i]);
         vq_[i] = QVertex{sp.v[i].fx, sp.v[i].fy, v.c, sp.v[i].z,
@@ -3956,6 +3970,9 @@ inline void GsCore::flush_gpu_batch(GpuFlushReason reason) {
     gpu_replaying_ = false;
     restore_state(cur);
     ++clut_content_gen_[c];
+    if (rt47b_blend_batch && gpu_sink_)
+      gpu_sink_->note_rt47b_blend_replay(
+          rt47b_prims > 0 && rt47b_replayed == rt47b_prims);
   }
   gpu_batch_.clear();
 }
