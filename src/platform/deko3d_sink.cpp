@@ -1100,7 +1100,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "discard_kill%llu/hudpend%llu "
       "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
-      "rt36snap=held%llu/live%llu rt36view=held%llu/live%llu",
+      "rt37snap=held%llu/live%llu rt37view=held%llu/live%llu "
+      "rt37mat=%llu/fail%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1387,7 +1388,9 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt32_snapblack_held,
       (unsigned long long)s.rt32_snapblack_live,
       (unsigned long long)s.rt36_snap_held_view,
-      (unsigned long long)s.rt36_snap_live_view);
+      (unsigned long long)s.rt36_snap_live_view,
+      (unsigned long long)s.rt37_mat_before_direct,
+      (unsigned long long)s.rt37_mat_fail);
 }
 
 
@@ -1522,7 +1525,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt36 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt37 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1559,7 +1562,8 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt36snap_win=held%llu/live%llu rt36view=held%llu/live%llu",
+      "rt37snap_win=held%llu/live%llu rt37view=held%llu/live%llu "
+      "rt37mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1734,7 +1738,9 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt32_snap_held, pr.rt32_snap_held),
       (unsigned long long)d(cur.rt32_snap_live, pr.rt32_snap_live),
       (unsigned long long)s.rt36_snap_held_view,
-      (unsigned long long)s.rt36_snap_live_view);
+      (unsigned long long)s.rt36_snap_live_view,
+      (unsigned long long)s.rt37_mat_before_direct,
+      (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -4543,6 +4549,16 @@ bool Deko3dSink::direct_present_prepare5(
   if (w <= 0 || h <= 0 || w > kGpuRtMaxW || h > kGpuRtMaxH)
     return fallback();
   if (!im.flush_aggregate()) return fallback();
+  // rt37: materialize completo antes do direct nao-Held
+  // (desenho/materialize sob suspeita, ver gpu_sink_plan).
+  // Falha = fallback nomeado, nunca direct divergente.
+  if (gpu_rt37_materialize_before_direct(mode)) {
+    if (!im.materialize_all(true)) {
+      ++im.stats.rt37_mat_fail;
+      return fallback();
+    }
+    ++im.stats.rt37_mat_before_direct;
+  }
   // rt12b (bloqueio revisao rt12): escolha UNICA entre exato
   // e flex (familia CT32/CT24) pelo epoch mais fresco
   // (gpu_direct_epoch_pick, prova host). A busca antiga em 2

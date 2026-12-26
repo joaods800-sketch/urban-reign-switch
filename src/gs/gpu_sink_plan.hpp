@@ -3296,6 +3296,21 @@ inline constexpr bool gpu_snapshot_show_held(
     bool snapshot_accepted, bool held_valid, bool key_match) {
   return snapshot_accepted && held_valid && key_match;
 }
+// rt37 pisca residual (Joao: rt33 GPU off sumiu, rt35 direct
+// off melhorou menor quantidade com suspect/guard 8-12/janela
+// no scanout CPU, rt36 held-view GPU+direct pisca VOLTOU gate
+// OK): desenho/materialize sob suspeita. Experimento isolado:
+// materialize_all(keep_epoch) ANTES de todo direct nao-Held
+// (Live/SnapshotLive), sincronizando RT->VRAM autoridade e
+// seed dos gaps da VRAM ja mergeada; Held intocado (sem tocar
+// epoch vivo/HUD/atlas). GPU+direct mantidos. Leitura: pisca
+// sumir/menor = divergencia RT x VRAM/materialize participava;
+// igual = desenho/materialize absolvido, foco volta selecao/
+// blit/held. Pacing pior esperado (readback/merge), nao e fps.
+inline constexpr bool gpu_rt37_materialize_before_direct(
+    GpuDirectPresentMode mode) {
+  return mode != GpuDirectPresentMode::Held;
+}
 // Bounds de copy GPU (auditoria rt25): rect fora da imagem ou
 // dims divergentes = kill contado/fallback, nunca copy fora
 // do slot/atlas (GPU fault sem nome no log).

@@ -3875,6 +3875,13 @@ int main() {
   CHECK(!gpu_snapshot_show_held(false, true, true));
   CHECK(!gpu_snapshot_show_held(true, false, true));
   CHECK(!gpu_snapshot_show_held(true, true, false));
+  // rt37: materialize antes de Live/Snapshot, nunca Held.
+  CHECK(gpu_rt37_materialize_before_direct(
+      GpuDirectPresentMode::Live));
+  CHECK(gpu_rt37_materialize_before_direct(
+      GpuDirectPresentMode::SnapshotLive));
+  CHECK(!gpu_rt37_materialize_before_direct(
+      GpuDirectPresentMode::Held));
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();

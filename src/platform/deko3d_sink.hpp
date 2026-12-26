@@ -299,6 +299,7 @@ struct Deko3dSinkStats {
   // ou Live (chave divergente/teto de 6 seguidos).
   uint64_t rt32_snapblack_held = 0, rt32_snapblack_live = 0;
   uint64_t rt36_snap_held_view = 0, rt36_snap_live_view = 0;
+  uint64_t rt37_mat_before_direct = 0, rt37_mat_fail = 0;
   uint64_t rt28_snap_cell_min_pct = 100;
   // rt28b (bloqueio GPT rt28): skip do refresh descartava
   // hud_deferred no clear. Acumulador so consumido apos
