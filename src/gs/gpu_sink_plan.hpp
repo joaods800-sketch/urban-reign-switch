@@ -3365,13 +3365,31 @@ inline constexpr bool gpu_rt43_recapture_ok(
          held_valid_same_key && content_same_since_snap &&
          vsync_advanced_since_snap && disp_same_since_snap;
 }
-// rt43c (GPT): tentativa de recaptura NAO e recaptura.
+// rt43d (GPT): tentativa de recaptura NAO e recaptura.
 // recap_ok so depois do present confirmado (cb_ok) com
 // snap_state27==1 (copia aceita; preto=2/invalido=0 recusam,
 // falha de materializacao cai em prepare/snap recusado) e
 // note_snapshot renovando o held. Gate exige recap_ok na
 // janela congelada e mat_fail=0 a parte.
-inline constexpr bool gpu_rt43c_recap_ok(
+// rt43d (GPT): gatilho de menu sem desenho do guest. Nao
+// espera o held expirar (Live parcial na tela): em desenho
+// com gate Held idade>=4 ou Live, held mesma chave, NENHUM
+// GIF novo desde o snapshot (guest parou de desenhar),
+// vsync guest avancou e DISPFB estavel, recaptura e renova
+// o held antes do teto de 6. Com GIF novo nada muda.
+inline constexpr bool gpu_rt43d_menu_recapture_ok(
+    bool drawing_phase, GpuDirectPresentMode gate_mode,
+    bool held_valid_same_key, bool content_same_since_snap,
+    bool vsync_advanced_since_snap, bool disp_same_since_snap,
+    uint64_t held_age_presents) {
+  return drawing_phase &&
+         (gate_mode == GpuDirectPresentMode::Live ||
+          (gate_mode == GpuDirectPresentMode::Held &&
+           held_age_presents >= 4)) &&
+         held_valid_same_key && content_same_since_snap &&
+         vsync_advanced_since_snap && disp_same_since_snap;
+}
+inline constexpr bool gpu_rt43d_recap_ok(
     bool recap_attempt, bool present_cb_ok, int snap_state27) {
   return recap_attempt && present_cb_ok && snap_state27 == 1;
 }

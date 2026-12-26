@@ -1100,8 +1100,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "discard_kill%llu/hudpend%llu "
       "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
-      "rt43csnap=held%llu/live%llu rt43cview=held%llu/live%llu "
-      "rt43cmat=%llu/fail%llu",
+      "rt43dsnap=held%llu/live%llu rt43dview=held%llu/live%llu "
+      "rt43dmat=%llu/fail%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1525,7 +1525,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt43c win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt43d win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1562,8 +1562,8 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt43csnap_win=held%llu/live%llu rt43cview=held%llu/live%llu "
-      "rt43cmat=%llu/fail%llu",
+      "rt43dsnap_win=held%llu/live%llu rt43dview=held%llu/live%llu "
+      "rt43dmat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
