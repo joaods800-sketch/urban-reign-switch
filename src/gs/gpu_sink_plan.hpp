@@ -2348,7 +2348,7 @@ struct GpuHeldFrameGate {
   // desenho; ver gpu_held_stale_reason). Idade contada,
   // snapshot novo e a unica renovacao.
   static constexpr uint64_t kMaxAgePresents = 12;  // rt54 telemetria
-  // rt56b (GPT): expiracao LIMITADA configuravel, nunca
+  // rt56c (GPT): expiracao LIMITADA configuravel, nunca
   // infinita (rt56) nem 12 (liveexp30 camada inteira).
   // Default 90 presents; clamp [12,600] via configure().
   static constexpr uint64_t kDefaultMaxAgePresents = 90;
@@ -2386,7 +2386,7 @@ struct GpuHeldFrameGate {
                               uint32_t fw, uint32_t p, int ww,
                               int hh) const {
     if (!drawing_phase) return GpuDirectPresentMode::SnapshotLive;
-    // rt56b: held mesma chave vale ate max_age_presents
+    // rt56c: held mesma chave vale ate max_age_presents
     // (limitado configuravel); expirado vira Live, que o
     // backend BLOQUEIA (parcial nunca exibe) e cai fallback
     // CPU contado. Renovacao so snapshot completo aceito
@@ -3658,13 +3658,33 @@ inline constexpr GpuRt43fAccepted gpu_rt44_capture_accepted(
               kind == GpuRt43fCaptureKind::NormalSnapshot,
           accepted && kind == GpuRt43fCaptureKind::Recapture};
 }
-// rt56b present parcial: em desenho, Live = RT incompleto,
+// rt56c present parcial: em desenho, Live = RT incompleto,
 // nunca exibir. Com held mesma chave gate devolve Held sem
 // expiracao; sem held/chave errada bloqueia direct e cai no
 // fallback materialize+scanout CPU (autoridade VRAM).
-inline constexpr bool gpu_rt56b_block_partial(
+inline constexpr bool gpu_rt56c_block_partial(
     bool drawing_phase, GpuDirectPresentMode mode) {
   return drawing_phase && mode == GpuDirectPresentMode::Live;
+}
+// rt56c (GPT): cpu_ok SO quando a materializacao+scanout CPU
+// entregou frame valido (tamanho exato, pixels completos).
+// Cache hit NAO e cpu_ok: contador separado cpu_cache.
+// Frame vazio/tamanho errado = cpu_fail.
+inline constexpr bool gpu_rt56c_cpu_delivery_ok(
+    uint64_t out_px, uint64_t w, uint64_t h,
+    uint64_t pixels_bytes) {
+  return w != 0 && h != 0 && out_px == w * h &&
+         pixels_bytes == w * h * 4u;
+}
+// rt56c (GPT): janela valida = Live bloqueado gerou tentativa
+// CPU na MESMA janela e toda tentativa resolveu na janela
+// (ok materializado + cache + fail), fail=0, live=0.
+inline constexpr bool gpu_rt56c_cpu_window_ok(
+    uint64_t blocked, uint64_t attempt, uint64_t ok,
+    uint64_t cache, uint64_t fail, uint64_t live) {
+  return live == 0 && fail == 0 && attempt >= blocked &&
+         attempt == ok + cache + fail &&
+         (blocked == 0 || (attempt > 0 && ok + cache > 0));
 }
 inline constexpr bool gpu_rt43d_recap_ok(
     bool recap_attempt, bool present_cb_ok, int snap_state27) {

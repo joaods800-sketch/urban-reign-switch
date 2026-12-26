@@ -3548,7 +3548,7 @@ static void test_rt28_pure() {
   CHECK(gpu_held_stale_reason(true, true, 16, 9, 6) ==
         GpuHeldStaleReason::Expired);
   CHECK(GpuHeldFrameGate::kMaxAgePresents == 12);  // rt54 telemetria
-  // rt56b (GPT): expiracao limitada configuravel (def 90,
+  // rt56c (GPT): expiracao limitada configuravel (def 90,
   // clamp 12..600); expirado=Live bloqueado; renovacao so
   // note_snapshot completo; Live parcial bloqueado.
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
@@ -3567,9 +3567,38 @@ static void test_rt28_pure() {
     g.configure_max_age(1); CHECK(g.max_age_presents==12);
     g.configure_max_age(99999); CHECK(g.max_age_presents==600);
     g.configure_max_age(30); CHECK(g.max_age_presents==30); }
-  CHECK(gpu_rt56b_block_partial(true,GpuDirectPresentMode::Live));
-  CHECK(!gpu_rt56b_block_partial(true,GpuDirectPresentMode::Held));
-  CHECK(!gpu_rt56b_block_partial(false,GpuDirectPresentMode::Live));
+  CHECK(gpu_rt56c_block_partial(true,GpuDirectPresentMode::Live));
+  CHECK(!gpu_rt56c_block_partial(true,GpuDirectPresentMode::Held));
+  CHECK(!gpu_rt56c_block_partial(false,GpuDirectPresentMode::Live));
+  // rt56c (GPT): expiracao 90 SEM snapshot novo: held vale
+  // ate snap+90, depois Live bloqueado e NAO renova sozinho
+  // (sem note_snapshot segue Live em 191/200/1000).
+  { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
+    for (uint64_t p = 101; p <= 190; ++p)
+      CHECK(g.decide(true,p,0,10,0,640,448)==
+            GpuDirectPresentMode::Held);
+    for (uint64_t p : {191ull, 200ull, 1000ull}) {
+      CHECK(g.decide(true,p,0,10,0,640,448)==
+            GpuDirectPresentMode::Live);
+      CHECK(gpu_rt56c_block_partial(
+          true, g.decide(true,p,0,10,0,640,448)));
+    } }
+  // rt56c: cpu_ok so entrega materializada valida; vazio/
+  // tamanho errado = fail. Cache separado na janela.
+  CHECK(gpu_rt56c_cpu_delivery_ok(640*448,640,448,640*448*4));
+  CHECK(!gpu_rt56c_cpu_delivery_ok(0,640,448,0));
+  CHECK(!gpu_rt56c_cpu_delivery_ok(640*448,640,448,0));
+  CHECK(!gpu_rt56c_cpu_delivery_ok(100,640,448,400));
+  CHECK(!gpu_rt56c_cpu_delivery_ok(0,0,448,0));
+  // Janela: tentativa+sucesso mesma janela, cache conta
+  // resolucao mas nao ok; fail/live/pendente reprovam.
+  CHECK(gpu_rt56c_cpu_window_ok(10,10,7,3,0,0));
+  CHECK(gpu_rt56c_cpu_window_ok(0,0,0,0,0,0));
+  CHECK(!gpu_rt56c_cpu_window_ok(10,0,0,0,0,0));
+  CHECK(!gpu_rt56c_cpu_window_ok(10,10,7,2,0,0));
+  CHECK(!gpu_rt56c_cpu_window_ok(10,10,9,0,1,0));
+  CHECK(!gpu_rt56c_cpu_window_ok(10,10,10,0,0,1));
+  CHECK(!gpu_rt56c_cpu_window_ok(10,9,9,0,0,0));
   // Clip worth: economia grande clipa, pequena merge full.
   CHECK(gpu_mat_clip_worth(10000, 60000));
   CHECK(!gpu_mat_clip_worth(40000, 60000));
@@ -4065,7 +4094,7 @@ int main() {
     GpuHeldFrameGate g43;
     g43.note_snapshot(100, 140, 64, 0, 640, 448);
     CHECK(g43.decide(true, 200, 140, 64, 0, 640, 448) ==
-          GpuDirectPresentMode::Live);  // rt56b expirado>90
+          GpuDirectPresentMode::Live);  // rt56c expirado>90
     if (gpu_rt43d_recap_ok(true, true, 1))
       g43.note_snapshot(200, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);
