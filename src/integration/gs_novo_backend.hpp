@@ -84,6 +84,12 @@ struct GsNovoBackendStats {
   // rt31 pisca: graca de 1 present nao-direct no held
   // (grace=held mantido, graceinv=2o consecutivo invalidou).
   uint64_t rt32_held_grace = 0, rt32_held_grace_inv = 0;
+  // rt35 pisca: direct present DESLIGADO forcado (GPU
+  // desenha, apresentacao scanout CPU via materialize).
+  // Joao: rt33 sink OFF pisca sumiu, rt34 GPU on shelf
+  // pisca VOLTOU (guillotine morto). Separa desenho GPU
+  // de apresentacao direct; atlas/held/HUD/grace intocados.
+  uint64_t rt35_direct_off_skips = 0;
 };
 
 class GsNovoBackend final : public GSRasterBackend {
@@ -292,7 +298,15 @@ class GsNovoBackend final : public GSRasterBackend {
     // cai p/ scanout CPU (imagem correta sempre). Flag
     // gs_gpu_direct_present_off no recomp desliga (callback nulo).
     if (!direct_present_cb_) ++stats_.rt11_direct_no_cb;
-    if (direct_present_cb_ && core_.gpu_sink() &&
+    // rt35: direct OFF forcado -- nunca tenta direct; cai
+    // sempre no fallback materialize+scanout CPU abaixo,
+    // com o sink GPU desenhando normalmente.
+    constexpr bool kRt35DirectPresentOff = true;
+    if (kRt35DirectPresentOff && direct_present_cb_ &&
+        core_.gpu_sink())
+      ++stats_.rt35_direct_off_skips;
+    if (!kRt35DirectPresentOff && direct_present_cb_ &&
+        core_.gpu_sink() &&
         dbx == 0 && dby == 0 && !core_.pending_copy_valid()) {
       ++stats_.rt11_direct_attempt;
       // rt11: c2 fixo 0/CT32 (held do scanout) quando FRAME ctx
@@ -1342,9 +1356,9 @@ class GsNovoBackend final : public GSRasterBackend {
     rt22_last_present_ = now;
     rt22_has_last_ = true;
     if ((stats_.present_count % 30u) != 0) return;
-    char line[1024];
+    char line[1152];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt34 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt35 win presents=%llu direct_win=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
       "suspect_win=%llu guard_win=%llu cum direct=%llu "
@@ -1356,7 +1370,7 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt34=grace%llu/graceinv%llu\n",
+      "rt35=grace%llu/graceinv%llu/directoff%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)(stats_.rt11_direct_prepare_fail -
@@ -1418,7 +1432,8 @@ class GsNovoBackend final : public GSRasterBackend {
                            rt28_prev_stale_key_),
       (unsigned long long)stats_.rt29_draw_streak_max,
       (unsigned long long)stats_.rt32_held_grace,
-      (unsigned long long)stats_.rt32_held_grace_inv);
+      (unsigned long long)stats_.rt32_held_grace_inv,
+      (unsigned long long)stats_.rt35_direct_off_skips);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
