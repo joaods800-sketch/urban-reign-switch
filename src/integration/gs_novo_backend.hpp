@@ -500,9 +500,9 @@ class GsNovoBackend final : public GSRasterBackend {
               rt43_snap_vsync_ = stats_.vsync_count;
               rt43_snap_disp_ = fbp;
               rt43_snap_content_valid_ = true;
-              // rt43b: recap_ok SO aqui, pos note_snapshot e
+              // rt43c: recap_ok SO aqui, pos note_snapshot e
               // snap_state27==1 confirmado neste present.
-              if (gpu_rt43b_recap_ok(rt43_recapture_this,
+              if (gpu_rt43c_recap_ok(rt43_recapture_this,
                                      cb_ok, snap_state27))
                 ++rt43_recap_ok_;
               ++stats_.rt23_snapshots;
@@ -1468,7 +1468,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt43b win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt43c win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1481,12 +1481,12 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt43b=grace%llu/graceinv%llu/directoff%llu "
-      "rt43btrans=mode%llu/key%llu/cand%llu "
-      "rt43bswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt43bwin=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/newc%llu "
-      "rt43b=recap_attempt%llu/recap_ok%llu/liveexp%llu/agewin%llu "
-      "rt43bwin2=recap_attempt%llu/recap_ok%llu/liveexp%llu\n",
+      "rt43c=grace%llu/graceinv%llu/directoff%llu "
+      "rt43ctrans=mode%llu/key%llu/cand%llu "
+      "rt43cswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt43cwin=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/newc%llu "
+      "rt43c=recap_attempt%llu/recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt43cwin2=recap_attempt%llu/recap_ok%llu/liveexp%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,

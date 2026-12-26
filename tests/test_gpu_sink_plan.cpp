@@ -3906,23 +3906,23 @@ int main() {
   CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, true, false, true, true));
   CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, true, true, false, true));
   CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, true, true, true, false));
-  // rt43b: attempt != ok. Ok so cb confirmado + snap==1.
-  CHECK(gpu_rt43b_recap_ok(true, true, 1));
-  CHECK(!gpu_rt43b_recap_ok(true, true, 2));  // preto recusado
-  CHECK(!gpu_rt43b_recap_ok(true, true, 0));  // invalido/mat fail
-  CHECK(!gpu_rt43b_recap_ok(true, false, 1)); // present nao saiu
-  CHECK(!gpu_rt43b_recap_ok(false, true, 1)); // snapshot comum
+  // rt43c: attempt != ok. Ok so cb confirmado + snap==1.
+  CHECK(gpu_rt43c_recap_ok(true, true, 1));
+  CHECK(!gpu_rt43c_recap_ok(true, true, 2));  // preto recusado
+  CHECK(!gpu_rt43c_recap_ok(true, true, 0));  // invalido/mat fail
+  CHECK(!gpu_rt43c_recap_ok(true, false, 1)); // present nao saiu
+  CHECK(!gpu_rt43c_recap_ok(false, true, 1)); // snapshot comum
   { // held renovado so via note_snapshot pos snap==1
     GpuHeldFrameGate g43;
     g43.note_snapshot(100, 140, 64, 0, 640, 448);
     CHECK(g43.decide(true, 200, 140, 64, 0, 640, 448) ==
           GpuDirectPresentMode::Live);  // expirado
-    if (gpu_rt43b_recap_ok(true, true, 1))
+    if (gpu_rt43c_recap_ok(true, true, 1))
       g43.note_snapshot(200, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);
     CHECK(g43.decide(true, 201, 140, 64, 0, 640, 448) ==
           GpuDirectPresentMode::Held);  // renovado
-    if (gpu_rt43b_recap_ok(true, true, 2))
+    if (gpu_rt43c_recap_ok(true, true, 2))
       g43.note_snapshot(300, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);  // recusada nao renova
   }
