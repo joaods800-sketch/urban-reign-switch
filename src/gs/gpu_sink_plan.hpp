@@ -2352,7 +2352,7 @@ struct GpuHeldFrameGate {
   // infinita (rt56) nem 12 (liveexp30 camada inteira).
   // rt57: default 180 (log rt56d blocked7/janela = troca
   // held->fallback CPU, resíduo do pisca); clamp [12,600].
-  static constexpr uint64_t kDefaultMaxAgePresents = 180;  // rt62: held180 rt60 (GPT bloqueou 240: repete rt58 preto)
+  static constexpr uint64_t kDefaultMaxAgePresents = 180;  // rt63: held180 rt60 (GPT bloqueou 240: repete rt58 preto)
   static constexpr uint64_t kMinMaxAgePresents = 12;
   static constexpr uint64_t kMaxMaxAgePresents = 600;
   uint64_t max_age_presents = kDefaultMaxAgePresents;
@@ -2370,7 +2370,7 @@ struct GpuHeldFrameGate {
   // sobrevive a um nao-direct isolado (chave+idade<=6 seguem
   // gateando); 2o nao-direct consecutivo invalida (cena pode
   // ter mudado de verdade; fallback preservado).
-  static constexpr int kNonDirectGrace = 3;  // rt62: grace3 rt60 (GPT bloqueou 4)
+  static constexpr int kNonDirectGrace = 3;  // rt63: grace3 rt60 (GPT bloqueou 4)
   int nondirect_streak = 0;
   void reset() { valid = false; snap_present = 0; nondirect_streak = 0; }
   void invalidate() { valid = false; nondirect_streak = 0; }
@@ -3154,16 +3154,30 @@ inline constexpr bool gpu_rt47_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg);
 }
-// rt62: subset blend "seguro" (rt61b) REVERTIDO do desenho:
-// add_plan volta a recusar TODO blend real (gpu_rt47_blend_
-// refuse, comportamento rt60 quit-ok). A funcao safe abaixo
-// fica so provada host (subset exato sem dual-source, dst
-// Zero/One, op Add, coef src em [0,1]); NAO desenha na rt62.
-inline bool gpu_rt62_blend_gpu_safe(bool abe,
-                                    uint64_t alpha_reg) {
+// rt63 quadro residente/blend GPU (diretiva Joao: blend pra
+// GPU, culpado do quit e outro): subset AMPLO exato desenha
+// no RT residente; fallback CPU so nao-seguro. Amplo =
+// equacao com forma dual-source provada (gpu_blend_state
+// supported, sem premul_unsafe) E fora do dominio dual
+// C>128 (sonda bringup reprovada no Tegra: probe px
+// 0xff7f7f7f/0xffffffff, fator Src1Alpha clampa em 1 --
+// alpha 0x44 com As>128 NAO e exato via dual e segue
+// replay CPU contado; FIX<=128 dual e dst Zero/One entram).
+// Recusa = blend real fora do amplo.
+inline bool gpu_rt63_blend_gpu_amplo(bool abe,
+                                     uint64_t alpha_reg) {
   if (!abe || gs_alpha_identity(alpha_reg)) return false;
   const GpuBlendState s = gpu_blend_state(alpha_reg);
   if (!s.supported || s.premul_unsafe) return false;
+  if (gpu_blend_c_over_128(s)) return false;
+  return true;
+}
+// Subset estreito rt61b (dst Zero/One, coef src [0,1]):
+// subconjunto do amplo, mantido p/ prova host comparativa.
+inline bool gpu_rt63_blend_gpu_safe(bool abe,
+                                    uint64_t alpha_reg) {
+  if (!gpu_rt63_blend_gpu_amplo(abe, alpha_reg)) return false;
+  const GpuBlendState s = gpu_blend_state(alpha_reg);
   if (s.op != GpuBlendOp::Add) return false;
   if (s.dst_factor != GpuBlendFactor::Zero &&
       s.dst_factor != GpuBlendFactor::One) return false;
@@ -3173,10 +3187,10 @@ inline bool gpu_rt62_blend_gpu_safe(bool abe,
   const double p1 = s.src_coef_base + s.src_coef_k * cmax;
   return p0 >= 0.0 && p0 <= 1.0 && p1 >= 0.0 && p1 <= 1.0;
 }
-inline constexpr bool gpu_rt62_blend_refuse(bool abe,
+inline constexpr bool gpu_rt63_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg) &&
-         !gpu_rt62_blend_gpu_safe(abe, alpha_reg);
+         !gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
 }
 // rt47b gate janela (GPT): recusa e replay CPU na MESMA
 // janela de log. refused/segs/replay/drawn sao deltas da
@@ -3737,40 +3751,40 @@ inline constexpr bool gpu_rt57_window_ok(
                                  cache, fail, live) &&
          max_age >= 180u && max_age <= 600u;
 }
-// rt62: fbp=0 e endereco LEGITIMO (testes held usam fbp0;
-// guard rt62 invalidava held todo present: held desenho=0,
+// rt63: fbp=0 e endereco LEGITIMO (testes held usam fbp0;
+// guard rt63 invalidava held todo present: held desenho=0,
 // pisca voltou, overlay alternava fonte). So fbw=0 invalida.
-inline constexpr bool gpu_rt62_held_black_guard(uint32_t fbp,uint32_t fbw){(void)fbp;return fbw==0u;}
-// rt62 tudo combinada (base rt57: menu pause estavel nos
+inline constexpr bool gpu_rt63_held_black_guard(uint32_t fbp,uint32_t fbw){(void)fbp;return fbw==0u;}
+// rt63 tudo combinada (base rt57: menu pause estavel nos
 // videos, quit travou de novo, missao2 nao confirmado,
 // gate rt57 falhou janela menu sem desenho 930-990).
 // Pisca: held180/grace3 rt60 intocados (240/4 bloqueados).
 // Janela elegivel p/ protecoes de desenho: submits/tris>0;
 // menu/loading sem desenho nao reprova (blend replay segue
 // exigido em qualquer janela com refused>0).
-inline constexpr bool gpu_rt62_window_ok(
+inline constexpr bool gpu_rt63_window_ok(
     uint64_t blocked, uint64_t attempt, uint64_t ok,
     uint64_t cache, uint64_t fail, uint64_t live,
     uint64_t max_age) {
   return gpu_rt56d_cpu_window_ok(blocked, attempt, ok,
                                  cache, fail, live) &&
-         max_age == 180u;  // rt62 prova held180, 240 reprova
+         max_age == 180u;  // rt63 prova held180, 240 reprova
 }
-// rt62 overlay estavel: chave quantizada em fps inteiro
+// rt63 overlay estavel: chave quantizada em fps inteiro
 // (decimos mudavam a cada present -> re-upload/pisca do
 // contador; texto V/N inteiro igual CPU e direct).
-inline constexpr uint32_t gpu_rt62_overlay_key(
+inline constexpr uint32_t gpu_rt63_overlay_key(
     uint32_t vsync_rate10, uint32_t new_rate10) {
   return ((vsync_rate10 / 10u) << 16) |
          ((new_rate10 / 10u) & 0xFFFFu);
 }
-inline constexpr bool gpu_rt62_draw_window_eligible(
+inline constexpr bool gpu_rt63_draw_window_eligible(
     uint64_t submits, uint64_t tris) {
   return submits > 0u || tris > 0u;
 }
-// rt62 ms: rb_ms exclui merge (antes rb incluia merge,
+// rt63 ms: rb_ms exclui merge (antes rb incluia merge,
 // conta dupla no log: rb med269 ja continha merge med181).
-inline constexpr uint64_t gpu_rt62_rb_excl_merge_us(
+inline constexpr uint64_t gpu_rt63_rb_excl_merge_us(
     uint64_t total_us, uint64_t merge_us) {
   return total_us > merge_us ? total_us - merge_us : 0u;
 }

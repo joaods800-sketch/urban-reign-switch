@@ -97,7 +97,7 @@ class GsNovoBackend final : public GSRasterBackend {
  public:
   GsNovoBackend() : core_(vram_) {
     // rt56d: limite do held configuravel sem rebuild:
-    // URBAN_HELD_MAX_AGE=<presents> (clamp 12..600, def 180 rt62).
+    // URBAN_HELD_MAX_AGE=<presents> (clamp 12..600, def 180 rt63).
     if (const char* e = std::getenv("URBAN_HELD_MAX_AGE"))
       held_gate_.configure_max_age(
           uint64_t(std::strtoull(e, nullptr, 10)));
@@ -353,7 +353,7 @@ class GsNovoBackend final : public GSRasterBackend {
           ++stats_.rt23_phase_complete;
           stats_.rt29_draw_streak = 0;
         }
-        if (gpu_rt62_held_black_guard(choice.fbp, choice.fbw)) held_gate_.invalidate(); // rt62 fbp0 legitimo
+        if (gpu_rt63_held_black_guard(choice.fbp, choice.fbw)) held_gate_.invalidate(); // rt63 fbp0 legitimo
         const GpuDirectPresentMode pmode_gate39 = held_gate_.decide(
             drawing_phase, stats_.present_count, choice.fbp,
             choice.fbw, choice.psm, int(w), int(h));
@@ -1529,7 +1529,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt62 id=rt62-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt63 id=rt63-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1542,14 +1542,14 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt62=grace%llu/graceinv%llu/directoff%llu "
-      "rt62trans=mode%llu/key%llu/cand%llu "
-      "rt62swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt62win=snapc%llu/snapd%llu/newc%llu "
-      "rt62=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
-      "rt62win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
-      "rt62state=false_ok%llu/true_ok%llu "
-      "rt62part_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_cache%llu/cpu_fail%llu/renew_complete%llu/max_age%llu\n",
+      "rt63=grace%llu/graceinv%llu/directoff%llu "
+      "rt63trans=mode%llu/key%llu/cand%llu "
+      "rt63swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt63win=snapc%llu/snapd%llu/newc%llu "
+      "rt63=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt63win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
+      "rt63state=false_ok%llu/true_ok%llu "
+      "rt63part_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_cache%llu/cpu_fail%llu/renew_complete%llu/max_age%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,

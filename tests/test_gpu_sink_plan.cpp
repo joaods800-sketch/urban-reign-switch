@@ -2886,7 +2886,7 @@ static void test_rt31_pure() {
     g.note_snapshot(100, 0, 10, 0, 640, 448);
     CHECK(g.note_nondirect());  // prepare_fail isolado
     CHECK(g.decide(true, 102, 0, 10, 0, 640, 448) == Mode::Held);
-    CHECK(g.note_nondirect());  // rt62 grace 3 rt60
+    CHECK(g.note_nondirect());  // rt63 grace 3 rt60
     CHECK(g.note_nondirect());
     CHECK(!g.note_nondirect());  // 4o consecutivo invalida
     CHECK(g.decide(true, 103, 0, 10, 0, 640, 448) == Mode::Live);
@@ -3554,7 +3554,7 @@ static void test_rt28_pure() {
   // clamp 12..600); expirado=Live bloqueado; renovacao so
   // note_snapshot completo; Live parcial bloqueado.
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
-    CHECK(g.max_age_presents==180);  // rt62 held180
+    CHECK(g.max_age_presents==180);  // rt63 held180
     CHECK(g.decide(true,280,0,10,0,640,448)==
           GpuDirectPresentMode::Held);
     CHECK(g.decide(true,281,0,10,0,640,448)==
@@ -3576,7 +3576,7 @@ static void test_rt28_pure() {
   // ate snap+90, depois Live bloqueado e NAO renova sozinho
   // (sem note_snapshot segue Live em 191/200/1000).
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
-    for (uint64_t p = 101; p <= 280; ++p)  // rt62 180
+    for (uint64_t p = 101; p <= 280; ++p)  // rt63 180
       CHECK(g.decide(true,p,0,10,0,640,448)==
             GpuDirectPresentMode::Held);
     for (uint64_t p : {281ull, 400ull, 1000ull}) {
@@ -3604,31 +3604,54 @@ static void test_rt28_pure() {
   CHECK(!gpu_rt56d_cpu_window_ok(10,10,9,0,1,0));
   CHECK(!gpu_rt56d_cpu_window_ok(10,10,10,0,0,1));
   CHECK(!gpu_rt56d_cpu_window_ok(10,9,9,0,0,0));
-  // rt62: grace nondirect 3, coalesce saved, janela max_age180,
+  // rt63: grace nondirect 3, coalesce saved, janela max_age180,
   // janela desenho elegivel, rb excl merge.
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
     CHECK(g.note_nondirect()); CHECK(g.note_nondirect());
     CHECK(g.note_nondirect()); CHECK(!g.note_nondirect());
     CHECK(!g.valid); }
-  CHECK(gpu_rt62_window_ok(7,7,7,0,0,0,180));
-  CHECK(!gpu_rt62_window_ok(7,7,7,0,0,0,240));  // rt62 240 bloqueado GPT
-  CHECK(gpu_rt62_overlay_key(124,9)==gpu_rt62_overlay_key(129,5));
-  CHECK(gpu_rt62_overlay_key(124,9)!=gpu_rt62_overlay_key(134,9));
-  CHECK(!gpu_rt62_window_ok(7,7,7,0,0,0,90));
-  CHECK(!gpu_rt62_window_ok(7,7,0,7,0,0,180));
-  CHECK(gpu_rt62_draw_window_eligible(107,155078));
-  CHECK(!gpu_rt62_draw_window_eligible(0,0));  // menu 930-990 rt57
-  CHECK(!gpu_rt62_held_black_guard(0,10)); // rt62 fbp0 legitimo CHECK(gpu_rt62_held_black_guard(210,0)); CHECK(!gpu_rt62_held_black_guard(210,10));
-  CHECK(gpu_rt62_rb_excl_merge_us(450000,181000)==269000);
-  CHECK(!gpu_rt62_held_black_guard(0,10)); // rt62 fbp0 legitimo CHECK(gpu_rt62_held_black_guard(210,0)); CHECK(!gpu_rt62_held_black_guard(210,10));
-  CHECK(gpu_rt62_rb_excl_merge_us(100,181)==0);
-  // rt62: subset seguro REVERTIDO (rt61b quit quebrou);
-  // add_plan usa gpu_rt47_blend_refuse: TODO blend real
-  // recusa/replay CPU, inclusive o subset safe (provado
-  // host abaixo, mas nao desenha; gpu_segs tem que ser 0).
-  CHECK(!gpu_rt62_blend_gpu_safe(true, 0x44));
-  CHECK(gpu_rt62_blend_refuse(true, 0x44));
-  CHECK(gpu_rt47_blend_refuse(true, 0x44));
+  CHECK(gpu_rt63_window_ok(7,7,7,0,0,0,180));
+  CHECK(!gpu_rt63_window_ok(7,7,7,0,0,0,240));  // rt63 240 bloqueado GPT
+  CHECK(gpu_rt63_overlay_key(124,9)==gpu_rt63_overlay_key(129,5));
+  CHECK(gpu_rt63_overlay_key(124,9)!=gpu_rt63_overlay_key(134,9));
+  CHECK(!gpu_rt63_window_ok(7,7,7,0,0,0,90));
+  CHECK(!gpu_rt63_window_ok(7,7,0,7,0,0,180));
+  CHECK(gpu_rt63_draw_window_eligible(107,155078));
+  CHECK(!gpu_rt63_draw_window_eligible(0,0));  // menu 930-990 rt57
+  CHECK(!gpu_rt63_held_black_guard(0,10)); // rt63 fbp0 legitimo CHECK(gpu_rt63_held_black_guard(210,0)); CHECK(!gpu_rt63_held_black_guard(210,10));
+  CHECK(gpu_rt63_rb_excl_merge_us(450000,181000)==269000);
+  CHECK(!gpu_rt63_held_black_guard(0,10)); // rt63 fbp0 legitimo CHECK(gpu_rt63_held_black_guard(210,0)); CHECK(!gpu_rt63_held_black_guard(210,10));
+  CHECK(gpu_rt63_rb_excl_merge_us(100,181)==0);
+  // rt63 quadro residente/blend GPU amplo (diretiva Joao):
+  // amplo exato DESENHA; 0x44 dual C>128 (sonda reprovada)
+  // recusa/replay CPU; FIX<=128 dual entra no amplo.
+  CHECK(!gpu_rt63_blend_gpu_amplo(true, 0x44));
+  CHECK(gpu_rt63_blend_refuse(true, 0x44));
+  { int amplo_n = 0, safe_n2 = 0;
+    const uint32_t srcs[] = {0u, 0xFFFFFFFFu, 0x80102030u, 0xC8FF00FFu};
+    const uint32_t dsts[] = {0u, 0xFFFFFFFFu, 0x20705040u};
+    for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+     for (int d=0;d<3;++d) for (int c=0;c<3;++c)
+      for (int fix : {0, 32, 64, 96, 128, 192, 255}) {
+        const uint64_t reg = alpha_reg(a,b,c,d,fix);
+        if (gpu_rt63_blend_gpu_safe(true, reg)) ++safe_n2;
+        if (!gpu_rt63_blend_gpu_amplo(true, reg)) continue;
+        ++amplo_n;
+        CHECK(!gpu_rt63_blend_refuse(true, reg));
+        const GpuBlendState s = gpu_blend_state(reg);
+        CHECK(s.supported && !s.premul_unsafe);
+        CHECK(!gpu_blend_c_over_128(s));
+        for (uint32_t src: srcs) for (uint32_t dst: dsts) {
+          const uint32_t exact = gs_alpha_blend_eq(
+              src, dst, decode_alpha(reg), true, false);
+          const uint32_t model = gpu_blend_model_clamped(src, dst, s);
+          for (int ch=0;ch<3;++ch)
+            CHECK(std::abs(int((model>>(8*ch))&0xFFu) -
+                           int((exact>>(8*ch))&0xFFu)) <= 1);
+        }
+      }
+    CHECK(amplo_n > safe_n2);  // amplo estritamente maior
+    std::printf("rt63 blend gpu amplo combos=%d safe=%d\n", amplo_n, safe_n2); }
   { int safe_n = 0;
     const uint32_t srcs[] = {0u, 0xFFFFFFFFu, 0x80102030u, 0xC8FF00FFu};
     const uint32_t dsts[] = {0u, 0xFFFFFFFFu, 0x20705040u};
@@ -3636,11 +3659,11 @@ static void test_rt28_pure() {
      for (int d=0;d<3;++d) for (int c=0;c<3;++c)
       for (int fix : {0, 32, 64, 96, 128, 192, 255}) {
         const uint64_t reg = alpha_reg(a,b,c,d,fix);
-        if (!gpu_rt62_blend_gpu_safe(true, reg)) continue;
+        if (!gpu_rt63_blend_gpu_safe(true, reg)) continue;
         ++safe_n;
-        // rt62: mesmo safe, add_plan recusa (rt47) e replaya CPU.
-        CHECK(gpu_rt47_blend_refuse(true, reg));
-        CHECK(!gpu_rt62_blend_refuse(true, reg));
+        // rt63: safe e subconjunto do amplo: desenha GPU.
+        CHECK(gpu_rt63_blend_gpu_amplo(true, reg));
+        CHECK(!gpu_rt63_blend_refuse(true, reg));
         const GpuBlendState s = gpu_blend_state(reg);
         CHECK(s.dst_factor==GpuBlendFactor::Zero ||
               s.dst_factor==GpuBlendFactor::One);
@@ -3654,7 +3677,7 @@ static void test_rt28_pure() {
         }
       }
     CHECK(safe_n > 0);
-    std::printf("rt62 blend gpu safe combos=%d\n", safe_n); }
+    std::printf("rt63 blend gpu safe combos=%d\n", safe_n); }
   CHECK(gpu_rt57_coalesce_saved_px(1000,700)==300);
   CHECK(gpu_rt57_coalesce_saved_px(700,1000)==0);
   CHECK(gpu_rt57_window_ok(7,7,7,0,0,0,180));
@@ -4155,7 +4178,7 @@ int main() {
     GpuHeldFrameGate g43;
     g43.note_snapshot(100, 140, 64, 0, 640, 448);
     CHECK(g43.decide(true, 400, 140, 64, 0, 640, 448) ==
-          GpuDirectPresentMode::Live);  // rt62 expirado>180
+          GpuDirectPresentMode::Live);  // rt63 expirado>180
     if (gpu_rt43d_recap_ok(true, true, 1))
       g43.note_snapshot(200, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);
