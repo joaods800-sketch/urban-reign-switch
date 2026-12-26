@@ -3407,6 +3407,48 @@ inline constexpr bool gpu_rt43e_menu_capture_ok(
       content_same_since_snap, vsync_advanced_since_snap,
       disp_same_since_snap, held_age_presents);
 }
+// rt43f (GPT): chamador completo, sem drawing_phase &&
+// externo escondendo o estado false. A decisao pura devolve
+// modo + tipo de captura; backend so aplica/conta.
+// false: NormalSnapshot (snapshot normal fase completa).
+// true: Recapture SO com todas protecoes; protecao falha =
+// None com modo Held/Live do gate, parcial nunca liberado.
+enum class GpuRt43fCaptureKind { None, NormalSnapshot, Recapture };
+struct GpuRt43fCallerDecision {
+  GpuDirectPresentMode mode;
+  GpuRt43fCaptureKind kind;
+  bool live_expired;
+};
+inline constexpr GpuRt43fCallerDecision gpu_rt43f_caller_decide(
+    bool drawing_phase, GpuDirectPresentMode gate_mode,
+    bool held_valid_same_key, bool content_same_since_snap,
+    bool vsync_advanced_since_snap, bool disp_same_since_snap,
+    uint64_t held_age_presents) {
+  if (!drawing_phase)
+    return {GpuDirectPresentMode::SnapshotLive,
+            GpuRt43fCaptureKind::NormalSnapshot, false};
+  if (gpu_rt43e_menu_capture_ok(
+          drawing_phase, gate_mode, held_valid_same_key,
+          content_same_since_snap, vsync_advanced_since_snap,
+          disp_same_since_snap, held_age_presents))
+    return {GpuDirectPresentMode::SnapshotLive,
+            GpuRt43fCaptureKind::Recapture, false};
+  const GpuDirectPresentMode mode =
+      gpu_rt42_capture_mode(drawing_phase, gate_mode);
+  return {mode, GpuRt43fCaptureKind::None,
+          mode == GpuDirectPresentMode::Live};
+}
+// false_ok/true_ok SO com captura aceita: present confirmado
+// (cb_ok) + copia aceita snap_state27==1 (preto=2/invalido=0
+// e cb falho recusam nos dois estados; None nunca conta).
+struct GpuRt43fAccepted { bool false_ok; bool true_ok; };
+inline constexpr GpuRt43fAccepted gpu_rt43f_capture_accepted(
+    GpuRt43fCaptureKind kind, bool present_cb_ok, int snap_state27) {
+  const bool accepted = present_cb_ok && snap_state27 == 1;
+  return {accepted &&
+              kind == GpuRt43fCaptureKind::NormalSnapshot,
+          accepted && kind == GpuRt43fCaptureKind::Recapture};
+}
 inline constexpr bool gpu_rt43d_recap_ok(
     bool recap_attempt, bool present_cb_ok, int snap_state27) {
   return recap_attempt && present_cb_ok && snap_state27 == 1;

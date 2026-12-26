@@ -357,34 +357,35 @@ class GsNovoBackend final : public GSRasterBackend {
         // snapshot e aceito. rt42dview=held conta essa imagem
         // exibida, nao presents em modo Held. Parcial em desenho
         // e o confundidor declarado do experimento.
-        GpuDirectPresentMode pmode23 =
-            gpu_rt42_capture_mode(drawing_phase, pmode_gate39);
-        // rt43: recaptura disparada pelo vsync do guest com
-        // DISPFB estavel e sem GIF novo desde o snapshot
-        // (menu congelado rt42d: snapc=0 agemax625 Live 30/30).
+        // rt43f (GPT): chamador completo sem drawing_phase &&
+        // externo. Decisao pura cobre os dois estados:
+        // false=NormalSnapshot, true=Recapture so com todas
+        // protecoes (GIF/DISPFB/held/idade), senao None sem
+        // liberar parcial. Backend so aplica e conta.
         const bool rt43_held_key = held_gate_.valid &&
             held_gate_.fbp == choice.fbp &&
             held_gate_.fbw == choice.fbw &&
             held_gate_.psm == choice.psm &&
             held_gate_.w == int(w) && held_gate_.h == int(h);
-        bool rt43_recapture_this = false;
-        const uint64_t rt43e_held_age = held_gate_.valid &&
+        const uint64_t rt43f_held_age = held_gate_.valid &&
                 stats_.present_count >= held_gate_.snap_present
             ? stats_.present_count - held_gate_.snap_present : 0;
-        if (drawing_phase && gpu_rt43e_menu_capture_ok(
-                drawing_phase, pmode23, rt43_held_key,
+        const GpuRt43fCallerDecision rt43f_decision =
+            gpu_rt43f_caller_decide(
+                drawing_phase, pmode_gate39, rt43_held_key,
                 rt43_snap_content_valid_ &&
                     content_seq_ == rt43_snap_content_,
                 stats_.vsync_count > rt43_snap_vsync_,
-                fbp == rt43_snap_disp_, rt43e_held_age)) {
-          pmode23 = GpuDirectPresentMode::SnapshotLive;
-          rt43_recapture_this = true;
+                fbp == rt43_snap_disp_, rt43f_held_age);
+        GpuDirectPresentMode pmode23 = rt43f_decision.mode;
+        const bool rt43_recapture_this =
+            rt43f_decision.kind ==
+            GpuRt43fCaptureKind::Recapture;
+        if (rt43_recapture_this) {
           ++rt43_recap_attempt_;
-          ++rt43e_menu_recap_attempt_;
-        } else if (drawing_phase &&
-                   pmode23 == GpuDirectPresentMode::Live) {
-          ++rt43_live_expired_;
+          ++rt43f_menu_recap_attempt_;
         }
+        if (rt43f_decision.live_expired) ++rt43_live_expired_;
         if (drawing_phase &&
             pmode23 == GpuDirectPresentMode::Live) {
           ++stats_.rt23_stale_live;
@@ -504,12 +505,18 @@ class GsNovoBackend final : public GSRasterBackend {
               rt43_snap_vsync_ = stats_.vsync_count;
               rt43_snap_disp_ = fbp;
               rt43_snap_content_valid_ = true;
-              // rt43e: recap_ok SO aqui, pos note_snapshot e
-              // snap_state27==1 confirmado neste present.
-              if (gpu_rt43d_recap_ok(rt43_recapture_this,
-                                     cb_ok, snap_state27)) {
+              // rt43f: false_ok/true_ok SO aqui, pos
+              // note_snapshot, cb_ok e snap_state27==1:
+              // false=snapshot normal aceito, true=
+              // recaptura aceita. Preto/invalido nao contam.
+              const GpuRt43fAccepted rt43f_accepted =
+                  gpu_rt43f_capture_accepted(
+                      rt43f_decision.kind, cb_ok, snap_state27);
+              if (rt43f_accepted.false_ok) ++rt43f_false_ok_;
+              if (rt43f_accepted.true_ok) {
+                ++rt43f_true_ok_;
                 ++rt43_recap_ok_;
-                ++rt43e_menu_recap_ok_;
+                ++rt43f_menu_recap_ok_;
               }
               ++stats_.rt23_snapshots;
             } else if (snap_state27 == 2) {
@@ -1474,7 +1481,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt43e win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt43f win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1487,13 +1494,13 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt43e=grace%llu/graceinv%llu/directoff%llu "
-      "rt43etrans=mode%llu/key%llu/cand%llu "
-      "rt43eswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt43ewin=snapc%llu/snapd%llu/newc%llu "
-      "rt43e=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
-      "rt43ewin2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
-      "rt43estate=false_ok%llu/true_ok%llu\n",
+      "rt43f=grace%llu/graceinv%llu/directoff%llu "
+      "rt43ftrans=mode%llu/key%llu/cand%llu "
+      "rt43fswap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt43fwin=snapc%llu/snapd%llu/newc%llu "
+      "rt43f=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt43fwin2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
+      "rt43fstate=false_ok%llu/true_ok%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1574,23 +1581,24 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(rt42d_new_complete_ - rt42d_prev_newc_),
       (unsigned long long)rt43_recap_attempt_,
       (unsigned long long)rt43_recap_ok_,
-      (unsigned long long)rt43e_menu_recap_attempt_,
-      (unsigned long long)rt43e_menu_recap_ok_,
+      (unsigned long long)rt43f_menu_recap_attempt_,
+      (unsigned long long)rt43f_menu_recap_ok_,
       (unsigned long long)rt43_live_expired_,
       (unsigned long long)rt43_age_win_max_,
       (unsigned long long)(rt43_recap_attempt_ -
                            rt43_prev_recap_attempt_),
       (unsigned long long)(rt43_recap_ok_ -
                            rt43_prev_recap_ok_),
-      (unsigned long long)(rt43e_menu_recap_attempt_ -
-                           rt43e_prev_menu_attempt_),
-      (unsigned long long)(rt43e_menu_recap_ok_ -
-                           rt43e_prev_menu_ok_),
+      (unsigned long long)(rt43f_menu_recap_attempt_ -
+                           rt43f_prev_menu_attempt_),
+      (unsigned long long)(rt43f_menu_recap_ok_ -
+                           rt43f_prev_menu_ok_),
       (unsigned long long)(rt43_live_expired_ -
                            rt43_prev_liveexp_),
-      (unsigned long long)(rt42d_new_complete_ - rt42d_prev_newc_),
-      (unsigned long long)(rt43e_menu_recap_ok_ -
-                           rt43e_prev_menu_ok_));
+      (unsigned long long)(rt43f_false_ok_ -
+                           rt43f_prev_false_ok_),
+      (unsigned long long)(rt43f_true_ok_ -
+                           rt43f_prev_true_ok_));
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1618,8 +1626,10 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42d_prev_newc_ = rt42d_new_complete_;
     rt43_prev_recap_attempt_ = rt43_recap_attempt_;
     rt43_prev_recap_ok_ = rt43_recap_ok_;
-    rt43e_prev_menu_attempt_ = rt43e_menu_recap_attempt_;
-    rt43e_prev_menu_ok_ = rt43e_menu_recap_ok_;
+    rt43f_prev_menu_attempt_ = rt43f_menu_recap_attempt_;
+    rt43f_prev_menu_ok_ = rt43f_menu_recap_ok_;
+    rt43f_prev_false_ok_ = rt43f_false_ok_;
+    rt43f_prev_true_ok_ = rt43f_true_ok_;
     rt43_prev_liveexp_ = rt43_live_expired_;
     rt43_age_win_max_ = 0;
     rt22_prev_direct_ = stats_.direct_frame;
@@ -1704,9 +1714,11 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt43_age_win_max_ = 0;
   uint64_t rt43_prev_recap_attempt_ = 0;
   uint64_t rt43_prev_recap_ok_ = 0, rt43_prev_liveexp_ = 0;
-  uint64_t rt43e_menu_recap_attempt_ = 0;
-  uint64_t rt43e_menu_recap_ok_ = 0;
-  uint64_t rt43e_prev_menu_attempt_ = 0, rt43e_prev_menu_ok_ = 0;
+  uint64_t rt43f_menu_recap_attempt_ = 0;
+  uint64_t rt43f_menu_recap_ok_ = 0;
+  uint64_t rt43f_prev_menu_attempt_ = 0, rt43f_prev_menu_ok_ = 0;
+  uint64_t rt43f_false_ok_ = 0, rt43f_true_ok_ = 0;
+  uint64_t rt43f_prev_false_ok_ = 0, rt43f_prev_true_ok_ = 0;
 };
 
 }  // namespace ur::gs
