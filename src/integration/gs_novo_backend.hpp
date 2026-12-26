@@ -1481,7 +1481,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt46 win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt46b win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1495,12 +1495,12 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
       "rt44=grace%llu/graceinv%llu/directoff%llu "
-      "rt46trans=mode%llu/key%llu/cand%llu "
+      "rt46btrans=mode%llu/key%llu/cand%llu "
       "rt44swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt46win=snapc%llu/snapd%llu/newc%llu "
-      "rt46=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
-      "rt46win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
-      "rt46state=false_ok%llu/true_ok%llu\n",
+      "rt46bwin=snapc%llu/snapd%llu/newc%llu "
+      "rt46b=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt46bwin2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
+      "rt46bstate=false_ok%llu/true_ok%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,

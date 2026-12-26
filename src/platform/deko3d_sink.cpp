@@ -293,6 +293,7 @@ struct Deko3dSink::Impl {
     uint64_t rt29_hud_drop0 = 0, rt29_hud_drop1 = 0;
     uint64_t rt29_hud_drop2 = 0;
     uint64_t rt32_snap_held = 0, rt32_snap_live = 0;
+    uint64_t rt46_scene_rects = 0, rt46_scene_px = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1100,8 +1101,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "discard_kill%llu/hudpend%llu "
       "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
-      "rt46snap=held%llu/live%llu rt46view=held%llu/live%llu "
-      "rt46mat=%llu/fail%llu rt46scene=%llu/%llupx",
+      "rt46bsnap=held%llu/live%llu rt46bview=held%llu/live%llu "
+      "rt46bmat=%llu/fail%llu rt46scene=%llu/%llupx",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1469,6 +1470,8 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt29_hud_drop2 = s.rt29_hud_drop_class[2];
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
+  cur.rt46_scene_rects = s.rt46_scene_refresh_rects;
+  cur.rt46_scene_px = s.rt46_scene_refresh_px;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
     cur.refusals[i] = s.refusals[i];
     cur.refusal_prims[i] = s.refusal_prims[i];
@@ -1527,7 +1530,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt46 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt46b win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1564,8 +1567,9 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt46snap_win=held%llu/live%llu rt46view=held%llu/live%llu "
-      "rt46mat=%llu/fail%llu rt46scene=%llu/%llupx",
+      "rt46bsnap_win=held%llu/live%llu rt46bview=held%llu/live%llu "
+      "rt46bmat=%llu/fail%llu rt46scene=%llu/%llupx "
+      "rt46scene_win=%llu/%llupx",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1744,7 +1748,11 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail,
       (unsigned long long)s.rt46_scene_refresh_rects,
-      (unsigned long long)s.rt46_scene_refresh_px);
+      (unsigned long long)s.rt46_scene_refresh_px,
+      (unsigned long long)d(cur.rt46_scene_rects,
+                            pr.rt46_scene_rects),
+      (unsigned long long)d(cur.rt46_scene_px,
+                            pr.rt46_scene_px));
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -4149,13 +4157,16 @@ bool Deko3dSink::direct_present_prepare5(
         // piscando). So rect pequeno (HUD) refresca, teto
         // total <=1/8 segue; cena contada nomeada fora.
         const int64_t frame_px = int64_t(w) * int64_t(h);
+        // rt46b: classificacao HUD/cena separada do refresh
+        // integral. hf e so telemetria do lote fresco; nao
+        // decide skip. A fatia integral (cap128/orcamento
+        // frame) decide, sem passar fresh_px pelo gate
+        // antigo <=32 rects/<=1/8 de gpu_hud_skip_reason.
         const GpuHeldHudFresh hf =
             gpu_held_hud_fresh_filter(fresh_all, frame_px);
-        // rt28b fatia priorizada <=32 rects/<=1/8: lote
-        // estourado refresca HUD e adia resto contado
-        // (390v hudrefresh0 com skip ovf/px/rect).
-        const GpuHudRefreshSlice slice =
-            gpu_rt46_held_refresh_scene(fresh_all, frame_px);
+        const GpuRt46bHeldRefresh integral =
+            gpu_rt46b_held_refresh(fresh_all, frame_px);
+        const GpuHudRefreshSlice& slice = integral.slice;
         const std::vector<GpuRect> hud_deferred =
             slice.deferred;  // rt28b: nao perder no clear
         const std::vector<GpuRect>& fresh = slice.rects;
@@ -4167,20 +4178,15 @@ bool Deko3dSink::direct_present_prepare5(
         }
         im.stats.rt27_hud_scene_px += uint64_t(hf.scene_px);
         im.stats.rt27_hud_scene_rects += hf.scene_rects;
-        // rt46: cena incluida no refresh (contado)
-        for (const GpuRect& r : slice.rects)
-          if (frame_px > 0 &&
-              r.area() > frame_px / kGpuHeldHudRectMaxFracDen) {
-            ++im.stats.rt46_scene_refresh_rects;
-            im.stats.rt46_scene_refresh_px += uint64_t(r.area());
-          }
-        im.stats.rt24b_hud_gpu_px_seen +=
-            uint64_t(fresh_px + hf.scene_px);
-        if (fresh_px + hf.scene_px > 0)
+        // rt46b: rt46scene so conta apos fence confirmada
+        // (abaixo); contar na selecao provaria intencao, nao
+        // refresh aplicado. fresh_px ja e integral (HUD+cena),
+        // somar hf.scene_px de novo duplicaria a cena.
+        im.stats.rt24b_hud_gpu_px_seen += uint64_t(fresh_px);
+        if (fresh_px > 0)
           ++im.stats.rt26_hud_redraw_seen;
-        const GpuHudSkipReason skip_reason = gpu_hud_skip_reason(
-            false, fresh_px, hf.scene_px,
-            frame_px, fresh.size());
+        const GpuHudSkipReason skip_reason =
+            integral.skip_reason;
         if (skip_reason != GpuHudSkipReason::None) {
           ++im.stats.rt24b_hud_gpu_skipped;
           ++im.stats.rt26_hud_redraw_skip;
@@ -4301,6 +4307,10 @@ bool Deko3dSink::direct_present_prepare5(
           ++im.stats.rt24b_hud_gpu_refresh;
           im.stats.rt24b_hud_gpu_rects += fresh.size();
           im.stats.rt24b_hud_gpu_px += uint64_t(fresh_px);
+          im.stats.rt46_scene_refresh_rects +=
+              integral.scene_rects;
+          im.stats.rt46_scene_refresh_px +=
+              uint64_t(integral.scene_px);
           // Area refrescada vira base do proximo held (sem
           // re-copiar o mesmo HUD a cada present).
           im.held_snap_valid_rects =

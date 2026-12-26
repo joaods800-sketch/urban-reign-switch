@@ -3138,6 +3138,44 @@ inline GpuHudRefreshSlice gpu_rt46_held_refresh_scene(
   return gpu_rt44_hud_refresh_full(
       gpu_rects_coalesce(rects), frame_px);
 }
+// rt46b (bloqueio GPT rt46): refresh integral e classificacao
+// HUD/cena sao decisoes separadas. A classificacao (>1/16 do
+// frame = cena) e so telemetria dos rects aceitos; ela NAO
+// alimenta gpu_hud_skip_reason, cujo gate antigo (<=32 rects,
+// fresh_px <=1/8) pulava o lote integral inteiro -- inclusive
+// cena de 20% do frame -- e retinha tudo. Aceitacao integral:
+// cap128 + orcamento do frame inteiro (rt44); excedente vira
+// deferred retido pelo chamador, nunca descarte.
+struct GpuRt46bHeldRefresh {
+  GpuHudRefreshSlice slice;
+  uint64_t hud_rects = 0;
+  int64_t hud_px = 0;
+  uint64_t scene_rects = 0;
+  int64_t scene_px = 0;
+  GpuHudSkipReason skip_reason = GpuHudSkipReason::None;
+};
+inline GpuRt46bHeldRefresh gpu_rt46b_held_refresh(
+    std::vector<GpuRect> rects, int64_t frame_px) {
+  GpuRt46bHeldRefresh out;
+  out.slice = gpu_rt46_held_refresh_scene(
+      std::move(rects), frame_px);
+  const int64_t scene_cap =
+      frame_px > 0 ? frame_px / kGpuHeldHudRectMaxFracDen : 0;
+  for (const GpuRect& r : out.slice.rects) {
+    if (scene_cap > 0 && r.area() > scene_cap) {
+      ++out.scene_rects;
+      out.scene_px += r.area();
+    } else {
+      ++out.hud_rects;
+      out.hud_px += r.area();
+    }
+  }
+  if (out.slice.rects.size() > 128)
+    out.skip_reason = GpuHudSkipReason::RectGate;
+  else if (frame_px <= 0 || out.slice.px > frame_px)
+    out.skip_reason = GpuHudSkipReason::PxGate;
+  return out;
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

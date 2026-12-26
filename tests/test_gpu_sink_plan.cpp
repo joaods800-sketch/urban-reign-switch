@@ -4008,6 +4008,29 @@ int main() {
     auto filt=gpu_held_hud_fresh_filter(
         {{0,0,640,224},{0,224,100,300}},640*448);
     CHECK(filt.scene_rects==1);  // contraste rt44
+    // rt46b: cena de 20% do frame aceita no refresh integral;
+    // classificacao cena e telemetria, nao passa pelo gate
+    // antigo fresh_px<=1/8 (que pulava o lote inteiro).
+    auto scene20=gpu_rt46b_held_refresh(
+        {{0,0,640,90}},640*448);  // 57600/286720 = 20,09%
+    CHECK(scene20.skip_reason==GpuHudSkipReason::None);
+    CHECK(scene20.slice.rects.size()==1 &&
+          scene20.slice.deferred_rects==0);
+    CHECK(scene20.scene_rects==1 && scene20.hud_rects==0);
+    CHECK(gpu_hud_skip_reason(false,scene20.slice.px,0,
+          640*448,1)==GpuHudSkipReason::PxGate);  // contraste
+    // >32 rects tambem aceito ate cap128; excedente adiado
+    // retido na fatia (chamador recoloca), nunca descartado.
+    std::vector<GpuRect> many46b;
+    for(int i=0;i<140;++i)
+      many46b.push_back({(i%20)*30,(i/20)*60,
+                         (i%20)*30+10,(i/20)*60+10});
+    auto cap46b=gpu_rt46b_held_refresh(many46b,640*448);
+    CHECK(cap46b.skip_reason==GpuHudSkipReason::None);
+    CHECK(cap46b.slice.rects.size()==128);
+    CHECK(cap46b.slice.deferred_rects==12 &&
+          cap46b.slice.deferred.size()==12);
+    CHECK(cap46b.hud_rects==128 && cap46b.scene_rects==0);
   }
   test_rt29_pure();
   std::printf("test_gpu_sink_plan: %s\n",
