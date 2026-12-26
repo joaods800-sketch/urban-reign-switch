@@ -1100,8 +1100,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "discard_kill%llu/hudpend%llu "
       "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
-      "rt44snap=held%llu/live%llu rt44view=held%llu/live%llu "
-      "rt44mat=%llu/fail%llu",
+      "rt45snap=held%llu/live%llu rt45view=held%llu/live%llu "
+      "rt45mat=%llu/fail%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1525,7 +1525,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt44 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt45 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1562,8 +1562,8 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt44snap_win=held%llu/live%llu rt44view=held%llu/live%llu "
-      "rt44mat=%llu/fail%llu",
+      "rt45snap_win=held%llu/live%llu rt45view=held%llu/live%llu "
+      "rt45mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -4147,11 +4147,11 @@ bool Deko3dSink::direct_present_prepare5(
         const int64_t frame_px = int64_t(w) * int64_t(h);
         const GpuHeldHudFresh hf =
             gpu_held_hud_fresh_filter(fresh_all, frame_px);
-        // rt28b fatia priorizada <=32 rects/<=1/8: lote
-        // estourado refresca HUD e adia resto contado
-        // (390v hudrefresh0 com skip ovf/px/rect).
+        // rt45: refresh inteiro sem cap/orcamento (rt44
+        // cap128/frame ainda adiava 18-257/janela); copia
+        // chunkada pelo staging, deferred sempre 0.
         const GpuHudRefreshSlice slice =
-            gpu_rt44_hud_refresh_full(hf.rects, frame_px);
+            gpu_rt45_hud_refresh_all(hf.rects);
         const std::vector<GpuRect> hud_deferred =
             slice.deferred;  // rt28b: nao perder no clear
         const std::vector<GpuRect>& fresh = slice.rects;
@@ -4167,9 +4167,8 @@ bool Deko3dSink::direct_present_prepare5(
             uint64_t(fresh_px + hf.scene_px);
         if (fresh_px + hf.scene_px > 0)
           ++im.stats.rt26_hud_redraw_seen;
-        const GpuHudSkipReason skip_reason = gpu_hud_skip_reason(
-            false, fresh_px, hf.scene_px,
-            frame_px, fresh.size());
+        const GpuHudSkipReason skip_reason =
+            gpu_rt45_hud_skip_reason(fresh_px, hf.scene_px);
         if (skip_reason != GpuHudSkipReason::None) {
           ++im.stats.rt24b_hud_gpu_skipped;
           ++im.stats.rt26_hud_redraw_skip;
@@ -4198,27 +4197,12 @@ bool Deko3dSink::direct_present_prepare5(
         else if (fresh_px > 0) {
           // RT->staging->held por rect (sem CopyImageToImage
           // no caminho provado; fila ordena, 1 fence/wait).
-          const uint32_t slot = uint32_t(im.seq % 3);
-          if (im.seq >= 3 && !im.wait_fence(slot)) {
-            im.stats.rt28b_hud_retained_fail +=
-                gpu_hud_accum_settle(
-                    im.held_redraw,
-                    GpuHudRefreshOutcome::Failed, hud_deferred)
-                    .retained;
-            im.kill("deko3d sink fence timeout (held hud gpu slot)");
-            return fallback();
-          }
-          const DkGpuAddr staging_gpu =
-              dkMemBlockGetGpuAddr(im.staging[slot]);
+          // rt45: copia em chunks (staging/cmdbuf), todos
+          // os rects no mesmo present, fence por chunk.
           DkImageView rt_view, held_view;
           dkImageViewDefaults(&rt_view,
                               &im.rt_color_[epoch_i]);
           dkImageViewDefaults(&held_view, &im.held_image);
-          DkCmdBuf cb = im.cmdbuf;
-          dkCmdBufClear(cb);
-          dkCmdBufAddMemory(cb, im.cmd_mem,
-                            slot * kCmdSlotBytes,
-                            kCmdSlotBytes);
           auto barrier24b = [](DkCmdBuf c) {
             dkCmdBufBarrier(c, DkBarrier_Full,
                             DkInvalidateFlags_L2Cache |
@@ -4227,63 +4211,85 @@ bool Deko3dSink::direct_present_prepare5(
                                 DkInvalidateFlags_Descriptors |
                                 DkInvalidateFlags_Zcull);
           };
-          barrier24b(cb);
-          uint32_t off = 0;
-          std::vector<uint32_t> offs;
-          for (const GpuRect& r : fresh) {
-            offs.push_back(off);
-            const DkImageRect rect{uint32_t(r.x0),
-                                   uint32_t(r.y0), 0,
-                                   uint32_t(r.x1 - r.x0),
-                                   uint32_t(r.y1 - r.y0), 1};
-            const DkCopyBuf buf{staging_gpu + kOffColor +
-                                    off * 4,
-                                0, 0};
-            dkCmdBufCopyImageToBuffer(cb, &rt_view, &rect,
-                                      &buf, 0);
-            off += uint32_t(r.area());
+          const auto chunks = gpu_rt45_hud_copy_chunks(
+              fresh, int64_t(kRegionBytes / 4));
+          uint64_t hw_us_total = 0;
+          for (const auto& ch : chunks) {
+            const uint32_t slot = uint32_t(im.seq % 3);
+            if (im.seq >= 3 && !im.wait_fence(slot)) {
+              im.stats.rt28b_hud_retained_fail +=
+                  gpu_hud_accum_settle(
+                      im.held_redraw,
+                      GpuHudRefreshOutcome::Failed,
+                      hud_deferred).retained;
+              im.kill("deko3d sink fence timeout (held hud gpu slot)");
+              return fallback();
+            }
+            const DkGpuAddr staging_gpu =
+                dkMemBlockGetGpuAddr(im.staging[slot]);
+            DkCmdBuf cb = im.cmdbuf;
+            dkCmdBufClear(cb);
+            dkCmdBufAddMemory(cb, im.cmd_mem,
+                              slot * kCmdSlotBytes,
+                              kCmdSlotBytes);
+            barrier24b(cb);
+            uint32_t off = 0;
+            std::vector<uint32_t> offs;
+            for (size_t i = ch.first; i < ch.second; ++i) {
+              const GpuRect& r = fresh[i];
+              offs.push_back(off);
+              const DkImageRect rect{uint32_t(r.x0),
+                                     uint32_t(r.y0), 0,
+                                     uint32_t(r.x1 - r.x0),
+                                     uint32_t(r.y1 - r.y0), 1};
+              const DkCopyBuf buf{staging_gpu + kOffColor +
+                                      off * 4, 0, 0};
+              dkCmdBufCopyImageToBuffer(cb, &rt_view, &rect,
+                                        &buf, 0);
+              off += uint32_t(r.area());
+            }
+            barrier24b(cb);
+            for (size_t i = ch.first; i < ch.second; ++i) {
+              const GpuRect r = fresh[i];
+              const DkImageRect rect{uint32_t(r.x0),
+                                     uint32_t(r.y0), 0,
+                                     uint32_t(r.x1 - r.x0),
+                                     uint32_t(r.y1 - r.y0), 1};
+              const DkCopyBuf buf{
+                  staging_gpu + kOffColor +
+                      offs[i - ch.first] * 4, 0, 0};
+              dkCmdBufCopyBufferToImage(cb, &buf, &held_view,
+                                        &rect, 0);
+            }
+            barrier24b(cb);
+            const DkCmdList list = dkCmdBufFinishList(cb);
+            {
+              std::unique_lock<std::mutex> lock;
+              if (!im.own_queue_created && im.submit_mutex)
+                lock = std::unique_lock<std::mutex>(
+                    *im.submit_mutex);
+              dkQueueSubmitCommands(im.queue, list);
+              dkQueueSignalFence(im.queue, &im.fences[slot],
+                                 true);
+              im.fence_used[slot] = true;
+              im.fence_ts[slot] = Clock::now();
+              im.fence_ts_valid[slot] = true;
+              dkQueueFlush(im.queue);
+            }
+            ++im.seq;
+            const auto t_hw = Clock::now();
+            if (!im.wait_fence(slot)) {
+              im.stats.rt28b_hud_retained_fail +=
+                  gpu_hud_accum_settle(
+                      im.held_redraw,
+                      GpuHudRefreshOutcome::Failed,
+                      hud_deferred).retained;
+              im.kill("deko3d sink fence timeout (held hud gpu)");
+              return fallback();
+            }
+            hw_us_total += us_since(t_hw);
           }
-          barrier24b(cb);
-          for (size_t i = 0; i < fresh.size(); ++i) {
-            const GpuRect r = fresh[i];
-            const DkImageRect rect{uint32_t(r.x0),
-                                   uint32_t(r.y0), 0,
-                                   uint32_t(r.x1 - r.x0),
-                                   uint32_t(r.y1 - r.y0), 1};
-            const DkCopyBuf buf{staging_gpu + kOffColor +
-                                    offs[i] * 4,
-                                0, 0};
-            dkCmdBufCopyBufferToImage(cb, &buf, &held_view,
-                                      &rect, 0);
-          }
-          barrier24b(cb);
-          const DkCmdList list = dkCmdBufFinishList(cb);
-          {
-            std::unique_lock<std::mutex> lock;
-            if (!im.own_queue_created && im.submit_mutex)
-              lock = std::unique_lock<std::mutex>(
-                  *im.submit_mutex);
-            dkQueueSubmitCommands(im.queue, list);
-            dkQueueSignalFence(im.queue, &im.fences[slot],
-                               true);
-            im.fence_used[slot] = true;
-            im.fence_ts[slot] = Clock::now();
-            im.fence_ts_valid[slot] = true;
-            dkQueueFlush(im.queue);
-          }
-          ++im.seq;
-          const auto t_hw = Clock::now();
-          if (!im.wait_fence(slot)) {
-            // Copia submetida sem confirmacao: NAO consome.
-            im.stats.rt28b_hud_retained_fail +=
-                gpu_hud_accum_settle(
-                    im.held_redraw,
-                    GpuHudRefreshOutcome::Failed, hud_deferred)
-                    .retained;
-            im.kill("deko3d sink fence timeout (held hud gpu)");
-            return fallback();
-          }
-          const uint64_t hw_us = us_since(t_hw);
+          const uint64_t hw_us = hw_us_total;
           im.stats.rt24_held_wait_us += hw_us;
           im.stats.rt24_held_wait_max_us = std::max(
               im.stats.rt24_held_wait_max_us, hw_us);

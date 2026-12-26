@@ -3101,14 +3101,17 @@ inline GpuHudRefreshSlice gpu_hud_refresh_slice(
   }
   return out;
 }
-// rt44 experimento desenho residual/HUD pendente: log rt43f
-// huddefer 696-2071/janela hudpend ate 83 -- refresh fatiado
-// 32 rects/1-8 frame atualiza HUD/menu parcial por present,
-// resto adiado = parte velha alternando (pisca). Refresh
-// inteiro num present: cap128 (cap do acumulador), orcamento
-// frame inteiro; adiado so alem disso, contado igual.
-inline GpuHudRefreshSlice gpu_rt44_hud_refresh_full(
-    std::vector<GpuRect> rects, int64_t frame_px) {
+// rt44 tela Joao: melhora absurda, restam ~30% artefatos,
+// menu pause quase nao buga, cenario menor. Log rt44:
+// huddefer_win 18-257 nas janelas de combate -- cap128 e
+// orcamento frame inteiro ainda adiavam parte do refresh.
+// rt45: SEM cap e SEM orcamento, todo rect entra no mesmo
+// present (deferred sempre 0); staging/cmdbuf limitam so
+// o chunk de copia (gpu_rt45_hud_copy_chunks), nunca o
+// conjunto refrescado. Skip antigo rect>32/px>1-8 tambem
+// sai: com refresh inteiro ele recusaria o lote todo.
+inline GpuHudRefreshSlice gpu_rt45_hud_refresh_all(
+    std::vector<GpuRect> rects) {
   GpuHudRefreshSlice out;
   std::sort(rects.begin(), rects.end(),
             [](GpuRect a, GpuRect b) {
@@ -3116,13 +3119,36 @@ inline GpuHudRefreshSlice gpu_rt44_hud_refresh_full(
             });
   for (const GpuRect& r : rects) {
     if (r.empty()) continue;
-    if (out.rects.size() < 128 && frame_px > 0 &&
-        out.px + r.area() <= frame_px) {
-      out.rects.push_back(r); out.px += r.area();
-    } else {
-      ++out.deferred_rects; out.deferred_px += r.area();
-      out.deferred.push_back(r);
+    out.rects.push_back(r); out.px += r.area();
+  }
+  return out;
+}
+inline constexpr GpuHudSkipReason gpu_rt45_hud_skip_reason(
+    int64_t small_px, int64_t scene_px) {
+  if (small_px <= 0)
+    return scene_px > 0 ? GpuHudSkipReason::SceneOnly
+                        : GpuHudSkipReason::None;
+  return GpuHudSkipReason::None;
+}
+// Chunks de copia [begin,end): soma px <= cap_px do staging
+// e <=512 rects/chunk (cmdbuf); rect sozinho maior que o
+// cap vai sozinho (frame <=1024x512=cap, nao estoura).
+inline std::vector<std::pair<size_t, size_t>>
+gpu_rt45_hud_copy_chunks(const std::vector<GpuRect>& rects,
+                         int64_t cap_px) {
+  std::vector<std::pair<size_t, size_t>> out;
+  size_t begin = 0;
+  while (begin < rects.size()) {
+    size_t end = begin;
+    int64_t px = 0;
+    while (end < rects.size() && end - begin < 512 &&
+           (end == begin || cap_px <= 0 ||
+            px + rects[end].area() <= cap_px)) {
+      px += rects[end].area();
+      ++end;
     }
+    out.push_back({begin, end});
+    begin = end;
   }
   return out;
 }
@@ -3432,7 +3458,7 @@ inline constexpr bool gpu_rt43e_menu_capture_ok(
       content_same_since_snap, vsync_advanced_since_snap,
       disp_same_since_snap, held_age_presents);
 }
-// rt44 (GPT): chamador completo, sem drawing_phase &&
+// rt45 (GPT): chamador completo, sem drawing_phase &&
 // externo escondendo o estado false. A decisao pura devolve
 // modo + tipo de captura; backend so aplica/conta.
 // false: NormalSnapshot (snapshot normal fase completa).
@@ -3444,7 +3470,7 @@ struct GpuRt43fCallerDecision {
   GpuRt43fCaptureKind kind;
   bool live_expired;
 };
-inline constexpr GpuRt43fCallerDecision gpu_rt44_caller_decide(
+inline constexpr GpuRt43fCallerDecision gpu_rt45_caller_decide(
     bool drawing_phase, GpuDirectPresentMode gate_mode,
     bool held_valid_same_key, bool content_same_since_snap,
     bool vsync_advanced_since_snap, bool disp_same_since_snap,
@@ -3467,7 +3493,7 @@ inline constexpr GpuRt43fCallerDecision gpu_rt44_caller_decide(
 // (cb_ok) + copia aceita snap_state27==1 (preto=2/invalido=0
 // e cb falho recusam nos dois estados; None nunca conta).
 struct GpuRt43fAccepted { bool false_ok; bool true_ok; };
-inline constexpr GpuRt43fAccepted gpu_rt44_capture_accepted(
+inline constexpr GpuRt43fAccepted gpu_rt45_capture_accepted(
     GpuRt43fCaptureKind kind, bool present_cb_ok, int snap_state27) {
   const bool accepted = present_cb_ok && snap_state27 == 1;
   return {accepted &&
