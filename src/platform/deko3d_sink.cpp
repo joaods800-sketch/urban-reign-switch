@@ -297,6 +297,7 @@ struct Deko3dSink::Impl {
     uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
     uint64_t rt47b_drawn = 0;
     uint64_t rt48_cross = 0, rt48_flush = 0, rt48_kept = 0;
+    uint64_t rt49_fixed = 0, rt49_test = 0, rt49_write = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1477,6 +1478,9 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt48_cross = s.rt48_order_cross;
   cur.rt48_flush = s.rt48_order_flush;
   cur.rt48_kept = s.rt48_order_kept;
+  cur.rt49_fixed = s.rt49_z_fixed;
+  cur.rt49_test = s.rt49_z_test;
+  cur.rt49_write = s.rt49_z_write;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1537,7 +1541,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt48 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt49 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1574,11 +1578,12 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt48snap_win=held%llu/live%llu rt48view=held%llu/live%llu "
-      "rt48blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt48blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt48order_win=cross%llu/flush%llu/kept%llu "
-      "rt48mat=%llu/fail%llu",
+      "rt49snap_win=held%llu/live%llu rt49view=held%llu/live%llu "
+      "rt49blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt49blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt49order_win=cross%llu/flush%llu/kept%llu "
+      "rt49z_win=fixed%llu/test%llu/write%llu "
+      "rt49mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1767,6 +1772,9 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt48_cross, pr.rt48_cross),
       (unsigned long long)d(cur.rt48_flush, pr.rt48_flush),
       (unsigned long long)d(cur.rt48_kept, pr.rt48_kept),
+      (unsigned long long)d(cur.rt49_fixed, pr.rt49_fixed),
+      (unsigned long long)d(cur.rt49_test, pr.rt49_test),
+      (unsigned long long)d(cur.rt49_write, pr.rt49_write),
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
@@ -2615,7 +2623,13 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         seg.zwrite = false; seg.color_mask &= 0x7u;
       } else if (afail == 2) seg.color_mask = 0;      // ZbOnly
     }
-    seg.zfunc = g.zfunc;
+    seg.zfunc = gs::gpu_rt49_z_effective_func(g.ztest, g.zfunc);
+    if (pass == 0) {
+      if (gs::gpu_rt49_z_fixed(g.ztest, g.zwrite, g.zfunc))
+        ++stats.rt49_z_fixed;
+      if (g.ztest && g.zfunc != 1u) ++stats.rt49_z_test;
+      if (g.zwrite) ++stats.rt49_z_write;
+    }
     // rt11: ztest!=ALWAYS rejeita pixel: cor tem que semear
     // mesmo sprite/full-cover, senao merge devolve lixo do RT.
     const bool seed_z = g.ztest && g.zfunc != 1u;

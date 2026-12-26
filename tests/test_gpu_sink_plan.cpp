@@ -3979,6 +3979,17 @@ int main() {
   CHECK(gpu_rt48_order_window_ok(0, 0, 0));          // janela menu isenta
   CHECK(!gpu_rt48_order_window_ok(135, 0, 0));       // blend sem cross: nao rodou
   CHECK(!gpu_rt48_order_window_ok(135, 120, 119));   // cruzou sem flush
+  // rt49: ZTE off + zwrite + ZTST residual -> ALWAYS (CPU aceita)
+  CHECK(gpu_rt49_z_effective_func(false, 2) == 1u);
+  CHECK(gpu_rt49_z_effective_func(false, 3) == 1u);
+  CHECK(gpu_rt49_z_effective_func(true, 2) == 2u);   // teste real intacto
+  CHECK(gpu_rt49_z_effective_func(true, 3) == 3u);
+  CHECK(gpu_rt49_z_fixed(false, true, 2));
+  CHECK(!gpu_rt49_z_fixed(true, true, 2));
+  CHECK(!gpu_rt49_z_fixed(false, false, 2));
+  CHECK(!gpu_rt49_z_fixed(false, true, 1));
+  CHECK(gpu_rt49_z_window_ok(5));
+  CHECK(!gpu_rt49_z_window_ok(0));  // nao exercitada
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado

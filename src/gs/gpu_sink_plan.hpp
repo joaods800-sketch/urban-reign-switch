@@ -3176,6 +3176,27 @@ inline constexpr bool gpu_rt48_order_window_ok(
   return refused_win == 0 ||
          (cross_win > 0 && flush_win >= cross_win);
 }
+// rt49 experimento profundidade Z, base rt48 (alguma melhora,
+// ainda pisca em preto). Fato de codigo: seg.use_z liga
+// depthTestEnable tambem p/ zwrite sem ztest (ZTE off) e
+// seg.zfunc herdava o ZTST cru (GEQUAL/GREATER residual):
+// GPU rejeitava pixel que a CPU aceita (pipe: ztest off nunca
+// rejeita, so escreve) = buraco preto onde a cena redesenha.
+// Experimento unico: func efetiva = ztest ? ZTST : ALWAYS;
+// ztest ligado inalterado. HUD/blend/ordem/atlas/ABA intactos.
+// Gate janela: fixed>0 (mecanismo rodou; fixed=0 = hipotese
+// nao exercitada, gate falha nomeado).
+inline constexpr uint32_t gpu_rt49_z_effective_func(
+    bool ztest, uint32_t zfunc) {
+  return ztest ? zfunc : 1u;  // 1 ALWAYS
+}
+inline constexpr bool gpu_rt49_z_fixed(bool ztest, bool zwrite,
+                                       uint32_t zfunc) {
+  return !ztest && zwrite && zfunc != 1u;
+}
+inline constexpr bool gpu_rt49_z_window_ok(uint64_t fixed_win) {
+  return fixed_win > 0;
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

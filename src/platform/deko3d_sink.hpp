@@ -120,6 +120,9 @@ struct Deko3dSinkStats {
   // completo antes do replay CPU; kept = sem cruzamento (parcial).
   uint64_t rt48_order_cross = 0, rt48_order_flush = 0;
   uint64_t rt48_order_kept = 0;
+  // rt49: segs zwrite sem ztest com ZTST residual corrigidos
+  // p/ ALWAYS; test/write = segs com teste real / escrita Z.
+  uint64_t rt49_z_fixed = 0, rt49_z_test = 0, rt49_z_write = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
   uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
   uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;
