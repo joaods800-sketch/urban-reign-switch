@@ -3345,6 +3345,26 @@ inline constexpr GpuDirectPresentMode gpu_rt42_capture_mode(
              ? GpuDirectPresentMode::Held
              : gate_mode;
 }
+// rt43 (log rt42d Joao): DISPFB nunca transiciona no combate
+// (disp0 log inteiro, disp=140/10 copia, frame=0/0) e no menu
+// do combate a fase completa nunca vem (draw30/complete0,
+// snapc/newc=0, agemax625): held expira e o Live parcial vai
+// pra tela 30/30. O swap do guest nao e transicao de DISPFB;
+// o sinal de frame pronto disponivel e vsync do guest com
+// DISPFB estavel e NENHUM GIF novo desde o snapshot (guest
+// parou de desenhar = frame completo parado). Nesse caso
+// recaptura SnapshotLive (renova held) em vez de Live
+// expirado. Com GIF novo (combate desenhando) nada muda:
+// rt42 segue, captura so fase completa, nunca parcial.
+inline constexpr bool gpu_rt43_recapture_ok(
+    bool drawing_phase, GpuDirectPresentMode gate_mode,
+    bool held_valid_same_key, bool content_same_since_snap,
+    bool vsync_advanced_since_snap, bool disp_same_since_snap) {
+  return drawing_phase &&
+         gate_mode == GpuDirectPresentMode::Live &&
+         held_valid_same_key && content_same_since_snap &&
+         vsync_advanced_since_snap && disp_same_since_snap;
+}
 inline constexpr int gpu_rt38_source_transition(
     int prev_mode, int cur_mode) {
   if (prev_mode < 0 || prev_mode == cur_mode) return 0;

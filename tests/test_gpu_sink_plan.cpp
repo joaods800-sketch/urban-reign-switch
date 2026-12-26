@@ -3897,6 +3897,15 @@ int main() {
   CHECK(gpu_rt42_capture_mode(true, GpuDirectPresentMode::Held) == GpuDirectPresentMode::Held);
   CHECK(gpu_rt42_capture_mode(true, GpuDirectPresentMode::Live) == GpuDirectPresentMode::Live);
   CHECK(gpu_rt42_capture_mode(true, GpuDirectPresentMode::SnapshotLive) == GpuDirectPresentMode::Held);
+  // rt43: recaptura so desenho+Live expirado+held mesma chave
+  // +sem GIF novo+vsync avancou+DISPFB estavel.
+  CHECK(gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, true, true, true, true));
+  CHECK(!gpu_rt43_recapture_ok(false, GpuDirectPresentMode::Live, true, true, true, true));
+  CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Held, true, true, true, true));
+  CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, false, true, true, true));
+  CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, true, false, true, true));
+  CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, true, true, false, true));
+  CHECK(!gpu_rt43_recapture_ok(true, GpuDirectPresentMode::Live, true, true, true, false));
   test_rt24_pure();
   test_rt24b_pure();
   test_rt24c_pure();
