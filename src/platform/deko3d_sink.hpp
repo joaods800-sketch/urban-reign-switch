@@ -114,10 +114,11 @@ struct Deko3dSinkStats {
   uint64_t rt47_blend_refused = 0, rt47_blend_refused_segs = 0;
   uint64_t rt47_blend_drawn_segs = 0;  // rt63: so blend NAO-seguro desenhado (tem que ficar 0)
   uint64_t rt63_blend_gpu_segs = 0;  // rt63 33ms subset seguro GPU
-  // rt64 residente completo: blend exato feedback (0x44
+  // rt65 residente completo: blend exato feedback (0x44
   // incluso), copia GPU da regiao, alloc da imagem feedback.
-  uint64_t rt64_exact_segs = 0, rt64_exact_copy_kb = 0;
-  uint64_t rt64_exact_alloc_ok = 0;
+  uint64_t rt65_exact_segs = 0, rt65_exact_copy_kb = 0;
+  uint64_t rt65_amplo_segs = 0;  // rt65 amplo dual sem copia
+  uint64_t rt65_exact_alloc_ok = 0;
   // rt47b: batches blend recusados replayados CPU (core
   // reporta via note_rt47b_blend_replay).
   uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;

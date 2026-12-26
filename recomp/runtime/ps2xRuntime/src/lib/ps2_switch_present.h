@@ -55,14 +55,12 @@ namespace ps2_switch_present
     // (cumulative microseconds). False when no threaded GS backend is live
     // or the inner backend has no band pool.
     bool gsBandStats(uint64_t &coordWaitUs, uint64_t &bandIdleUs);
-    // v10: FPS overlay (PROGRESS.md §8.43) — the host loop pushes the measured
-    // vsync rate (tenths of vsync/s, ~2s window) 1x/s; present() draws it in
-    // the top-left corner of the software RGBA frame before either backend
-    // (deko3d or framebuffer) copies it, so it shows on both.
+    // rt65: overlay "<fps> FPS" verde canto superior esquerdo,
+    // L3+R3 liga/desliga. FPS medido na camada de present:
+    // presents bem-sucedidos/s (direct + software, janela
+    // 500 ms), nunca vsync guest. Setters legados ficam p/
+    // compatibilidade do host loop, sem alimentar o overlay.
     void setVsyncRate(uint32_t tenthsPerSecond);
-    // v18.0: quadros NOVOS exibidos/s (geracao de conteudo, tenths) —
-    // o "N" do overlay ao lado do "V" (vsync produzido/s). A discrepancia
-    // tela x contador fica visivel na propria tela.
     void setNewFrameRate(uint32_t tenthsPerSecond);
     // v17.1: timestamp (us, relógio monotônico) do último pad press
     // publicado ao jogo; o backend mede press->present seguinte nos
@@ -91,7 +89,7 @@ namespace ps2_switch_present
     //                        existe (sem espera nova; o ultimo
     //                        quadro da sessao nao e hasheado). No
     //                        present software hasheia o frame RGBA
-    //                        ANTES do overlay V/N. Custo so com a
+    //                        ANTES do overlay FPS. Custo so com a
     //                        flag; imagem padrao inalterada.
     //   gs_present_barrier — DkBarrier_Full + invalidacao total antes
     //                        do blit do present (testa hazard
@@ -112,7 +110,7 @@ namespace ps2_switch_present
         uint64_t srcDimChanges = 0;    // src/disp do present direto mudou
         uint64_t srcOffsetPresents = 0; // srcX/srcY != 0 no present direto
         uint64_t dstRectChanges = 0;   // retangulo aspect-fit mudou
-        uint64_t overlayUploads = 0;   // re-upload da textura V/N
+        uint64_t overlayUploads = 0;   // re-upload da textura FPS
         uint64_t barrierPresents = 0;  // blits com gs_present_barrier
         uint64_t hashFrames = 0;       // quadros hasheados (flag hash)
         uint64_t hashChanged = 0;      // >=1 regiao diferente do anterior

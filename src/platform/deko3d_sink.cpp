@@ -177,7 +177,7 @@ struct Deko3dSink::Impl {
     return discarded;
   }
   DkMemBlock tex_mem = nullptr, desc_mem = nullptr;
-  // rt64 feedback blend exato: copia GPU da regiao do RT.
+  // rt65 feedback blend exato: copia GPU da regiao do RT.
   DkMemBlock feedback_mem = nullptr;
   DkImage feedback_image{};
   bool feedback_ok = false;
@@ -207,7 +207,7 @@ struct Deko3dSink::Impl {
     GpuRect region{};                 // scissor do draw
     std::vector<GpuRect> subrects;    // bboxes tris: seed/dirty
     bool abe = false, use_z = false, zwrite = false, dual = false;
-    bool blend_exact = false;  // rt64 feedback shader
+    bool blend_exact = false;  // rt65 feedback shader
     uint32_t color_mask = 0xFu;  // FBMSK byte-mask / dual-pass
     uint64_t tex_key = 0;
     bool seed_color = true, seed_depth = false;
@@ -304,7 +304,7 @@ struct Deko3dSink::Impl {
     uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
     uint64_t rt47b_drawn = 0;
     uint64_t rt63_blend_gpu = 0;
-    uint64_t rt64_exact = 0, rt64_copy_kb = 0;
+    uint64_t rt65_exact = 0, rt65_copy_kb = 0;
     uint64_t rt48_cross = 0, rt48_flush = 0, rt48_kept = 0;
     uint64_t rt49_fixed = 0, rt49_test = 0, rt49_write = 0;
     uint64_t rt52_gequal = 0, rt52_bias = 0;
@@ -641,13 +641,13 @@ bool Deko3dSink::init() {
   if (make_image(im.device, DkImageFormat_RGBA8_Unorm, kGpuRtMaxW,
                  kGpuRtMaxH, rt_flags, im.held_mem, im.held_image))
     im.stats.rt23_held_alloc_ok = 1;
-  // rt64 feedback blend exato (1024x512 RGBA8): falha nao
+  // rt65 feedback blend exato (1024x512 RGBA8): falha nao
   // mata init; blend exato recusa contado p/ replay CPU.
   if (make_image(im.device, DkImageFormat_RGBA8_Unorm, kGpuRtMaxW,
                  kGpuRtMaxH, rt_flags, im.feedback_mem,
                  im.feedback_image)) {
     im.feedback_ok = true;
-    im.stats.rt64_exact_alloc_ok = 1;
+    im.stats.rt65_exact_alloc_ok = 1;
   }
   // Descritores: 1 imagem (textura) + 1 sampler nearest/clamp
   // (wrap repeat/clamp e manual no shader via texelFetch).
@@ -676,7 +676,7 @@ bool Deko3dSink::init() {
   dkImageViewDefaults(&tex_view, &im.tex_image);
   dkImageDescriptorInitialize(
       reinterpret_cast<DkImageDescriptor*>(desc), &tex_view, false, false);
-  // rt64: descritor 1 = feedback (uDst); sem alloc, aponta
+  // rt65: descritor 1 = feedback (uDst); sem alloc, aponta
   // p/ atlas (shader exato nunca roda: add_plan recusa).
   DkImageView fb_view;
   dkImageViewDefaults(&fb_view,
@@ -1514,8 +1514,8 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt47b_replay_fail = s.rt47b_replay_fail;
   cur.rt47b_drawn = s.rt47_blend_drawn_segs;
   cur.rt63_blend_gpu = s.rt63_blend_gpu_segs;
-  cur.rt64_exact = s.rt64_exact_segs;
-  cur.rt64_copy_kb = s.rt64_exact_copy_kb;
+  cur.rt65_exact = s.rt65_exact_segs;
+  cur.rt65_copy_kb = s.rt65_exact_copy_kb;
   cur.rt48_cross = s.rt48_order_cross;
   cur.rt48_flush = s.rt48_order_flush;
   cur.rt48_kept = s.rt48_order_kept;
@@ -1597,7 +1597,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt64 id=rt64-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt65 id=rt65-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1634,17 +1634,17 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt64snap_win=held%llu/live%llu rt64view=held%llu/live%llu "
-      "rt64_blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt64_blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt64order_win=cross%llu/flush%llu/kept%llu "
-      "rt64z_win=fixed%llu/test%llu/write%llu "
-      "rt64_bias_win=gequal%llu/bias%llu "
+      "rt65snap_win=held%llu/live%llu rt65view=held%llu/live%llu "
+      "rt65_blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt65_blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt65order_win=cross%llu/flush%llu/kept%llu "
+      "rt65z_win=fixed%llu/test%llu/write%llu "
+      "rt65_bias_win=gequal%llu/bias%llu "
       "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
-      "rt64_all_win=coal_saved_px%llu/coal_calls%llu "
-      "rt64_blendgpu_win=gpu_segs%llu/exact_segs%llu/unsafe_drawn%llu/seed_kb%llu/rb_kb%llu/copy_kb%llu "
-      "rt64res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
-      "rt64mat=%llu/fail%llu",
+      "rt65_all_win=coal_saved_px%llu/coal_calls%llu "
+      "rt65_blendgpu_win=gpu_segs%llu/exact_segs%llu/amplo_segs%llu/unsafe_drawn%llu/seed_kb%llu/rb_kb%llu/copy_kb%llu "
+      "rt65res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
+      "rt65mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1851,12 +1851,14 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt53_ord_kept, pr.rt53_ord_kept),
       (unsigned long long)d(cur.rt57_coal_saved, pr.rt57_coal_saved),
       (unsigned long long)d(cur.rt57_coal_calls, pr.rt57_coal_calls),
+      (unsigned long long)(d(cur.rt63_blend_gpu, pr.rt63_blend_gpu) +
+                           d(cur.rt65_exact, pr.rt65_exact)),
+      (unsigned long long)d(cur.rt65_exact, pr.rt65_exact),
       (unsigned long long)d(cur.rt63_blend_gpu, pr.rt63_blend_gpu),
-      (unsigned long long)d(cur.rt64_exact, pr.rt64_exact),
       (unsigned long long)d(cur.rt47b_drawn, pr.rt47b_drawn),
       (unsigned long long)d(cur.seed_kb, pr.seed_kb),
       (unsigned long long)d(cur.rb_kb, pr.rb_kb),
-      (unsigned long long)d(cur.rt64_copy_kb, pr.rt64_copy_kb),
+      (unsigned long long)d(cur.rt65_copy_kb, pr.rt65_copy_kb),
       (unsigned long long)d(cur.rt52_bias, pr.rt52_bias),
       (unsigned long long)d(cur.rt53_fill, pr.rt53_fill),
       (unsigned long long)d(cur.rt53_interp, pr.rt53_interp),
@@ -1922,7 +1924,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (stats.dead) return GpuSinkRefusal::Dead;
   const GpuSinkRefusal valid = gpu_plan_validate(plan);
   if (valid != GpuSinkRefusal::None) return valid;
-  // rt64 residente completo (ordem Joao): blend real valido
+  // rt65 residente completo (ordem Joao): blend real valido
   // DESENHA exato no RT via feedback GPU (0x44/premul/Ad/
   // PABE/COLCLAMP inclusos, sem materialize/replay/reseed);
   // recusa so equacao invalida ou feedback sem alloc.
@@ -1930,9 +1932,9 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   {
     uint64_t real_segs = 0;
     for (const GpuSegState& g : plan.tri_segs)
-      if (gpu_rt64_blend_refuse(g.abe, g.alpha_reg) ||
+      if (gpu_rt65_blend_refuse(g.abe, g.alpha_reg) ||
           (!feedback_ok &&
-           gpu_rt64_blend_exact(g.abe, g.alpha_reg)))
+           gpu_rt65_blend_exact_needed(g.abe, g.alpha_reg)))
         ++real_segs;
     if (real_segs > 0) {
       ++stats.rt47_blend_refused;
@@ -1966,7 +1968,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         ++dual_prims;
     }
     if (dual_prims > 0) {
-      // rt64: dual C>128 nao recusa mais (feedback exato);
+      // rt65: dual C>128 nao recusa mais (feedback exato);
       // contador segue p/ telemetria do dominio 0x44.
       if (false) {
         ++stats.rt11_dual_refused;
@@ -2742,16 +2744,20 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     Seg seg;
     seg.region = run_region;
     seg.subrects = run_subs;
-    // rt64: blend real valido = seg exato feedback (blend
+    // rt65: blend real valido = seg exato feedback (blend
     // fixed desligado, shader calcula); amplo dual segue
     // contado como gpu_segs p/ comparacao rt63.
+    // rt65: amplo dual (rt63) sem copia; exact so nao-amplo.
     seg.blend_exact = draw_abe &&
-        gpu_rt64_blend_exact(g.abe, g.alpha_reg) && feedback_ok;
+        gpu_rt65_blend_exact_needed(g.abe, g.alpha_reg) &&
+        feedback_ok;
     seg.abe = draw_abe && !seg.blend_exact;
     if (seg.blend_exact) {
-      ++stats.rt64_exact_segs;
-      if (gpu_rt63_blend_gpu_amplo(g.abe, g.alpha_reg))
-        ++stats.rt63_blend_gpu_segs;
+      ++stats.rt65_exact_segs;
+    } else if (draw_abe &&
+               gpu_rt65_blend_amplo_dual(g.abe, g.alpha_reg)) {
+      ++stats.rt63_blend_gpu_segs;  // amplo dual desenhado
+      ++stats.rt65_amplo_segs;
     } else if (draw_abe)
       ++stats.rt47_blend_drawn_segs;  // nao-exato desenhado: 0
     seg.tex_key = tkey;
@@ -2848,9 +2854,9 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     params.spr_org[0] = g.spr_x0; params.spr_org[1] = g.spr_y0;
     params.spr_org[2] = g.spr_exact ? 1 : 0;
     params.spr_org[3] = seg.blend_exact
-        ? int32_t(gpu_rt64_blend_pack(g.alpha_reg, g.pabe,
+        ? int32_t(gpu_rt65_blend_pack(g.alpha_reg, g.pabe,
                                       g.colclamp))
-        : 0;  // rt64 pack feedback
+        : 0;  // rt65 pack feedback
     seg.params = params;
     pend_segs.push_back(std::move(seg));
     ++segs_added;
@@ -3267,7 +3273,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
   for (size_t i = 0; i < pend_segs.size(); ++i) {
     const Seg& s = pend_segs[i];
     if (s.blend_exact) {
-      // rt64: copia GPU da regiao do RT p/ feedback na ordem
+      // rt65: copia GPU da regiao do RT p/ feedback na ordem
       // do cmdbuf (draws anteriores ja aplicados), barrier
       // dos dois lados; sem CPU/seed/readback.
       barrier_full(cb);
@@ -3278,7 +3284,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
       dkCmdBufCopyImage(cb, &color_view, &fr, &feedback_view,
                         &fr, 0);
       barrier_full(cb);
-      stats.rt64_exact_copy_kb +=
+      stats.rt65_exact_copy_kb +=
           uint64_t(s.region.area()) * 4 / 1024;
       // Render target segue ligado; rebind explicito pos-copy.
       dkCmdBufBindRenderTarget(cb, &color_view,
@@ -5633,7 +5639,7 @@ int run_isolated_gpu_bringup(DkDevice device, DkQueue queue,
     dkImageDescriptorInitialize(
         reinterpret_cast<DkImageDescriptor*>(
             desc + sizeof(DkImageDescriptor)),
-        &tex_view, false, false);  // rt64 uDst dummy bringup
+        &tex_view, false, false);  // rt65 uDst dummy bringup
     uint32_t* tex_px =
         reinterpret_cast<uint32_t*>(staging + 0x122000);
     for (int i = 0; i < 64 * 64; ++i) tex_px[i] = 0xFF00FFFFu;

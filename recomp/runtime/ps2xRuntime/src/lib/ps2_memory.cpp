@@ -48,8 +48,8 @@ namespace
     // Hang diagnosis: empty DMA completions (see writeIORegister).
     std::atomic<uint64_t> g_emptyDmaCount{0};
     std::atomic<uint64_t> g_rt57DmaCallOverflow{0};  // rt57 missao2
-    std::atomic<uint64_t> g_rt64SigWatchdogRelease{0};  // rt64 quit
-    std::atomic<uint64_t> g_rt64SigReassert{0};         // rt64 quit re-disparo nivel
+    std::atomic<uint64_t> g_rt65SigWatchdogRelease{0};  // rt65 quit
+    std::atomic<uint64_t> g_rt65SigReassert{0};         // rt65 quit re-disparo nivel
     std::atomic<uint32_t> g_emptyDmaChannel{0};
     std::atomic<uint32_t> g_emptyDmaTadr{0};
     std::atomic<uint32_t> g_emptyDmaTagLo{0};
@@ -4006,7 +4006,7 @@ bool ps2xGsSignalBlocked(const GSRegisters &gs)
     return gsSignalBlocked(gs);
 }
 
-// rt64 quit/missao2: watchdog de release perdido. Fila
+// rt65 quit/missao2: watchdog de release perdido. Fila
 // SIGNAL/FINISH com CSR livre e handler livre so espera um
 // ack que ja aconteceu; sem pacote novo ninguem soltava
 // (rt57 soltava no proximo SIGNAL/FINISH, que no hang nao
@@ -4031,11 +4031,11 @@ uint64_t ps2xGsReleaseQueuedIfUnblocked(GSRegisters &gs)
     }
     const uint64_t released = before > after ? before - after : 0u;
     if (released != 0u)
-        g_rt64SigWatchdogRelease.fetch_add(released, std::memory_order_relaxed);
+        g_rt65SigWatchdogRelease.fetch_add(released, std::memory_order_relaxed);
     return released;
 }
 
-// rt64 quit/missao2: re-disparo por NIVEL da interrupcao GS.
+// rt65 quit/missao2: re-disparo por NIVEL da interrupcao GS.
 // No hardware a causa INTC 0 e nivel: CSR.SIGNAL/FINISH
 // pendente e nao mascarado no IMR mantem a causa ativa ate o
 // ack. Aqui a entrega e por borda (serial + latch no
@@ -4062,7 +4062,7 @@ uint64_t ps2xGsReassertPendingInterrupt(GSRegisters &gs)
         g_gsSignalSerial.fetch_add(1u, std::memory_order_acq_rel);
     if ((pending & 0x2u) != 0u)
         g_gsFinishSerial.fetch_add(1u, std::memory_order_acq_rel);
-    g_rt64SigReassert.fetch_add(1u, std::memory_order_relaxed);
+    g_rt65SigReassert.fetch_add(1u, std::memory_order_relaxed);
     ps2xWakeEeForGsInterrupt();
     return pending;
 }
@@ -4087,7 +4087,7 @@ void ps2xHangDiagIo(const PS2Memory &mem, char *out, size_t outSize)
                   "io(dctrl=0x%x dstat=0x%x dpcr=0x%x gif[chcr=0x%x madr=0x%x qwc=0x%x tadr=0x%x] "
                   "vif1[chcr=0x%x madr=0x%x qwc=0x%x tadr=0x%x] toIpu[chcr=0x%x qwc=0x%x] "
                   "fromIpu[chcr=0x%x qwc=0x%x] pendGif=%zu pendVif1=%zu path3Masked=%d/%zu "
-                  "emptyDma=%llu last[ch=0x%x tadr=0x%x tag=0x%x_%x] gifBusyGaveUp=%u rt64dma(call_overflow=%llu)",
+                  "emptyDma=%llu last[ch=0x%x tadr=0x%x tag=0x%x_%x] gifBusyGaveUp=%u rt65dma(call_overflow=%llu)",
                   reg(0x1000E000u), reg(0x1000E010u), reg(0x1000E020u), reg(0x1000A000u), reg(0x1000A010u),
                   reg(0x1000A020u), reg(0x1000A030u), reg(0x10009000u), reg(0x10009010u), reg(0x10009020u),
                   reg(0x10009030u), reg(0x1000B000u), reg(0x1000B020u), reg(0x1000B400u), reg(0x1000B420u),
@@ -4120,12 +4120,12 @@ void ps2xGsHangDiag(char *out, size_t outSize)
         }
     }
     std::snprintf(out, outSize,
-                  "handlerBusy=%d sigQueue=%zu front(id=0x%x mask=0x%x finish=%d) sigSerial=%u finSerial=%u rt64sig(watchdog_release=%llu reassert=%llu)",
+                  "handlerBusy=%d sigQueue=%zu front(id=0x%x mask=0x%x finish=%d) sigSerial=%u finSerial=%u rt65sig(watchdog_release=%llu reassert=%llu)",
                   g_gsHandlerBusy.load(std::memory_order_acquire) ? 1 : 0, depth, frontId, frontMask, frontFinish,
                   g_gsSignalSerial.load(std::memory_order_acquire),
                   g_gsFinishSerial.load(std::memory_order_acquire),
-                  static_cast<unsigned long long>(g_rt64SigWatchdogRelease.load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_rt64SigReassert.load(std::memory_order_relaxed)));
+                  static_cast<unsigned long long>(g_rt65SigWatchdogRelease.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt65SigReassert.load(std::memory_order_relaxed)));
 }
 
 uint32_t ps2xGsFinishSerial() noexcept

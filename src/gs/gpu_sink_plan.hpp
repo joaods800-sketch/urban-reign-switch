@@ -1284,7 +1284,7 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
       return GpuSinkRefusal::FbZAlias;
   }
   if (p.abe && !valid_alpha_equation(p.alpha_reg))
-    return GpuSinkRefusal::BlendEquation;  // rt64: resto exato feedback
+    return GpuSinkRefusal::BlendEquation;  // rt65: resto exato feedback
   if (p.texture.present) {
     if (p.texture.width() > kGpuTexMaxW ||
         p.texture.height() > kGpuTexMaxH)
@@ -1351,7 +1351,7 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
         g.abe && (g.alpha_reg & 3u) == ((g.alpha_reg >> 2) & 3u) &&
         ((g.alpha_reg >> 6) & 3u) == 0u &&
         (g.alpha_reg & 3u) <= 2u && ((g.alpha_reg >> 4) & 3u) <= 2u;
-    // rt64: blend real valido desenha exato via feedback
+    // rt65: blend real valido desenha exato via feedback
     // (0x44/premul/C=Ad/PABE/COLCLAMP inclusos); so equacao
     // invalida recusa contado p/ replay CPU.
     if (g.abe && !blend_identity &&
@@ -3184,7 +3184,7 @@ inline constexpr bool gpu_rt63_blend_refuse(bool abe,
   return abe && !gs_alpha_identity(alpha_reg) &&
          !gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
 }
-// rt64 residente COMPLETO (ordem Joao): alpha exato GPU
+// rt65 residente COMPLETO (ordem Joao): alpha exato GPU
 // inclusive 0x44 (As>128), premul_unsafe, C=DstAlpha,
 // beta=1+C/128, PABE e COLCLAMP=0. Mecanismo: feedback
 // GPU -- antes do seg, copia GPU da regiao do RT residente
@@ -3196,21 +3196,21 @@ inline constexpr bool gpu_rt63_blend_refuse(bool abe,
 // exaustiva equacoes x amostras). Blend fixed-function
 // fica DESLIGADO no seg exato (shader escreve o resultado
 // final; dual-source C>128 clampado nao participa).
-// Recusa rt64: so equacao invalida (CPU tambem nao blend).
-inline constexpr bool gpu_rt64_blend_exact(bool abe,
+// Recusa rt65: so equacao invalida (CPU tambem nao blend).
+inline constexpr bool gpu_rt65_blend_exact(bool abe,
                                            uint64_t alpha_reg) {
   return abe && valid_alpha_equation(alpha_reg) &&
          !gs_alpha_identity(alpha_reg);
 }
-inline constexpr bool gpu_rt64_blend_refuse(bool abe,
+inline constexpr bool gpu_rt65_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg) &&
-         !gpu_rt64_blend_exact(abe, alpha_reg);
+         !gpu_rt65_blend_exact(abe, alpha_reg);
 }
 // Pack p/ Params.spr_org[3] (livre): bit16 enable, bits
 // 0-1 A, 2-3 B, 4-5 C, 6-7 D, 8-15 FIX, bit17 PABE,
 // bit18 COLCLAMP. Shader decodifica igual (host confere).
-inline constexpr uint32_t gpu_rt64_blend_pack(
+inline constexpr uint32_t gpu_rt65_blend_pack(
     uint64_t alpha_reg, bool pabe, bool colclamp) {
   const AlphaEquation e = decode_alpha(alpha_reg);
   return (1u << 16) | uint32_t(e.a) | (uint32_t(e.b) << 2) |
@@ -3220,7 +3220,7 @@ inline constexpr uint32_t gpu_rt64_blend_pack(
 }
 // Modelo host do shader exato (inteiro, sem float): tem que
 // ser bit-identico a gs_alpha_blend_eq p/ toda equacao.
-inline uint32_t gpu_rt64_blend_exact_model(uint32_t src,
+inline uint32_t gpu_rt65_blend_exact_model(uint32_t src,
                                            uint32_t dst,
                                            uint32_t pack) {
   const uint32_t sa = src >> 24, da = dst >> 24;
@@ -3250,14 +3250,59 @@ inline uint32_t gpu_rt64_blend_exact_model(uint32_t src,
   }
   return out;
 }
-// Gate janela rt64: exact>0 desenhado, unsafe=0, recusado
+// rt65 (log l8ad rt64: pacing med117/max160 vs rt63 med25,
+// exact445 copy_kb10035/janela, icone HUD verde solido):
+// feedback exato p/ TODO blend custou copia+barreira por seg
+// e quebrou o icone pequeno do HUD. Amplo (dual provado
+// rt63, fluidez+HUD ok) volta ao dual fixed-function sem
+// copia; exact feedback SO onde dual nao e exato (0x44
+// C>128/premul/Ad/PABE/COLCLAMP). Barra de vida intocada:
+// mesmo caminho amplo da rt63.
+inline bool gpu_rt65_blend_exact_needed(bool abe,
+                                        uint64_t alpha_reg) {
+  return gpu_rt65_blend_exact(abe, alpha_reg) &&
+         !gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
+}
+inline bool gpu_rt65_blend_amplo_dual(bool abe,
+                                      uint64_t alpha_reg) {
+  return gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
+}
+// Gate janela rt65: gpu (amplo+exact)>0, unsafe=0, recusado
 // replayado na mesma janela (equacao invalida), seed/rb
 // reportados por janela (queda vs rt63 = tela/log decide).
-inline constexpr bool gpu_rt64_blend_window_ok(
-    uint64_t exact_win, uint64_t unsafe_win,
+inline constexpr bool gpu_rt65_blend_window_ok(
+    uint64_t gpu_win, uint64_t unsafe_win,
     uint64_t refused_win, uint64_t replay_ok_win) {
-  return exact_win > 0 && unsafe_win == 0 &&
+  return gpu_win > 0 && unsafe_win == 0 &&
          replay_ok_win >= refused_win;
+}
+// rt65 decoder shadow (auditoria): medicao full-frame SO,
+// present intocado, SERVE proibido, native segue OFF padrao
+// (suspeito quit/missao2 desde rt54). Shadow opt-in com
+// kill-switch; fila com cap (estouro desliga shadow contado,
+// nunca bloqueia guest); diff amostrado (1 a cada N MBs).
+inline constexpr uint64_t kRt65ShadowQueueCapBytes = 4u<<20;
+inline constexpr uint64_t kRt65ShadowDiffSample = 64;
+inline constexpr bool gpu_rt65_shadow_feed_ok(
+    bool opt_in, bool kill, uint64_t queued_bytes,
+    uint64_t add_bytes) {
+  return opt_in && !kill &&
+         queued_bytes + add_bytes <= kRt65ShadowQueueCapBytes;
+}
+inline constexpr bool gpu_rt65_shadow_serve_allowed() {
+  return false;  // SERVE OFF sempre no shadow rt65
+}
+inline constexpr bool gpu_rt65_shadow_diff_sample(
+    uint64_t mb_index) {
+  return mb_index % kRt65ShadowDiffSample == 0;
+}
+// rt65 quit/title: titulo alcancado (foto Joao) mas guest
+// parou de submeter, gif congelado 65s, wake/vsint 64 sem
+// efeito, CD avancando. Watchdog novo so observa/re-dispara
+// nivel CD/CRI + present da fonte titulo; nunca escreve ABA.
+inline constexpr bool gpu_rt65_quit_watchdog_due(
+    uint64_t gif_age_s, uint64_t since_last_s) {
+  return gif_age_s >= 1 && since_last_s >= 1;
 }
 // rt47b gate janela (GPT): recusa e replay CPU na MESMA
 // janela de log. refused/segs/replay/drawn sao deltas da
@@ -3844,6 +3889,42 @@ inline constexpr uint32_t gpu_rt63_overlay_key(
     uint32_t vsync_rate10, uint32_t new_rate10) {
   return ((vsync_rate10 / 10u) << 16) |
          ((new_rate10 / 10u) & 0xFFFFu);
+}
+// rt65 (preparado, base fecha apos veredito rt65): FPS de
+// verdade = presents bem-sucedidos/s (direct + software),
+// nunca vsync guest (V) nem geracao nova (N). Janela de
+// 500 ms, inteiro arredondado; present repetido/held conta
+// porque foi apresentado, falha/fila morta nao conta.
+struct GpuPresentedFpsMeter {
+  static constexpr uint64_t kWindowUs = 500000u;
+  uint64_t window_start_us = 0;
+  uint64_t total = 0;
+  uint32_t frames = 0;
+  uint32_t fps = 0;
+  bool started = false;
+  // Retorna true quando a janela fechou e fps atualizou.
+  constexpr bool note_present(uint64_t now_us) {
+    ++total;
+    if (!started) {
+      started = true;
+      window_start_us = now_us;
+      frames = 1;
+      return false;
+    }
+    ++frames;
+    const uint64_t elapsed = now_us >= window_start_us
+        ? now_us - window_start_us : 0u;
+    if (elapsed < kWindowUs) return false;
+    fps = static_cast<uint32_t>(
+        (static_cast<uint64_t>(frames) * 1000000u + elapsed / 2u) /
+        elapsed);
+    window_start_us = now_us;
+    frames = 0;
+    return true;
+  }
+};
+inline constexpr uint32_t gpu_rt65_overlay_key(uint32_t fps) {
+  return fps + 1u;  // 0 FPS tambem sobe textura; 0 = sem overlay
 }
 inline constexpr bool gpu_rt63_draw_window_eligible(
     uint64_t submits, uint64_t tris) {

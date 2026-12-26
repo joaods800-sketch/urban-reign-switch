@@ -3176,3 +3176,23 @@ do Joao mesmo clock/cena + gate rt32; rajada nao-direct
 tela seguir piscando na transicao); risco = held anterior
 por ate 6 snapblack seguidos em fade legitimo;
 desempenho/30fps seguem bloqueados.
+
+## rt65 (26/12/2026, tudo combinada; NAO entregue)
+Joao rt64: HUD Brad retrato/barra/nome ok, icone corpo
+verde solido, V16; quit titulo faixa preta centro V46
+travado. Log l8ad gate FAILED stream_dead blocked0
+cpu_ok0 pacing med117/max160 (rt63 med25) exact445
+copy_kb10035 seed/rb86k hang13 Quit0 ABA0 gs6a0 gif65s
+vsync45.9 wake64 vsint64 CD191. rt65 id=rt65-tudo-
+combinada: FPS apresentado direct+software 500ms L3+R3
+(cherry-pick c392845), amplo dual sem copia (HUD/pacing)
+exact so nao-amplo, quit culpado7 CD stream wake contado
+sem escrever ABA, held180/grace3 Live parcial bloqueado,
+missao2 mantida, decoder shadow opt-in kill-switch cap
+4MiB diff1/64 SERVE proibido native OFF padrao. Gate
+check_rt65_log rejeita l8ad passa sintetico, host OK
+exact2016 amplo197 exact_needed307 golden D1195719,
+8TUs -Wformat archive74 relink libdeko3d elf2nro --nacp
+strings rt65=5 rt64=0. NRO entrega-jogo/urban-gpu-rt65.nro
+sha256 bb7088c395ffc1f534cf4fd6de9562a32bda820dc1371b3e3db7e7951f991960
+90959928 B. NAO entregue, correcao NAO declarada, pai/GPT.

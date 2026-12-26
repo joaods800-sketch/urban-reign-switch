@@ -68,11 +68,35 @@ FILE *tap_file() {
 /* --- A/B switch --------------------------------------------------------- */
 bool g_enabled_known = false;
 bool g_enabled = false;  // rt54 missao2 janela: IPU native OFF padrao (env/file religam)
+/* rt65 decoder shadow: medicao full-frame SO (pictures/blocks/
+ * push_us/diff amostrado), present intocado, SERVE proibido.
+ * Opt-in arquivo moviedecoder.shadow ou URBAN_DECODER_SHADOW=1;
+ * kill-switch moviedecoder.off / URBAN_DECODER_SHADOW=0 /
+ * movienative.off. Native segue OFF padrao (suspeito
+ * quit/missao2 desde rt54); shadow nao religa SERVE. */
+bool g_shadow_known = false;
+bool g_shadow = false;
+bool g_shadow_killed = false;
+uint64_t g_shadow_dropped = 0;  /* cap fila estourado */
+constexpr uint64_t kShadowQueueCapBytes = 4ull << 20;
 
 bool file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (f) fclose(f);
     return f != nullptr;
+}
+bool shadow_enabled() {
+    if (!g_shadow_known) {
+        g_shadow_known = true;
+        const char *env = getenv("URBAN_DECODER_SHADOW");
+        if (env && strcmp(env, "1") == 0) g_shadow = true;
+        if (file_exists("moviedecoder.shadow")) g_shadow = true;
+        if (env && strcmp(env, "0") == 0) g_shadow = false;
+        if (file_exists("moviedecoder.off") ||
+            file_exists("movienative.off"))
+            g_shadow = false;  /* kill-switch vence opt-in */
+    }
+    return g_shadow && !g_shadow_killed;
 }
 
 /* --- engine state -------------------------------------------------------- */
@@ -388,10 +412,21 @@ extern "C" void ps2_ipu_native_set_quant(int nonintra, const uint8_t *matrix_ras
 extern "C" void ps2_ipu_native_feed_bits(const uint8_t *base, uint64_t from_bit, uint64_t to_bit) {
     uint64_t b = from_bit;
     if (to_bit <= b) return;
-    if (!ps2_ipu_native_enabled()) return;
+    if (!ps2_ipu_native_enabled() && !shadow_enabled()) return;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0)) return;
+        if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0) &&
+            !shadow_enabled())
+            return;
+        /* rt65 cap fila shadow: estouro desliga shadow contado,
+         * nunca bloqueia o guest nem cresce sem teto. */
+        if (shadow_enabled() && !ps2_ipu_native_enabled() &&
+            g_input.size() > kShadowQueueCapBytes) {
+            g_shadow_killed = true;
+            ++g_shadow_dropped;
+            g_input.clear();
+            return;
+        }
     }
     /* Feed the engine: accumulate bits into whole bytes (same MSB-first
      * bitstream the IPU reads) and hand them to the worker thread. */
@@ -459,7 +494,7 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
     if (!n) return;
     std::lock_guard<std::mutex> lk(g_mu);
     int w = std::snprintf(buf, n,
-                  "native: %s idx=%llu compared=%llu served=%llu fallback=%llu mismatch=%llu q=%zu decblocks=%llu qmat=I%d/N%d qup=%llu dup=%llu serr=%llu lead=%lld resync=%llu refund=%llu",
+                  "native: %s idx=%llu compared=%llu served=%llu fallback=%llu mismatch=%llu q=%zu decblocks=%llu qmat=I%d/N%d qup=%llu dup=%llu serr=%llu lead=%lld resync=%llu refund=%llu rt65shadow(on=%d serve=0 pictures=%llu push_us=%llu push_max_us=%llu dropped=%llu diff_sample=64)",
                   g_disabled ? "OFF(mismatch)" : (ps2_ipu_native_enabled() ? "on" : "off"),
                   (unsigned long long)g_bdec_index,
                   (unsigned long long)g_compared,
@@ -475,7 +510,12 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
                   (long long)(g_records_queued - g_phantom_drops) -
                       (long long)g_bdec_index,
                   (unsigned long long)g_resyncs,
-                  (unsigned long long)g_refunds);
+                  (unsigned long long)g_refunds,
+                  shadow_enabled() ? 1 : 0,
+                  (unsigned long long)g_dec_pictures,
+                  (unsigned long long)g_worker_push_us,
+                  (unsigned long long)g_worker_push_max_us,
+                  (unsigned long long)g_shadow_dropped);
     if (w > 0 && (size_t)w < n) {
         int w2 = std::snprintf(
             buf + w, n - (size_t)w,
@@ -532,6 +572,11 @@ extern "C" int ps2_ipu_native_enabled(void) {
 }
 
 extern "C" int ps2_ipu_native_mode(void) {
+    /* rt65 shadow: COMPARE/medicao so, SERVE proibido; sem
+     * native ligado o guest segue 100% emulado (present
+     * intocado). */
+    if (shadow_enabled() && !ps2_ipu_native_enabled())
+        return PS2_IPU_NATIVE_COMPARE;
     if (!ps2_ipu_native_enabled()) return PS2_IPU_NATIVE_OFF;
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_disabled) return PS2_IPU_NATIVE_OFF;
@@ -541,7 +586,7 @@ extern "C" int ps2_ipu_native_mode(void) {
 }
 
 extern "C" const ps2_ipu_native_mb *ps2_ipu_native_peek_mb(void) {
-    if (!ps2_ipu_native_enabled()) return nullptr;
+    if (!ps2_ipu_native_enabled()) return nullptr;  /* shadow nao serve */
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_disabled) return nullptr;
     /* Drop stale records (decoder behind on a fallback MB). */

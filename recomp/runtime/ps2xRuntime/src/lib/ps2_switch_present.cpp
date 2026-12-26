@@ -87,6 +87,35 @@ namespace ps2_switch_present
             return g_overlayVisible.load(std::memory_order_relaxed);
         }
         std::atomic<uint32_t> g_newFrameRate10{0u}; // v18.0: quadros novos/s
+        // rt65: FPS apresentado (direct+software ok), janela
+        // 500 ms. Meter tocado sob g_presentMutex nos dois
+        // caminhos de sucesso; atomico so p/ desenho/upload.
+        ur::gs::GpuPresentedFpsMeter g_presentedFpsMeter;
+        std::atomic<uint32_t> g_presentedFps{0u};
+        uint64_t g_presentedFpsLogUs = 0;
+        void notePresentedFrame()
+        {
+            const uint64_t nowUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            if (!g_presentedFpsMeter.note_present(nowUs))
+                return;
+            g_presentedFps.store(g_presentedFpsMeter.fps,
+                                 std::memory_order_relaxed);
+            if (g_presentedFpsLogUs == 0u ||
+                nowUs - g_presentedFpsLogUs >= 1000000u)
+            {
+                g_presentedFpsLogUs = nowUs;
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "GS-RT65 id=rt65-tudo-combinada presented_fps=%u "
+                              "presented_total=%llu window_ms=500",
+                              g_presentedFpsMeter.fps,
+                              (unsigned long long)g_presentedFpsMeter.total);
+                urban::log::write(urban::log::Category::Gs,
+                                  urban::log::Level::Info, buf);
+            }
+        }
 
         // v18.4 frente artefatos: flags opt-in (lidas em initialize())
         // + estado do hash por regiao. Ver o bloco no header. Todo o
@@ -277,23 +306,20 @@ namespace ps2_switch_present
             return 14;
         }
 
-        // v18.0: desenha "V<vsync/s> N<quadros novos/s>" (ex. "V12.4
-        // N1.0") a 3x em (8,8), branco com sombra. V = ritmo interno
-        // (vsync produzido), N = quadros com geracao nova exibidos —
-        // se divergem, a tela esta repetindo quadro (relato do Victor
-        // na v17.4: sensacao de 1 fps com vsync 12,4/s no log).
+        // rt65: desenha "<fps> FPS" verde a 3x em (2,2), com
+        // sombra. FPS = presents bem-sucedidos/s medidos nesta
+        // camada (direct + software), nao vsync guest.
         // BUG corrigido: o guard antigo exigia height>=40, mas a textura
         // do overlay do present direto tem 24px de altura — o contador
         // sumia justamente no present direto (v17.4). Agora o guard e
         // pelo tamanho real do texto.
         void drawFpsOverlay(uint8_t *frame, uint32_t width, uint32_t height)
         {
-            const uint32_t rate10 = g_vsyncRate10.load(std::memory_order_relaxed);
-            const uint32_t newRate10 = g_newFrameRate10.load(std::memory_order_relaxed);
-            if (!pollOverlayToggle() || (rate10 == 0u && newRate10 == 0u) || frame == nullptr)
+            if (!pollOverlayToggle() || frame == nullptr)
                 return;
-            char text[32]; // rt40b: -Wformat limpo (truncation pre-existente)
-            std::snprintf(text, sizeof(text), "V%u N%u", rate10 / 10u, newRate10 / 10u); // rt64 inteiro estavel
+            char text[32];
+            std::snprintf(text, sizeof(text), "%u FPS",
+                          g_presentedFps.load(std::memory_order_relaxed));
             const uint32_t needW = 8u + static_cast<uint32_t>(std::strlen(text)) * 12u;
             if (width < needW || height < 24u)
                 return;
@@ -959,7 +985,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT64 id=rt64-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT65 id=rt65-tudo-combinada barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1423,7 +1449,7 @@ namespace ps2_switch_present
             }
             const auto ringT0 = std::chrono::steady_clock::now();
             std::memcpy(stageCpu, rgba, static_cast<size_t>(width) * height * 4u);
-            if (!g_dekoPresentRing) g_overlayRate = 0xFFFFFFFFu; // rt64: ring nao sobrescreve tex overlay; sem ring invalida
+            if (!g_dekoPresentRing) g_overlayRate = 0xFFFFFFFFu; // rt65: ring nao sobrescreve tex overlay; sem ring invalida
 
             g_cmdSlot = g_dekoPresentRing ? ringStep.slot : (g_cmdSlot + 1u) % kCmdSlots;
             dkCmdBufClear(g_cmdbuf);
@@ -1507,8 +1533,8 @@ namespace ps2_switch_present
         bool uploadOverlayIfNeeded()
         {
             // Chave combinada V+N: re-upload quando qualquer um muda.
-            const uint32_t rate10 = ((g_vsyncRate10.load(std::memory_order_relaxed) / 10u) << 16) |
-                                    ((g_newFrameRate10.load(std::memory_order_relaxed) / 10u) & 0xFFFFu); // rt64 chave fps inteiro
+            const uint32_t rate10 = ur::gs::gpu_rt65_overlay_key(
+                g_presentedFps.load(std::memory_order_relaxed));
             if (rate10 == g_overlayRate)
                 return true;
             uint8_t *stage = static_cast<uint8_t *>(g_stageCpu);
@@ -1558,10 +1584,8 @@ namespace ps2_switch_present
         // que por sua vez cai no framebuffer). Antes não havia espera
         // nenhuma aqui e o overlay dava WaitIdle sem saída.
         {
-            const uint32_t overlayRate =
-                (g_vsyncRate10.load(std::memory_order_relaxed) << 16) |
-                (g_newFrameRate10.load(std::memory_order_relaxed) & 0xFFFFu);
-            (void)overlayRate; // rt24: sem early, ultimo fence
+            (void)ur::gs::gpu_rt65_overlay_key(
+                g_presentedFps.load(std::memory_order_relaxed));
             const bool fenceDone = waitPresentFence(
                 "direct present fence timeout rt24", false,
                 kPresentFenceTimeoutShortNs);
@@ -1632,7 +1656,7 @@ namespace ps2_switch_present
             DkImageView texView;
             dkImageViewDefaults(&texView, &g_texImage);
             const DkImageRect ovSrc{0u, 0u, 0u, kOverlayW, kOverlayH, 1u};
-            // rt64: overlay direct na mesma posicao/escala do CPU
+            // rt65: overlay direct na mesma posicao/escala do CPU
             // (origem 2,2 no frame fonte, escalado p/ dst): sem salto
             // do contador ao alternar held direct <-> fallback CPU.
             const uint32_t ovW = srcWidth ? kOverlayW * dstWidth / srcWidth : kOverlayW;
@@ -1672,6 +1696,7 @@ namespace ps2_switch_present
             dkQueuePresentImage(g_queue, g_swapchain, slot);
         }
         ++g_artifactStats.directPresents;
+        notePresentedFrame(); // rt65 FPS apresentado direct
         latency_hist::inputPresentTracker().notePresentNow(); // v20 frente D
         if (!g_firstDirectLogged)
         {
@@ -1862,6 +1887,7 @@ namespace ps2_switch_present
         if (!ok)
             return;
         ++g_artifactStats.softwarePresents;
+        notePresentedFrame(); // rt65 FPS apresentado software
         latency_hist::inputPresentTracker().notePresentNow(); // v20 frente D
         // v2: first blit means boot got past the EE/GS start and produced a frame.
         if (!g_firstFrameLogged)
