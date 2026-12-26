@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <unordered_set>
@@ -300,6 +301,12 @@ struct Deko3dSink::Impl {
     uint64_t rt48_cross = 0, rt48_flush = 0, rt48_kept = 0;
     uint64_t rt49_fixed = 0, rt49_test = 0, rt49_write = 0;
     uint64_t rt52_gequal = 0, rt52_bias = 0;
+    uint64_t rt53_fill = 0, rt53_atest_seen = 0;
+    uint64_t rt53_atest_refused = 0, rt53_atlas = 0;
+    uint64_t rt53_seed = 0, rt53_ref_merged = 0;
+    uint64_t rt53_ref_deferred = 0, rt53_interp = 0;
+    uint64_t rt53_ord_cross = 0, rt53_ord_flush = 0;
+    uint64_t rt53_ord_kept = 0;
     uint64_t seed_us = 0, rb_us = 0, merge_us = 0;
     uint64_t tex_copy_us = 0;
     uint64_t refusals[gs::kGpuSinkRefusals] = {};
@@ -1485,6 +1492,17 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt49_write = s.rt49_z_write;
   cur.rt52_gequal = s.rt52_z_gequal;
   cur.rt52_bias = s.rt52_z_bias;
+  cur.rt53_fill = s.rt53_fill_tris;
+  cur.rt53_atest_seen = s.rt53_atest_seen;
+  cur.rt53_atest_refused = s.rt53_atest_refused;
+  cur.rt53_atlas = s.rt53_atlas_rehash;
+  cur.rt53_seed = s.rt53_seed_full;
+  cur.rt53_ref_merged = s.rt53_refresh_merged;
+  cur.rt53_ref_deferred = s.rt53_refresh_deferred;
+  cur.rt53_interp = s.rt53_interp_verts;
+  cur.rt53_ord_cross = s.rt53_order_cross;
+  cur.rt53_ord_flush = s.rt53_order_flush;
+  cur.rt53_ord_kept = s.rt53_order_kept;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1545,7 +1563,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt52 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt53 id=rt53-all-causes-2-8 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1582,13 +1600,14 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt52snap_win=held%llu/live%llu rt52view=held%llu/live%llu "
-      "rt52blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt52blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt52order_win=cross%llu/flush%llu/kept%llu "
-      "rt52z_win=fixed%llu/test%llu/write%llu "
-      "rt52bias_win=gequal%llu/bias%llu "
-      "rt52mat=%llu/fail%llu",
+      "rt53snap_win=held%llu/live%llu rt53view=held%llu/live%llu "
+      "rt53blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt53blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt53order_win=cross%llu/flush%llu/kept%llu "
+      "rt53z_win=fixed%llu/test%llu/write%llu "
+      "rt53bias_win=gequal%llu/bias%llu "
+      "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
+      "rt53mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1782,6 +1801,17 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt49_write, pr.rt49_write),
       (unsigned long long)d(cur.rt52_gequal, pr.rt52_gequal),
       (unsigned long long)d(cur.rt52_bias, pr.rt52_bias),
+      (unsigned long long)d(cur.rt53_fill, pr.rt53_fill),
+      (unsigned long long)d(cur.rt53_atest_seen, pr.rt53_atest_seen),
+      (unsigned long long)d(cur.rt53_atest_refused, pr.rt53_atest_refused),
+      (unsigned long long)d(cur.rt53_atlas, pr.rt53_atlas),
+      (unsigned long long)d(cur.rt53_seed, pr.rt53_seed),
+      (unsigned long long)d(cur.rt53_ref_merged, pr.rt53_ref_merged),
+      (unsigned long long)d(cur.rt53_ref_deferred, pr.rt53_ref_deferred),
+      (unsigned long long)d(cur.rt53_interp, pr.rt53_interp),
+      (unsigned long long)d(cur.rt53_ord_cross, pr.rt53_ord_cross),
+      (unsigned long long)d(cur.rt53_ord_flush, pr.rt53_ord_flush),
+      (unsigned long long)d(cur.rt53_ord_kept, pr.rt53_ord_kept),
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
@@ -1851,6 +1881,18 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
       ++stats.rt47_blend_refused;
       stats.rt47_blend_refused_segs += real_segs;
       return GpuSinkRefusal::BlendReal;
+    }
+  }
+  // rt53 causa3 atest x early-Z: batch com atest recusa
+  // contado, replay CPU bit-exato (discard GPU fora).
+  {
+    uint64_t atest_segs = 0;
+    for (const GpuSegState& g : plan.tri_segs)
+      if (gpu_rt53_atest_refuse(g.atest)) ++atest_segs;
+    if (atest_segs > 0) {
+      stats.rt53_atest_seen += atest_segs;
+      stats.rt53_atest_refused += atest_segs;
+      return GpuSinkRefusal::Atest;
     }
   }
   // rt11 blend dual C>128: so recusa (replay contado) se a sonda
@@ -2244,12 +2286,14 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (plan.texture.present) {
     params_key = tex_key_of(plan, clut, vram.data(), false);
     bool memo_hit = false;
+    ++stats.rt53_atlas_rehash;  // rt53 causa4: hash inteiro sempre
     // rt18: mais novo primeiro; miss substitui a entrada do
     // mesmo params (antes acumulava duplicatas invalidadas e
     // cada chamada varria todas x paginas do footprint).
     for (auto it = tex_key_memo.rbegin();
          it != tex_key_memo.rend(); ++it)
-      if (it->params == params_key && memo_still_valid(*it)) {
+      if (false && it->params == params_key &&
+          memo_still_valid(*it)) {  // rt53 memo desligado
         tkey = it->full; memo_hit = true; break;
       }
     if (memo_hit) {
@@ -2605,12 +2649,33 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                      plan.frame_psm == sw::PSMCT16S))
       ++stats.ct16_blend_segs;  // B4: +-1 LSB pre-pack16
     const uint32_t vtx_first = uint32_t(pend_verts.size());
-    for (size_t i = i0; i < i1; ++i)
-      for (const auto& v : plan.tris[i])
-        pend_verts.push_back(Vertex{v.x, v.y, v.rgba,
+    for (size_t i = i0; i < i1; ++i) {
+      const auto& tri = plan.tris[i];
+      const float cx = (tri[0].x + tri[1].x + tri[2].x) / 3.0f;
+      const float cy = (tri[0].y + tri[1].y + tri[2].y) / 3.0f;
+      if (!plan.sprite_quads) ++stats.rt53_fill_tris;
+      for (const auto& v : tri) {
+        float vx = v.x, vy = v.y;
+        if (!plan.sprite_quads) {  // rt53 causa2 fill-rule
+          const float dx = v.x - cx, dy = v.y - cy;
+          const float len = std::sqrt(dx * dx + dy * dy);
+          if (len > 0.0f) {
+            vx += dx / len * gpu_rt53_fill_expand_px;
+            vy += dy / len * gpu_rt53_fill_expand_px;
+          }
+        }
+        float vu = v.u, vv = v.v;
+        if (plan.texture.present && !plan.sprite_quads) {
+          vu += gpu_rt53_uv_epsilon;  // rt53 causa7 interp
+          vv += gpu_rt53_uv_epsilon;
+          ++stats.rt53_interp_verts;
+        }
+        pend_verts.push_back(Vertex{vx, vy, v.rgba,
                                     float(gpu_z_saturate(v.z)) /
-                                        16777216.0f,  // rt11 satura
-                                    v.u, v.v, float(v.fog) / 255.0f});
+                                        16777216.0f,
+                                    vu, vv, float(v.fog) / 255.0f});
+      }
+    }
     const uint32_t vtx_count =
         uint32_t(pend_verts.size()) - vtx_first;
     for (int pass = 0; pass < passes; ++pass) {
@@ -2657,12 +2722,12 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     if ((full_cover || plan.sprite_quads) && !run_exact &&
         pass == 0)
       ++stats.rt21b_seed_run;
-    seg.seed_color = draw_abe || g.atest || plan.fbmsk != 0 ||
-                     seed_z || run_collapsed || !run_exact;
-    seg.seed_depth = (seg.use_z &&
-                      ((g.ztest && g.zfunc != 1u) || g.atest ||
-                       run_collapsed || !run_exact)) ||
-                     (g.zwrite && (run_collapsed || !run_exact));
+    // rt53 causa5 seed/merge: bbox inteiro semeado/mesclado,
+    // sem gap de subrect marcado valido.
+    seg.subrects = {run_region};
+    seg.seed_color = true;
+    seg.seed_depth = seg.use_z || g.zwrite;
+    if (pass == 0) ++stats.rt53_seed_full;
     seg.depth_ensured =
         seg.seed_depth || (g.zwrite && run_exact);
     seg.blend = draw_abe ? gpu_blend_state(g.alpha_reg)
@@ -3895,7 +3960,7 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
     // velha em silencio: sink morto, lost contado, Dead.
     int refuse_mats = 0;
     bool rt48_cross = false;
-    if (r == gs::GpuSinkRefusal::BlendReal) {
+    if (true) {  // rt53 causa8: toda recusa, nao so BlendReal
       std::vector<std::pair<uint32_t, uint32_t>> ranges;
       ranges.reserve(tp.mat_pages.size());
       for (uint32_t pg : tp.mat_pages)
@@ -3904,14 +3969,18 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
         rt48_cross = rt48_cross ||
                      im.epoch_dirty_overlaps(i, ranges);
     }
-    if (gs::gpu_rt48_order_flush_needed(
-            r == gs::GpuSinkRefusal::BlendReal, rt48_cross)) {
-      ++im.stats.rt48_order_cross;
+    if (rt48_cross) {
+      ++im.stats.rt53_order_cross;
+      if (r == gs::GpuSinkRefusal::BlendReal)
+        ++im.stats.rt48_order_cross;
       if (!im.materialize_all(true))
         return im.refuse(gs::GpuSinkRefusal::Dead, batch.prims());
-      ++im.stats.rt48_order_flush;
+      ++im.stats.rt53_order_flush;
+      if (r == gs::GpuSinkRefusal::BlendReal)
+        ++im.stats.rt48_order_flush;
       refuse_mats = 1;
     } else {
+      ++im.stats.rt53_order_kept;
       if (r == gs::GpuSinkRefusal::BlendReal)
         ++im.stats.rt48_order_kept;
       if (!im.materialize_partial_ordered(tp.mat_pages,
@@ -4256,8 +4325,13 @@ bool Deko3dSink::direct_present_prepare5(
         // rt28b fatia priorizada <=32 rects/<=1/8: lote
         // estourado refresca HUD e adia resto contado
         // (390v hudrefresh0 com skip ovf/px/rect).
+        uint64_t rt53_merged = 0;
+        const std::vector<GpuRect> rt53_fresh =
+            gpu_rt53_coalesce_rects(hf.rects, &rt53_merged);
+        im.stats.rt53_refresh_merged += rt53_merged;
         const GpuHudRefreshSlice slice =
-            gpu_rt44_hud_refresh_full(hf.rects, frame_px);
+            gpu_rt44_hud_refresh_full(rt53_fresh, frame_px);
+        im.stats.rt53_refresh_deferred += slice.deferred_rects;
         const std::vector<GpuRect> hud_deferred =
             slice.deferred;  // rt28b: nao perder no clear
         const std::vector<GpuRect>& fresh = slice.rects;

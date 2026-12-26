@@ -3220,6 +3220,59 @@ inline constexpr bool gpu_rt52_bias_window_ok(
     uint64_t gequal_win, uint64_t bias_win) {
   return gequal_win > 0 && bias_win >= gequal_win;
 }
+// rt53 combinada (ordem do Joao: TODAS as causas 2-8 de uma
+// vez, base rt52 bias melhora minima gate OK). Identificador
+// no log: id=rt53-all-causes-2-8. Frentes:
+// 2 fill-rule/subpixel: tri nao-sprite expande 1/64px do
+//   centroide (fecha seam de 1 ulp do transform NDC float;
+//   sprite exato fora, borda inteira nao cruza centro).
+// 3 atest x early-Z: batch com atest recusa p/ replay CPU
+//   bit-exato (discard GPU fora; log rt52 atest=0, contado).
+// 4 atlas: memo de chave desligado, hash de conteudo inteiro
+//   toda vez (nunca hit velho por memo).
+// 5 seed/merge: seed cor+depth e subrect = bbox inteiro do
+//   run (sem gap nao-semeado marcado valido).
+// 6 refresh defer: coalesce rects fresh (uniao<=soma) antes
+//   da fatia cap128 (menos rects, mesmo px).
+// 7 interpolacao: UV +1/512 texel (floor nao cai no texel
+//   anterior por erro float na borda inteira).
+// 8 feedback/textoobig ordem: TODA recusa cruzando dirty
+//   faz flush ordenado completo antes do replay CPU
+//   (rt48 era so BlendReal; cross=0 no log rt52).
+inline constexpr float gpu_rt53_fill_expand_px = 1.0f/64.0f;
+inline constexpr float gpu_rt53_uv_epsilon = 1.0f/512.0f;
+inline constexpr bool gpu_rt53_atest_refuse(bool atest) {
+  return atest;
+}
+inline std::vector<GpuRect> gpu_rt53_coalesce_rects(
+    std::vector<GpuRect> rects, uint64_t* merged_out) {
+  uint64_t merged = 0;
+  for (bool again = true; again;) {
+    again = false;
+    for (size_t i = 0; i < rects.size() && !again; ++i)
+      for (size_t j = i + 1; j < rects.size(); ++j) {
+        const GpuRect u = rects[i].united(rects[j]);
+        if (u.area() <= rects[i].area() + rects[j].area()) {
+          rects[i] = u;
+          rects.erase(rects.begin() + int(j));
+          ++merged; again = true; break;
+        }
+      }
+  }
+  if (merged_out) *merged_out = merged;
+  return rects;
+}
+inline constexpr bool gpu_rt53_all_window_ok(
+    uint64_t fill, uint64_t atest_seen, uint64_t atest_refused,
+    uint64_t atlas_rehash, uint64_t seed_full,
+    uint64_t refresh_merged, uint64_t refresh_deferred,
+    uint64_t interp, uint64_t order_cross,
+    uint64_t order_flush) {
+  return fill > 0 && atest_refused == atest_seen &&
+         atlas_rehash > 0 && seed_full > 0 && interp > 0 &&
+         order_flush >= order_cross &&
+         (refresh_merged > 0 || refresh_deferred == 0);
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

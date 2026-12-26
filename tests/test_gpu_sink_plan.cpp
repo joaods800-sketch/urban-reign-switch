@@ -3998,6 +3998,27 @@ int main() {
   CHECK(gpu_rt52_bias_window_ok(10, 10));
   CHECK(!gpu_rt52_bias_window_ok(10, 9));
   CHECK(!gpu_rt52_bias_window_ok(0, 0));
+  // rt53 combinada 2-8
+  CHECK(gpu_rt53_atest_refuse(true));
+  CHECK(!gpu_rt53_atest_refuse(false));
+  CHECK(gpu_rt53_fill_expand_px > 0.0f &&
+        gpu_rt53_fill_expand_px < 0.5f);
+  CHECK(gpu_rt53_uv_epsilon > 0.0f &&
+        gpu_rt53_uv_epsilon < 0.5f);
+  { uint64_t m = 0;
+    auto c = gpu_rt53_coalesce_rects(
+        {GpuRect{0,0,10,10}, GpuRect{10,0,20,10},
+         GpuRect{100,100,110,110}}, &m);
+    CHECK(c.size() == 2 && m == 1); }
+  { uint64_t m = 0;
+    auto c = gpu_rt53_coalesce_rects(
+        {GpuRect{0,0,10,10}, GpuRect{50,50,60,60}}, &m);
+    CHECK(c.size() == 2 && m == 0); }
+  CHECK(gpu_rt53_all_window_ok(10,0,0,5,5,0,0,30,2,2));
+  CHECK(!gpu_rt53_all_window_ok(0,0,0,5,5,0,0,30,2,2));
+  CHECK(!gpu_rt53_all_window_ok(10,3,2,5,5,0,0,30,2,2));
+  CHECK(!gpu_rt53_all_window_ok(10,0,0,5,5,0,4,30,2,2));
+  CHECK(!gpu_rt53_all_window_ok(10,0,0,5,5,1,4,30,3,2));
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado

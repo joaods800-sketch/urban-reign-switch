@@ -125,6 +125,13 @@ struct Deko3dSinkStats {
   uint64_t rt49_z_fixed = 0, rt49_z_test = 0, rt49_z_write = 0;
   // rt52: segs GEQUAL real e segs com depth bias aplicado
   uint64_t rt52_z_gequal = 0, rt52_z_bias = 0;
+  // rt53 combinada causas 2-8 (ver gpu_sink_plan.hpp)
+  uint64_t rt53_fill_tris = 0, rt53_atest_seen = 0;
+  uint64_t rt53_atest_refused = 0, rt53_atlas_rehash = 0;
+  uint64_t rt53_seed_full = 0, rt53_refresh_merged = 0;
+  uint64_t rt53_refresh_deferred = 0, rt53_interp_verts = 0;
+  uint64_t rt53_order_cross = 0, rt53_order_flush = 0;
+  uint64_t rt53_order_kept = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
   uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
   uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;
