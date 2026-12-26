@@ -253,6 +253,10 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     // qualquer outro flag (se ficou no SD, comportamento é 64 —
     // apagar p/ valer o padrão 8). gs_queue_8 antigo segue aceito
     // como no-op (já é o padrão), sem quebrar nada se existir.
+    // rt59 caminho 33ms (ordem Joao: fila sem esperar
+    // present): 8->16 chunks (backlog 512KB->1MB); log rt57
+    // publish_wait 51363ms/2607 esperas. Ordem preservada;
+    // gs_queue_8 reverte, gs_queue_64 segue vencendo.
     m_queueChunkLimit = 8u;
     if (std::FILE *flag = std::fopen("sdmc:/switch/urban-reign/gs_queue_8", "rb"))
     {
@@ -267,7 +271,7 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     {
         char line[160];
         std::snprintf(line, sizeof(line),
-                      "gs queue chunk limit=%zu (v18.0 default 8; gs_queue_64 = 64, gs_queue_8 = 8 legacy no-op)",
+                      "gs queue chunk limit=%zu (rt59 default 16; gs_queue_64 = 64, gs_queue_8 = 8 reverte)",
                       m_queueChunkLimit);
         urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, line);
     }
@@ -1123,6 +1127,11 @@ void GSThreadedBackend::WatchdogLoop()
                         std::chrono::milliseconds>(to - from)
                             .count());
     };
+#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
+    urban::log::write(urban::log::Category::Gs,
+                      urban::log::Level::Info,
+                      "GS-RT59 id=rt59-tudo-combinada watchdog=passive_atomic stage=off queue_trylock=off");
+#endif
     auto lastTick = Clock::now();
     uint64_t lastCompleted = 0, lastProducerSeq = 0;
     uint64_t lastPresentSeq = 0;
@@ -1151,72 +1160,21 @@ void GSThreadedBackend::WatchdogLoop()
             m_producerSeq.load(std::memory_order_relaxed);
         const uint64_t presentSeq =
             m_presentCallSeq.load(std::memory_order_relaxed);
-        uint64_t completed = lastCompleted, published = 0;
-        size_t pending = 0;
-        bool haveQueue = false, stop = false;
-        {
-            std::unique_lock<std::mutex> lock(m_queueMutex,
-                                              std::try_to_lock);
-            if (lock.owns_lock())
-            {
-                haveQueue = true;
-                completed = m_completed;
-                published = m_published;
-                pending = m_pending.size();
-                stop = m_stop;
-                if (lockHeld)
-                {
-                    // Episodio de contencao acabou: conta e,
-                    // se foi longo, nomeia (nunca silencio).
-                    const uint64_t heldMs =
-                        msSince(lockHeldSince, now);
-                    lockHeld = false;
-                    m_queueLockContentionEpisodes.fetch_add(
-                        1, std::memory_order_relaxed);
-                    m_queueLockContentionMs.fetch_add(
-                        heldMs, std::memory_order_relaxed);
-                    queueStoreMax(m_queueLockContentionMaxMs,
-                                  heldMs);
-                    if (heldMs >= 250 &&
-                        msSince(lastContentionLog, now) >= 5000)
-                    {
-                        lastContentionLog = now;
-                        char cbuf[320];
-                        std::snprintf(
-                            cbuf, sizeof(cbuf),
-                            "GS-WATCHDOG rt32 queue_lock_contention "
-                            "held_ms=%llu episodes=%llu total_ms=%llu "
-                            "max_ms=%llu suppressed=%llu",
-                            (unsigned long long)heldMs,
-                            (unsigned long long)
-                                m_queueLockContentionEpisodes.load(
-                                    std::memory_order_relaxed),
-                            (unsigned long long)
-                                m_queueLockContentionMs.load(
-                                    std::memory_order_relaxed),
-                            (unsigned long long)
-                                m_queueLockContentionMaxMs.load(
-                                    std::memory_order_relaxed),
-                            (unsigned long long)contentionSuppressed);
-                        contentionSuppressed = 0;
-#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
-                        urban::log::write(urban::log::Category::Gs,
-                                          urban::log::Level::Error,
-                                          cbuf);
-#else
-                        std::fprintf(stderr, "%s\n", cbuf);
-#endif
-                    }
-                    else if (heldMs >= 250)
-                        ++contentionSuppressed;
-                }
-            }
-            else if (!lockHeld)
-            {
-                lockHeld = true;
-                lockHeldSince = now;
-            }
-        }
+        // rt59 bisect missao2 (a23a3f6e sem watchdog x rt30
+        // falha; rt52m candidato watchdog+stage): watchdog
+        // PASSIVO atomico -- sem try_lock de observacao na
+        // fila (contention rt33 ~250ms) e sem stage SD.
+        // Progresso worker = m_workerChunkSeq atomico;
+        // declarar morto segue gpu_stall_decision + try_lock
+        // curto so na declaracao.
+        const uint64_t completed =
+            m_workerChunkSeq.load(std::memory_order_relaxed);
+        const uint64_t published = producerSeq;
+        const size_t pending = 0;
+        const bool haveQueue = true;
+        const bool stop = false;
+        (void)lockHeld; (void)lockHeldSince;
+        (void)lastContentionLog; (void)contentionSuppressed;
         if (stop)
             return;
         if (!haveBase ||
@@ -1276,56 +1234,7 @@ void GSThreadedBackend::WatchdogLoop()
 #endif
             }
         }
-                // rt28b stage persistido 1s (4 ticks): morte que nao
-        // vira sinal/terminate (data abort/GPU fault/OOM do
-        // SO, assinatura 390v) deixa stage.txt com onde
-        // estava. Custo medido (stage_write_max_ms), fora
-        // do caminho quente (thread watchdog).
-        {
-            static uint64_t stageTick = 0;
-            if ((++stageTick % 5u) == 0u  /* rt54 stage 5s */)
-            {
-#if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
-                char sbuf[384];
-                std::snprintf(
-                    sbuf, sizeof(sbuf),
-                    "GS-STAGE rt32 worker_stage=%u "
-                    "present_stage=%u pending=%zu "
-                    "have_queue=%d completed=%llu "
-                    "published=%llu producer_seq=%llu "
-                    "present_seq=%llu worker_chunk=%llu "
-                    "quarantine_dropped=%llu "
-                    "stage_write_max_ms=%llu armed=%d",
-                    m_workerStage.load(
-                        std::memory_order_relaxed),
-                    ps2_switch_present::presentStage(),
-                    pending, haveQueue ? 1 : 0,
-                    (unsigned long long)completed,
-                    (unsigned long long)published,
-                    (unsigned long long)producerSeq,
-                    (unsigned long long)presentSeq,
-                    (unsigned long long)m_workerChunkSeq.load(
-                        std::memory_order_relaxed),
-                    (unsigned long long)m_quarantineDropped.load(
-                        std::memory_order_relaxed),
-                    (unsigned long long)m_stageWriteMaxMs.load(
-                        std::memory_order_relaxed),
-                    armed ? 1 : 0);
-                const auto tStage = Clock::now();
-                urban::log::writeStageFile(sbuf);
-                const uint64_t stageMs =
-                    msSince(tStage, Clock::now());
-                uint64_t prevMax = m_stageWriteMaxMs.load(
-                    std::memory_order_relaxed);
-                while (stageMs > prevMax &&
-                       !m_stageWriteMaxMs.compare_exchange_weak(
-                           prevMax, stageMs,
-                           std::memory_order_relaxed))
-                {
-                }
-#endif
-            }
-        }
+        // rt59: stage SD removido do watchdog (bisect missao2).
         const uint64_t nowUs = queueNowUs();
         const uint64_t execStart =
             m_workerExecStartUs.load(std::memory_order_relaxed);

@@ -49,6 +49,9 @@ uint32_t ps2xGsSignalSerial() noexcept;            // ps2_memory.cpp rt40b
 uint32_t ps2xGsFinishSerial() noexcept;            // ps2_memory.cpp rt40b
 void ps2xHangDiagIo(const PS2Memory &mem, char *out, size_t outSize); // ps2_memory.cpp
 void ps2xGsStallDiag(char *out, size_t outSize);   // gs/gs_frontend.cpp
+uint64_t ps2xGsReleaseQueuedIfUnblocked(struct GSRegisters &gs); // ps2_memory.cpp rt59 quit watchdog
+bool ps2xGsStallNeedsRelease();                    // gs/gs_frontend.cpp rt59
+void ps2xGsReleaseStall();                         // gs/gs_frontend.cpp rt59
 void ps2xSifDmaHangDiag(char *out, size_t outSize); // Kernel/Stubs/SIF.cpp
 void ps2xCdHangDiag(char *out, size_t outSize);     // Kernel/Stubs/CD.cpp
 void ps2xSyncHangDiag(char *out, size_t outSize);   // Kernel/Syscalls/Sync.cpp
@@ -3826,6 +3829,13 @@ void PS2Runtime::run()
                 rt32Now - rt32LastShort >= std::chrono::seconds(5))
             {
                 rt32LastShort = rt32Now;
+                // rt59 quit/missao2 watchdog (5 s, gif congelado):
+                // fila SIGNAL/FINISH ou stall GIF com CSR/handler
+                // livres = release perdido; solta na ordem, sem
+                // escrever ABA nem fabricar evento. Contado.
+                static uint64_t rt59WatchdogSig = 0u, rt59WatchdogStall = 0u;
+                rt59WatchdogSig += ps2xGsReleaseQueuedIfUnblocked(m_memory.gs());
+                if (ps2xGsStallNeedsRelease()) { ++rt59WatchdogStall; ps2xGsReleaseStall(); }
                 const uint8_t *rdram = m_memory.getRDRAM();
                 auto guestU32 = [rdram](uint32_t addr) {
                     uint32_t v = 0;
@@ -3855,15 +3865,19 @@ void PS2Runtime::run()
                         runRa = th.ra;
                     }
                 }
-                char gsDiag[256], audioDiag[512];
+                char gsDiag[320], audioDiag[512];
+                char stallDiag[256], cdDiag[1024], schedDiag[512];
                 ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
+                ps2xGsStallDiag(stallDiag, sizeof(stallDiag));
+                ps2xCdHangDiag(cdDiag, sizeof(cdDiag));
+                eeScheduler().hangDiag(schedDiag, sizeof(schedDiag));
                 ps2_stubs::audioHangDiag(audioDiag, sizeof(audioDiag));
                 const char *waitCandidate =
                     flagB == 0u ? "flagB_clear_no_producer_gif_frozen"
                     : cri2e2c != 0 ? "cri_stream_flag_gif_frozen"
                     : id1Inv != 0u ? "id1_invocation_gif_frozen"
                                    : "gif_frozen_unknown";
-                char rt40Threads[1024] = "";
+                char rt40Threads[1536] = "";
                 {
                     size_t rt40Off = 0u;
                     for (const auto &th : snap.threads)
@@ -3871,9 +3885,11 @@ void PS2Runtime::run()
                         if (rt40Off >= sizeof(rt40Threads) - 64u) break;
                         const int rt40N = std::snprintf(
                             rt40Threads + rt40Off, sizeof(rt40Threads) - rt40Off,
-                            "%d:st%d/inv%u/pc0x%x/ra0x%x ",
+                            "%d:st%d/wait%u/%d/inv%u/pc0x%x/ra0x%x/sp0x%x/entry0x%x/pri%d ",
                             th.id, static_cast<int>(th.status),
-                            th.invocationDepth, th.pc, th.ra);
+                            static_cast<unsigned>(th.waitReason), th.waitId,
+                            th.invocationDepth, th.pc, th.ra, th.sp,
+                            th.entry, th.currentPriority);
                         if (rt40N <= 0) break;
                         rt40Off += static_cast<size_t>(rt40N);
                     }
@@ -3887,7 +3903,7 @@ void PS2Runtime::run()
                         std::memcpy(&v, rdram + addr, sizeof(v));
                     return v;
                 };
-                char line[4096];
+                char line[8192];
                 std::snprintf(
                     line, sizeof(line),
                     "hang-diag rt32-load: wait_candidate=%s gif=%llu dma=%llu gif_age_s=%lld "
@@ -3901,7 +3917,7 @@ void PS2Runtime::run()
                     "submit_gif=%llu submit_dma=%llu handler_sig=%u handler_fin=%u "
                     "aba_sets=%llu aba_clears=%llu "
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
-                    "threads[%s]) %s",
+                    "threads[%s]) rt59quit(watchdog_sig=%llu watchdog_stall=%llu) %s %s %s %s",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
@@ -3937,7 +3953,10 @@ void PS2Runtime::run()
                     rdram ? rdram[0x930F7Eu] : 0u,
                     rdram ? rdram[0x930F7Fu] : 0u,
                     guestU32(0x35A2A0u), guestU32(0x35A2A4u),
-                    rt40Threads, audioDiag);
+                    rt40Threads,
+                    static_cast<unsigned long long>(rt59WatchdogSig),
+                    static_cast<unsigned long long>(rt59WatchdogStall),
+                    stallDiag, cdDiag, schedDiag, audioDiag);
 #if defined(PLATFORM_SWITCH)
                 urban::log::write(urban::log::Category::Run, urban::log::Level::Info, line);
 #else

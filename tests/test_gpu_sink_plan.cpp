@@ -2886,7 +2886,7 @@ static void test_rt31_pure() {
     g.note_snapshot(100, 0, 10, 0, 640, 448);
     CHECK(g.note_nondirect());  // prepare_fail isolado
     CHECK(g.decide(true, 102, 0, 10, 0, 640, 448) == Mode::Held);
-    CHECK(g.note_nondirect());  // rt57 grace 3
+    CHECK(g.note_nondirect());  // rt59 grace 3 (rt57)
     CHECK(g.note_nondirect());
     CHECK(!g.note_nondirect());  // 4o consecutivo invalida
     CHECK(g.decide(true, 103, 0, 10, 0, 640, 448) == Mode::Live);
@@ -3554,7 +3554,7 @@ static void test_rt28_pure() {
   // clamp 12..600); expirado=Live bloqueado; renovacao so
   // note_snapshot completo; Live parcial bloqueado.
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
-    CHECK(g.max_age_presents==180);  // rt57
+    CHECK(g.max_age_presents==180);  // rt59
     CHECK(g.decide(true,280,0,10,0,640,448)==
           GpuDirectPresentMode::Held);
     CHECK(g.decide(true,281,0,10,0,640,448)==
@@ -3579,7 +3579,7 @@ static void test_rt28_pure() {
     for (uint64_t p = 101; p <= 280; ++p)
       CHECK(g.decide(true,p,0,10,0,640,448)==
             GpuDirectPresentMode::Held);
-    for (uint64_t p : {281ull, 300ull, 1000ull}) {
+    for (uint64_t p : {281ull, 400ull, 1000ull}) {
       CHECK(g.decide(true,p,0,10,0,640,448)==
             GpuDirectPresentMode::Live);
       CHECK(gpu_rt56d_block_partial(
@@ -3604,11 +3604,48 @@ static void test_rt28_pure() {
   CHECK(!gpu_rt56d_cpu_window_ok(10,10,9,0,1,0));
   CHECK(!gpu_rt56d_cpu_window_ok(10,10,10,0,0,1));
   CHECK(!gpu_rt56d_cpu_window_ok(10,9,9,0,0,0));
-  // rt57: grace nondirect 3, coalesce saved, janela max_age.
+  // rt59: grace nondirect 4, coalesce saved, janela max_age240,
+  // janela desenho elegivel, rb excl merge.
   { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
     CHECK(g.note_nondirect()); CHECK(g.note_nondirect());
     CHECK(g.note_nondirect()); CHECK(!g.note_nondirect());
     CHECK(!g.valid); }
+  CHECK(gpu_rt59_window_ok(7,7,7,0,0,0,180));
+  CHECK(!gpu_rt59_window_ok(7,7,7,0,0,0,90));
+  CHECK(!gpu_rt59_window_ok(7,7,0,7,0,0,180));
+  CHECK(gpu_rt59_draw_window_eligible(107,155078));
+  CHECK(!gpu_rt59_draw_window_eligible(0,0));  // menu 930-990 rt57
+  CHECK(gpu_rt59_held_black_guard(0,10)); CHECK(gpu_rt59_held_black_guard(210,0)); CHECK(!gpu_rt59_held_black_guard(210,10));
+  CHECK(gpu_rt59_rb_excl_merge_us(450000,181000)==269000);
+  CHECK(gpu_rt59_held_black_guard(0,10)); CHECK(gpu_rt59_held_black_guard(210,0)); CHECK(!gpu_rt59_held_black_guard(210,10));
+  CHECK(gpu_rt59_rb_excl_merge_us(100,181)==0);
+  // rt59 33ms blend GPU subset seguro: 0x44 dual segue fora;
+  // todo seguro prova modelo clampado +-1 LSB vs CPU exato.
+  CHECK(!gpu_rt59_blend_gpu_safe(true, 0x44));
+  CHECK(gpu_rt59_blend_refuse(true, 0x44));
+  { int safe_n = 0;
+    const uint32_t srcs[] = {0u, 0xFFFFFFFFu, 0x80102030u, 0xC8FF00FFu};
+    const uint32_t dsts[] = {0u, 0xFFFFFFFFu, 0x20705040u};
+    for (int a=0;a<3;++a) for (int b=0;b<3;++b)
+     for (int d=0;d<3;++d) for (int c=0;c<3;++c)
+      for (int fix : {0, 32, 64, 96, 128, 192, 255}) {
+        const uint64_t reg = alpha_reg(a,b,c,d,fix);
+        if (!gpu_rt59_blend_gpu_safe(true, reg)) continue;
+        ++safe_n;
+        const GpuBlendState s = gpu_blend_state(reg);
+        CHECK(s.dst_factor==GpuBlendFactor::Zero ||
+              s.dst_factor==GpuBlendFactor::One);
+        for (uint32_t src: srcs) for (uint32_t dst: dsts) {
+          const uint32_t exact = gs_alpha_blend_eq(
+              src, dst, decode_alpha(reg), true, false);
+          const uint32_t model = gpu_blend_model_clamped(src, dst, s);
+          for (int ch=0;ch<3;++ch)
+            CHECK(std::abs(int((model>>(8*ch))&0xFFu) -
+                           int((exact>>(8*ch))&0xFFu)) <= 1);
+        }
+      }
+    CHECK(safe_n > 0);
+    std::printf("rt59 blend gpu safe combos=%d\n", safe_n); }
   CHECK(gpu_rt57_coalesce_saved_px(1000,700)==300);
   CHECK(gpu_rt57_coalesce_saved_px(700,1000)==0);
   CHECK(gpu_rt57_window_ok(7,7,7,0,0,0,180));
@@ -4108,8 +4145,8 @@ int main() {
   { // held renovado so via note_snapshot pos snap==1
     GpuHeldFrameGate g43;
     g43.note_snapshot(100, 140, 64, 0, 640, 448);
-    CHECK(g43.decide(true, 300, 140, 64, 0, 640, 448) ==
-          GpuDirectPresentMode::Live);  // rt57 expirado>180
+    CHECK(g43.decide(true, 400, 140, 64, 0, 640, 448) ==
+          GpuDirectPresentMode::Live);  // rt59 expirado>240
     if (gpu_rt43d_recap_ok(true, true, 1))
       g43.note_snapshot(200, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);

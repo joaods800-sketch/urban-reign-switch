@@ -298,6 +298,7 @@ struct Deko3dSink::Impl {
     uint64_t rt47b_refused = 0, rt47b_segs = 0;
     uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
     uint64_t rt47b_drawn = 0;
+    uint64_t rt59_blend_gpu = 0;
     uint64_t rt48_cross = 0, rt48_flush = 0, rt48_kept = 0;
     uint64_t rt49_fixed = 0, rt49_test = 0, rt49_write = 0;
     uint64_t rt52_gequal = 0, rt52_bias = 0;
@@ -1485,6 +1486,7 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt47b_replay_ok = s.rt47b_replay_ok;
   cur.rt47b_replay_fail = s.rt47b_replay_fail;
   cur.rt47b_drawn = s.rt47_blend_drawn_segs;
+  cur.rt59_blend_gpu = s.rt59_blend_gpu_segs;
   cur.rt48_cross = s.rt48_order_cross;
   cur.rt48_flush = s.rt48_order_flush;
   cur.rt48_kept = s.rt48_order_kept;
@@ -1566,7 +1568,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt57 id=rt57-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt59 id=rt59-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1603,16 +1605,17 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt57snap_win=held%llu/live%llu rt57view=held%llu/live%llu "
-      "rt57blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt57blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt57order_win=cross%llu/flush%llu/kept%llu "
-      "rt57z_win=fixed%llu/test%llu/write%llu "
-      "rt57bias_win=gequal%llu/bias%llu "
+      "rt59snap_win=held%llu/live%llu rt59view=held%llu/live%llu "
+      "rt59blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt59blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt59order_win=cross%llu/flush%llu/kept%llu "
+      "rt59z_win=fixed%llu/test%llu/write%llu "
+      "rt59bias_win=gequal%llu/bias%llu "
       "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
-      "rt57all_win=coal_saved_px%llu/coal_calls%llu "
-      "rt57res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
-      "rt57mat=%llu/fail%llu",
+      "rt59all_win=coal_saved_px%llu/coal_calls%llu "
+      "rt59blendgpu_win=gpu_segs%llu/unsafe_drawn%llu "
+      "rt59res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
+      "rt59mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1819,6 +1822,8 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt53_ord_kept, pr.rt53_ord_kept),
       (unsigned long long)d(cur.rt57_coal_saved, pr.rt57_coal_saved),
       (unsigned long long)d(cur.rt57_coal_calls, pr.rt57_coal_calls),
+      (unsigned long long)d(cur.rt59_blend_gpu, pr.rt59_blend_gpu),
+      (unsigned long long)d(cur.rt47b_drawn, pr.rt47b_drawn),
       (unsigned long long)d(cur.rt52_bias, pr.rt52_bias),
       (unsigned long long)d(cur.rt53_fill, pr.rt53_fill),
       (unsigned long long)d(cur.rt53_interp, pr.rt53_interp),
@@ -1884,7 +1889,8 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (stats.dead) return GpuSinkRefusal::Dead;
   const GpuSinkRefusal valid = gpu_plan_validate(plan);
   if (valid != GpuSinkRefusal::None) return valid;
-  // rt47: blend real fora da GPU (replay CPU), ver plan.
+  // rt47 blend real fora da GPU; rt59 33ms: subset seguro
+  // exato (gpu_rt59_blend_gpu_safe) desenha GPU, resto replay.
   {
     uint64_t real_segs = 0;
     for (const GpuSegState& g : plan.tri_segs)
@@ -2696,7 +2702,10 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     seg.region = run_region;
     seg.subrects = run_subs;
     seg.abe = draw_abe;
-    if (draw_abe) ++stats.rt47_blend_drawn_segs;  // rt47: tem que ficar 0
+    if (draw_abe && gpu_rt59_blend_gpu_safe(g.abe, g.alpha_reg))
+      ++stats.rt59_blend_gpu_segs;  // rt59 subset seguro
+    else if (draw_abe)
+      ++stats.rt47_blend_drawn_segs;  // nao-seguro: tem que ficar 0
     seg.tex_key = tkey;
     seg.color_mask = gpu_fbmsk_color_mask(plan.fbmsk);
     seg.use_z = g.zwrite || (g.ztest && g.zfunc != 1u);
@@ -3368,6 +3377,7 @@ bool Deko3dSink::Impl::materialize_slot(
     return !stats.dead;
   }
   const auto t_mat = Clock::now();
+  const uint64_t merge_us0 = stats.merge_us;  // rt59 rb excl merge
   // rt9 parcial: so rects que cruzam only_pages mergeiam; o
   // resto continua dirty (RT segue autoridade daquela area ate
   // a barreira real). Lista exata (B1: nunca uniao/gap).
@@ -3593,7 +3603,9 @@ bool Deko3dSink::Impl::materialize_slot(
     }
     stats.merge_us += us_since(t_merge);
   }
-  stats.readback_us += us_since(t_mat);
+  // rt59 ms: rb exclui merge (antes conta dupla no log).
+  stats.readback_us += gpu_rt59_rb_excl_merge_us(
+      us_since(t_mat), stats.merge_us - merge_us0);
   ++stats.materializes;
   if (partial) ++stats.feedback_partial;
   stats.materialize_us += us_since(t_mat);
