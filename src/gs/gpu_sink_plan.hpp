@@ -3389,6 +3389,24 @@ inline constexpr bool gpu_rt43d_menu_recapture_ok(
          held_valid_same_key && content_same_since_snap &&
          vsync_advanced_since_snap && disp_same_since_snap;
 }
+// rt43e (GPT): menu sem desenho nos DOIS estados.
+// drawing=false: fase completa, snapshot normal seguro
+// (nao e recaptura, nao libera parcial).
+// drawing=true: so recaptura com TODAS protecoes: held
+// valido mesma chave, nenhum GIF novo, vsync avancou,
+// DISPFB inalterado, Held idade>=4 ou Live. Qualquer
+// protecao falha = sem captura, parcial nunca liberado.
+inline constexpr bool gpu_rt43e_menu_capture_ok(
+    bool drawing_phase, GpuDirectPresentMode gate_mode,
+    bool held_valid_same_key, bool content_same_since_snap,
+    bool vsync_advanced_since_snap, bool disp_same_since_snap,
+    uint64_t held_age_presents) {
+  if (!drawing_phase) return true;
+  return gpu_rt43d_menu_recapture_ok(
+      drawing_phase, gate_mode, held_valid_same_key,
+      content_same_since_snap, vsync_advanced_since_snap,
+      disp_same_since_snap, held_age_presents);
+}
 inline constexpr bool gpu_rt43d_recap_ok(
     bool recap_attempt, bool present_cb_ok, int snap_state27) {
   return recap_attempt && present_cb_ok && snap_state27 == 1;

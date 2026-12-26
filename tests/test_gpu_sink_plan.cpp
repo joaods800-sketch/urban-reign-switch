@@ -3913,6 +3913,14 @@ int main() {
   CHECK(gpu_rt43d_menu_recapture_ok(true, GpuDirectPresentMode::Live, true, true, true, true, 99));
   CHECK(!gpu_rt43d_menu_recapture_ok(true, GpuDirectPresentMode::Held, true, false, true, true, 5));
   CHECK(!gpu_rt43d_menu_recapture_ok(false, GpuDirectPresentMode::Held, true, true, true, true, 5));
+  // rt43e dois estados menu sem desenho, sem parcial:
+  CHECK(gpu_rt43e_menu_capture_ok(false, GpuDirectPresentMode::SnapshotLive, false, false, false, false, 0));
+  CHECK(gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, true, true, true, true, 4));
+  CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, true, false, true, true, 5)); // GIF novo
+  CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, true, true, true, false, 5)); // DISPFB alterado
+  CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, false, true, true, true, 5)); // held invalido
+  CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, true, true, true, true, 3)); // idade abaixo limite
+  CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Live, true, false, true, true, 99)); // Live+GIF novo nao libera parcial
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado
