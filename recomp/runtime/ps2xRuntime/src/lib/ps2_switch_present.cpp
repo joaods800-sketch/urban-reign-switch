@@ -950,7 +950,7 @@ namespace ps2_switch_present
             {
                 char b38[128];
                 std::snprintf(b38, sizeof(b38),
-                              "GS-RT39 barrier_blit count=%llu",
+                              "GS-RT40 barrier_blit count=%llu",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b38);

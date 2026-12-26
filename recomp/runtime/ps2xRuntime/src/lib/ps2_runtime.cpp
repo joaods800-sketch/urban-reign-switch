@@ -3765,9 +3765,24 @@ void PS2Runtime::run()
             static uint32_t rt37SetPc = 0u, rt37SetRa = 0u;
             static uint32_t rt37ClearPc = 0u, rt37ClearRa = 0u;
             static int rt37SetThread = -1, rt37ClearThread = -1;
+            // rt40 quit/missao2: idade da ultima transicao ABA e
+            // transicoes AC9 amostradas (leitura, NUNCA escrita).
+            // Estatico guest: 0x10c680 limpa ABA+gs6A se AC9==0 e
+            // seta ABA+ACA+gs6A se AC9!=0; handler 0x10bc38 so
+            // seta ABA se gs6A!=0; AC9=1 e guarda transitoria de
+            // 0x122378 durante submit 0x121b90.
+            static auto rt40AbaLastTrans = presentStart;
+            static int rt40Ac9Prev = -1;
+            static uint64_t rt40Ac9Trans = 0u;
             {
                 const uint8_t *rt37Rdram = m_memory.getRDRAM();
                 const int rt37Aba = rt37Rdram ? rt37Rdram[0x35A27Au] : -1;
+                const int rt40Ac9 = rt37Rdram ? rt37Rdram[0x35A289u] : -1;
+                if (rt40Ac9 >= 0 && rt40Ac9Prev >= 0 && rt40Ac9 != rt40Ac9Prev)
+                    ++rt40Ac9Trans;
+                if (rt40Ac9 >= 0) rt40Ac9Prev = rt40Ac9;
+                if (rt37Aba >= 0 && rt37AbaPrev >= 0 && rt37Aba != rt37AbaPrev)
+                    rt40AbaLastTrans = presentStart;
                 if (rt37Aba >= 0 && rt37AbaPrev >= 0 && rt37Aba != rt37AbaPrev)
                 {
                     const auto rt37Snap = eeScheduler().snapshot();
@@ -3846,7 +3861,30 @@ void PS2Runtime::run()
                     : cri2e2c != 0 ? "cri_stream_flag_gif_frozen"
                     : id1Inv != 0u ? "id1_invocation_gif_frozen"
                                    : "gif_frozen_unknown";
-                char line[2048];
+                char rt40Threads[1024] = "";
+                {
+                    size_t rt40Off = 0u;
+                    for (const auto &th : snap.threads)
+                    {
+                        if (rt40Off >= sizeof(rt40Threads) - 64u) break;
+                        const int rt40N = std::snprintf(
+                            rt40Threads + rt40Off, sizeof(rt40Threads) - rt40Off,
+                            "%d:st%d/inv%u/pc0x%x/ra0x%x ",
+                            th.id, static_cast<int>(th.status),
+                            th.invocationDepth, th.pc, th.ra);
+                        if (rt40N <= 0) break;
+                        rt40Off += static_cast<size_t>(rt40N);
+                    }
+                }
+                const long long rt40AbaAgeS = static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        rt32Now - rt40AbaLastTrans).count());
+                auto guestU16 = [rdram](uint32_t addr) {
+                    uint16_t v = 0;
+                    if (rdram) std::memcpy(&v, rdram + addr, sizeof(v));
+                    return v;
+                };
+                char line[4096];
                 std::snprintf(
                     line, sizeof(line),
                     "hang-diag rt32-load: wait_candidate=%s gif=%llu dma=%llu gif_age_s=%lld "
@@ -3855,7 +3893,10 @@ void PS2Runtime::run()
                     "cri(2dc8=0x%llx 2dd0=0x%llx 2d14=%d 2e2c=%d) "
                     "id1(st=%d inv=%u pc=0x%x ra=0x%x) run(thread=%d pc=0x%x ra=0x%x) "
                     "rt37aba(sets=%llu clears=%llu last_set(thread=%d pc=0x%x ra=0x%x) "
-                    "last_clear(thread=%d pc=0x%x ra=0x%x)) %s",
+                    "last_clear(thread=%d pc=0x%x ra=0x%x)) "
+                    "rt40(aba_age_s=%lld ac9_trans=%llu ab9_signed=%d "
+                    "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
+                    "threads[%s]) %s",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
@@ -3877,7 +3918,16 @@ void PS2Runtime::run()
                     static_cast<unsigned long long>(rt37AbaSets),
                     static_cast<unsigned long long>(rt37AbaClears),
                     rt37SetThread, rt37SetPc, rt37SetRa,
-                    rt37ClearThread, rt37ClearPc, rt37ClearRa, audioDiag);
+                    rt37ClearThread, rt37ClearPc, rt37ClearRa,
+                    rt40AbaAgeS,
+                    static_cast<unsigned long long>(rt40Ac9Trans),
+                    static_cast<int>(static_cast<int8_t>(ab9)),
+                    guestU16(0x930F6Au), guestU32(0x930F74u),
+                    guestU16(0x930F7Cu),
+                    rdram ? rdram[0x930F7Eu] : 0u,
+                    rdram ? rdram[0x930F7Fu] : 0u,
+                    guestU32(0x35A2A0u), guestU32(0x35A2A4u),
+                    rt40Threads, audioDiag);
 #if defined(PLATFORM_SWITCH)
                 urban::log::write(urban::log::Category::Run, urban::log::Level::Info, line);
 #else
