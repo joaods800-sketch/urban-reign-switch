@@ -279,6 +279,7 @@ struct Deko3dSinkStats {
   // snap_black_reject nomeia preto; mat_clip_saved_kb>0 e
   // rb_kb/janela cai vs rt26 mesmo clock/cena.
   uint64_t rt27_hud_scene_px = 0, rt27_hud_scene_rects = 0;
+  uint64_t rt46_scene_refresh_rects = 0, rt46_scene_refresh_px = 0;
   uint64_t rt27_hud_skip_overflow = 0, rt27_hud_skip_px = 0;
   uint64_t rt27_hud_skip_rects = 0, rt27_hud_skip_scene = 0;
   uint64_t rt27_snap_black_reject = 0, rt27_snap_nz_last = 0;

@@ -3107,6 +3107,13 @@ inline GpuHudRefreshSlice gpu_hud_refresh_slice(
 // resto adiado = parte velha alternando (pisca). Refresh
 // inteiro num present: cap128 (cap do acumulador), orcamento
 // frame inteiro; adiado so alem disso, contado igual.
+// rt46: cena residual -- rects grandes de cena eram
+// excluidos do refresh do held (hudscene 2302 no log rt44),
+// held exibido com cena velha alternando. Refresh inclui
+// cena, mantendo cap128/orcamento frame da rt44 (sem cap
+// rt45b piorou na tela).
+inline GpuHudRefreshSlice gpu_rt46_held_refresh_scene(
+    std::vector<GpuRect> rects, int64_t frame_px);
 inline GpuHudRefreshSlice gpu_rt44_hud_refresh_full(
     std::vector<GpuRect> rects, int64_t frame_px) {
   GpuHudRefreshSlice out;
@@ -3125,6 +3132,11 @@ inline GpuHudRefreshSlice gpu_rt44_hud_refresh_full(
     }
   }
   return out;
+}
+inline GpuHudRefreshSlice gpu_rt46_held_refresh_scene(
+    std::vector<GpuRect> rects, int64_t frame_px) {
+  return gpu_rt44_hud_refresh_full(
+      gpu_rects_coalesce(rects), frame_px);
 }
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava

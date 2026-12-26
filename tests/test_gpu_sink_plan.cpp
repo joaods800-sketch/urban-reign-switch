@@ -4000,6 +4000,14 @@ int main() {
     auto over=gpu_rt44_hud_refresh_full({{0,0,640,448},{0,0,640,448}},640*448);
     CHECK(over.rects.size()==1 && over.deferred_rects==1);
     CHECK(gpu_rt44_hud_refresh_full({},640*448).px==0);
+    // rt46 cena no refresh: rect grande de cena (excluido
+    // pelo filtro HUD) entra; cap128/frame mantido.
+    auto scene=gpu_rt46_held_refresh_scene(
+        {{0,0,640,224},{0,224,100,300}},640*448);
+    CHECK(scene.rects.size()==2 && scene.deferred_rects==0);
+    auto filt=gpu_held_hud_fresh_filter(
+        {{0,0,640,224},{0,224,100,300}},640*448);
+    CHECK(filt.scene_rects==1);  // contraste rt44
   }
   test_rt29_pure();
   std::printf("test_gpu_sink_plan: %s\n",

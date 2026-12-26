@@ -1100,8 +1100,8 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "discard_kill%llu/hudpend%llu "
       "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
-      "rt44snap=held%llu/live%llu rt44view=held%llu/live%llu "
-      "rt44mat=%llu/fail%llu",
+      "rt46snap=held%llu/live%llu rt46view=held%llu/live%llu "
+      "rt46mat=%llu/fail%llu rt46scene=%llu/%llupx",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1390,7 +1390,9 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt36_snap_held_view,
       (unsigned long long)s.rt36_snap_live_view,
       (unsigned long long)s.rt37_mat_before_direct,
-      (unsigned long long)s.rt37_mat_fail);
+      (unsigned long long)s.rt37_mat_fail,
+      (unsigned long long)s.rt46_scene_refresh_rects,
+      (unsigned long long)s.rt46_scene_refresh_px);
 }
 
 
@@ -1525,7 +1527,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt44 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt46 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1562,8 +1564,8 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt44snap_win=held%llu/live%llu rt44view=held%llu/live%llu "
-      "rt44mat=%llu/fail%llu",
+      "rt46snap_win=held%llu/live%llu rt46view=held%llu/live%llu "
+      "rt46mat=%llu/fail%llu rt46scene=%llu/%llupx",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1740,7 +1742,9 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)s.rt36_snap_held_view,
       (unsigned long long)s.rt36_snap_live_view,
       (unsigned long long)s.rt37_mat_before_direct,
-      (unsigned long long)s.rt37_mat_fail);
+      (unsigned long long)s.rt37_mat_fail,
+      (unsigned long long)s.rt46_scene_refresh_rects,
+      (unsigned long long)s.rt46_scene_refresh_px);
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -4151,7 +4155,7 @@ bool Deko3dSink::direct_present_prepare5(
         // estourado refresca HUD e adia resto contado
         // (390v hudrefresh0 com skip ovf/px/rect).
         const GpuHudRefreshSlice slice =
-            gpu_rt44_hud_refresh_full(hf.rects, frame_px);
+            gpu_rt46_held_refresh_scene(fresh_all, frame_px);
         const std::vector<GpuRect> hud_deferred =
             slice.deferred;  // rt28b: nao perder no clear
         const std::vector<GpuRect>& fresh = slice.rects;
@@ -4163,6 +4167,13 @@ bool Deko3dSink::direct_present_prepare5(
         }
         im.stats.rt27_hud_scene_px += uint64_t(hf.scene_px);
         im.stats.rt27_hud_scene_rects += hf.scene_rects;
+        // rt46: cena incluida no refresh (contado)
+        for (const GpuRect& r : slice.rects)
+          if (frame_px > 0 &&
+              r.area() > frame_px / kGpuHeldHudRectMaxFracDen) {
+            ++im.stats.rt46_scene_refresh_rects;
+            im.stats.rt46_scene_refresh_px += uint64_t(r.area());
+          }
         im.stats.rt24b_hud_gpu_px_seen +=
             uint64_t(fresh_px + hf.scene_px);
         if (fresh_px + hf.scene_px > 0)
