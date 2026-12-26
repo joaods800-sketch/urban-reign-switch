@@ -411,7 +411,16 @@ class GsNovoBackend final : public GSRasterBackend {
           core_.flush_gpu_batch(GpuFlushReason::StateChange);
         alignas(16) unsigned char view_buf[256];
         int snap_state27 = 0;  // rt27b 0/1 copiado/2 preto
-        const bool prepared =
+        // rt56: nunca exibir incompleto (videos camada
+        // inteira). Live em desenho bloqueado -> fallback
+        // CPU; Held mesma chave sem expiracao (gate).
+        const bool rt56_block =
+            gpu_rt56_block_partial(drawing_phase, pmode23);
+        if (rt56_block) ++rt56_blocked_partial_;
+        if (drawing_phase &&
+            pmode23 == GpuDirectPresentMode::Held)
+          ++rt56_held_shown_;
+        const bool prepared = !rt56_block &&
             core_.gpu_sink()->direct_present_prepare5(
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
                 view_buf, pmode23, &snap_state27);
@@ -420,6 +429,9 @@ class GsNovoBackend final : public GSRasterBackend {
           direct_hyst_.note_prepare_fail();  // rt21
         }
         const bool cb_ok = prepared && direct_present_cb_(view_buf, w, h);
+        if (cb_ok && drawing_phase &&
+            pmode23 == GpuDirectPresentMode::Live)
+          ++rt56_live_partial_;  // gate exige 0
         if (cb_ok) {  // rt38 transicao fonte/chave/epoch-cand
           const int cur38 = int(pmode23);
           if (gpu_rt38_source_transition(rt38_prev_mode_, cur38))
@@ -1481,7 +1493,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[1408];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt54 id=rt54-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt56 id=rt56-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1494,13 +1506,14 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt54=grace%llu/graceinv%llu/directoff%llu "
-      "rt54trans=mode%llu/key%llu/cand%llu "
-      "rt54swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt54win=snapc%llu/snapd%llu/newc%llu "
-      "rt54=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
-      "rt54win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
-      "rt54state=false_ok%llu/true_ok%llu\n",
+      "rt56=grace%llu/graceinv%llu/directoff%llu "
+      "rt56trans=mode%llu/key%llu/cand%llu "
+      "rt56swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt56win=snapc%llu/snapd%llu/newc%llu "
+      "rt56=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt56win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
+      "rt56state=false_ok%llu/true_ok%llu "
+      "rt56part_win=held%llu/blocked%llu/live%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1598,7 +1611,13 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(rt44_false_ok_ -
                            rt44_prev_false_ok_),
       (unsigned long long)(rt44_true_ok_ -
-                           rt44_prev_true_ok_));
+                           rt44_prev_true_ok_),
+      (unsigned long long)(rt56_held_shown_ -
+                           rt56_prev_held_),
+      (unsigned long long)(rt56_blocked_partial_ -
+                           rt56_prev_blocked_),
+      (unsigned long long)(rt56_live_partial_ -
+                           rt56_prev_live_));
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1631,6 +1650,9 @@ class GsNovoBackend final : public GSRasterBackend {
     rt44_prev_false_ok_ = rt44_false_ok_;
     rt44_prev_true_ok_ = rt44_true_ok_;
     rt43_prev_liveexp_ = rt43_live_expired_;
+    rt56_prev_held_ = rt56_held_shown_;
+    rt56_prev_blocked_ = rt56_blocked_partial_;
+    rt56_prev_live_ = rt56_live_partial_;
     rt43_age_win_max_ = 0;
     rt22_prev_direct_ = stats_.direct_frame;
     rt22_prev_prepare_fail_ = stats_.rt11_direct_prepare_fail;
@@ -1711,6 +1733,10 @@ class GsNovoBackend final : public GSRasterBackend {
   uint32_t rt43_snap_disp_ = 0;
   uint64_t rt43_recap_attempt_ = 0, rt43_recap_ok_ = 0;
   uint64_t rt43_live_expired_ = 0;
+  uint64_t rt56_held_shown_ = 0, rt56_blocked_partial_ = 0;
+  uint64_t rt56_live_partial_ = 0;
+  uint64_t rt56_prev_held_ = 0, rt56_prev_blocked_ = 0;
+  uint64_t rt56_prev_live_ = 0;
   uint64_t rt43_age_win_max_ = 0;
   uint64_t rt43_prev_recap_attempt_ = 0;
   uint64_t rt43_prev_recap_ok_ = 0, rt43_prev_liveexp_ = 0;

@@ -2374,10 +2374,13 @@ struct GpuHeldFrameGate {
                               uint32_t fw, uint32_t p, int ww,
                               int hh) const {
     if (!drawing_phase) return GpuDirectPresentMode::SnapshotLive;
+    // rt56: videos rt55 camada inteira some/volta; log
+    // combate draw30/complete0/stale30/liveexp30: held
+    // expirava idade>12 e Live parcial ia pra tela 30/30.
+    // Nunca exibir incompleto: held mesma chave nao expira
+    // (idade so telemetria); renova no proximo completo.
     if (valid && fbp == f && fbw == fw && psm == p &&
-        w == ww && h == hh &&
-        present >= snap_present &&
-        present - snap_present <= kMaxAgePresents)
+        w == ww && h == hh && present >= snap_present)
       return GpuDirectPresentMode::Held;
     return GpuDirectPresentMode::Live;
   }
@@ -3642,6 +3645,14 @@ inline constexpr GpuRt43fAccepted gpu_rt44_capture_accepted(
               kind == GpuRt43fCaptureKind::NormalSnapshot,
           accepted && kind == GpuRt43fCaptureKind::Recapture};
 }
+// rt56 present parcial: em desenho, Live = RT incompleto,
+// nunca exibir. Com held mesma chave gate devolve Held sem
+// expiracao; sem held/chave errada bloqueia direct e cai no
+// fallback materialize+scanout CPU (autoridade VRAM).
+inline constexpr bool gpu_rt56_block_partial(
+    bool drawing_phase, GpuDirectPresentMode mode) {
+  return drawing_phase && mode == GpuDirectPresentMode::Live;
+}
 inline constexpr bool gpu_rt43d_recap_ok(
     bool recap_attempt, bool present_cb_ok, int snap_state27) {
   return recap_attempt && present_cb_ok && snap_state27 == 1;
@@ -4199,3 +4210,4 @@ inline std::vector<uint32_t> gpu_page_ranges_to_pages(
 }
 
 }  // namespace ur::gs
+

@@ -2833,7 +2833,7 @@ static void test_rt23_pure() {
     CHECK(g.decide(true, 11, 0, 10, 0, 640, 448) == Mode::Held);
     CHECK(g.decide(true, 16, 0, 10, 0, 640, 448) == Mode::Held);
     CHECK(g.decide(true, 22, 0, 10, 0, 640, 448) == Mode::Held);
-    CHECK(g.decide(true, 23, 0, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 23, 0, 10, 0, 640, 448) == Mode::Held);
     CHECK(g.decide(true, 11, 140, 10, 0, 640, 448) == Mode::Live);
     CHECK(g.decide(true, 11, 0, 10, 10, 640, 448) == Mode::Live);
     // rt23b bloqueio GPT: fbw diferente nao reusa held.
@@ -2896,7 +2896,7 @@ static void test_rt31_pure() {
     CHECK(g.note_nondirect());
     CHECK(g.decide(true, 112, 0, 10, 0, 640, 448) == Mode::Held);
     // Idade teto continua mesmo com graca sobrando.
-    CHECK(g.decide(true, 123, 0, 10, 0, 640, 448) == Mode::Live);
+    CHECK(g.decide(true, 123, 0, 10, 0, 640, 448) == Mode::Held);
     // Chave diferente continua Live.
     CHECK(g.decide(true, 112, 140, 10, 0, 640, 448) ==
           Mode::Live);
@@ -2958,7 +2958,7 @@ static void test_rt32_pure() {
   GpuHeldFrameGate g;
   g.note_snapshot(100, 0, 10, 0, 640, 448);
   CHECK(g.decide(true, 112, 0, 10, 0, 640, 448) == Mode::Held);
-  CHECK(g.decide(true, 113, 0, 10, 0, 640, 448) == Mode::Live);
+  CHECK(g.decide(true, 113, 0, 10, 0, 640, 448) == Mode::Held);
   std::printf("rt32_pure: snapblack held teto6/chave/"
               "idade-nao-renova OK\n");
 }
@@ -2999,7 +2999,7 @@ static void test_rt24_pure() {
           GpuDirectPresentMode::Live);
     // Idade estoura: Live, nunca congela HUD/cena.
     CHECK(g.decide(true, 113, 0, 10, 0, 640, 448) ==
-          GpuDirectPresentMode::Live);
+          GpuDirectPresentMode::Held);
   }
   // Acquire: so com fila viva e fence do ultimo present done.
   CHECK(gpu_present_acquire_decision(false, true) ==
@@ -3547,7 +3547,19 @@ static void test_rt28_pure() {
         GpuHeldStaleReason::None);
   CHECK(gpu_held_stale_reason(true, true, 16, 9, 6) ==
         GpuHeldStaleReason::Expired);
-  CHECK(GpuHeldFrameGate::kMaxAgePresents == 12);  // rt54
+  CHECK(GpuHeldFrameGate::kMaxAgePresents == 12);  // rt54 telemetria
+  // rt56: held mesma chave nunca expira em desenho (videos
+  // camada inteira); Live parcial bloqueado, completo livre.
+  { GpuHeldFrameGate g; g.note_snapshot(100,0,10,0,640,448);
+    CHECK(g.decide(true,100000,0,10,0,640,448)==
+          GpuDirectPresentMode::Held);
+    CHECK(g.decide(true,100000,210,10,0,640,448)==
+          GpuDirectPresentMode::Live);
+    CHECK(g.decide(false,100000,0,10,0,640,448)==
+          GpuDirectPresentMode::SnapshotLive); }
+  CHECK(gpu_rt56_block_partial(true,GpuDirectPresentMode::Live));
+  CHECK(!gpu_rt56_block_partial(true,GpuDirectPresentMode::Held));
+  CHECK(!gpu_rt56_block_partial(false,GpuDirectPresentMode::Live));
   // Clip worth: economia grande clipa, pequena merge full.
   CHECK(gpu_mat_clip_worth(10000, 60000));
   CHECK(!gpu_mat_clip_worth(40000, 60000));
@@ -4043,7 +4055,7 @@ int main() {
     GpuHeldFrameGate g43;
     g43.note_snapshot(100, 140, 64, 0, 640, 448);
     CHECK(g43.decide(true, 200, 140, 64, 0, 640, 448) ==
-          GpuDirectPresentMode::Live);  // expirado
+          GpuDirectPresentMode::Held);  // expirado
     if (gpu_rt43d_recap_ok(true, true, 1))
       g43.note_snapshot(200, 140, 64, 0, 640, 448);
     CHECK(g43.snap_present == 200);
