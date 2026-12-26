@@ -3126,6 +3126,17 @@ inline GpuHudRefreshSlice gpu_rt44_hud_refresh_full(
   }
   return out;
 }
+// rt47 experimento alpha/blend camada transparente, base
+// rt44 (melhor tela, ~30% artefatos; rt45b sem cap e rt46b
+// cena refresh pioraram). Blend real GPU (dual-source,
+// premul shader + fator Src1Alpha) sai do sink: batch com
+// ABE nao-identidade recusa contado e replay CPU bit-exato.
+// Identidade/sem ABE segue GPU. Se artefato cair, blend
+// GPU participava; igual = alpha morto, foco Z/formato.
+inline constexpr bool gpu_rt47_blend_refuse(bool abe,
+                                            uint64_t alpha_reg) {
+  return abe && !gs_alpha_identity(alpha_reg);
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh

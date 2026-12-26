@@ -3958,6 +3958,11 @@ int main() {
     auto an = gpu_rt44_capture_accepted(K::None, true, 1);
     CHECK(!an.false_ok && !an.true_ok);
   }
+  // rt47 alpha/blend: real recusa p/ CPU, identidade/sem ABE GPU.
+  CHECK(gpu_rt47_blend_refuse(true, 0x44));   // (Src-Dst)*As+Dst maioria combate
+  CHECK(gpu_rt47_blend_refuse(true, 0x48));   // blend real qualquer
+  CHECK(!gpu_rt47_blend_refuse(true, 0x05));  // identidade a=b d=0
+  CHECK(!gpu_rt47_blend_refuse(false, 0x44)); // sem ABE
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
   CHECK(gpu_rt43d_recap_ok(true, true, 1));
   CHECK(!gpu_rt43d_recap_ok(true, true, 2));  // preto recusado

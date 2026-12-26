@@ -110,6 +110,9 @@ struct Deko3dSinkStats {
   uint64_t rt11_mat_order_swap = 0;  // materialize fora ordem slot
   uint64_t rt11_atlas_split = 0, rt11_recent_prot = 0;
   uint64_t rt11_dual_c128_segs = 0, rt11_dual_refused = 0;
+  // rt47: blend real recusado (batch/segs) vs desenhado GPU.
+  uint64_t rt47_blend_refused = 0, rt47_blend_refused_segs = 0;
+  uint64_t rt47_blend_drawn_segs = 0;
   int rt11_blend_c128_ok = -1;  // -1 sem sonda 0 falhou 1 ok
   uint64_t rt11_direct_zepoch = 0;   // epoch alias recusado
   uint64_t rt11_direct_nokey = 0, rt11_direct_empty = 0;

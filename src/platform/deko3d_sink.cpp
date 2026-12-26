@@ -1525,7 +1525,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt44 win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt47 win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1562,8 +1562,9 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt44snap_win=held%llu/live%llu rt44view=held%llu/live%llu "
-      "rt44mat=%llu/fail%llu",
+      "rt47snap_win=held%llu/live%llu rt47view=held%llu/live%llu "
+      "rt47blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt47mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1739,6 +1740,9 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt32_snap_live, pr.rt32_snap_live),
       (unsigned long long)s.rt36_snap_held_view,
       (unsigned long long)s.rt36_snap_live_view,
+      (unsigned long long)s.rt47_blend_refused,
+      (unsigned long long)s.rt47_blend_refused_segs,
+      (unsigned long long)s.rt47_blend_drawn_segs,
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
@@ -1799,6 +1803,17 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (stats.dead) return GpuSinkRefusal::Dead;
   const GpuSinkRefusal valid = gpu_plan_validate(plan);
   if (valid != GpuSinkRefusal::None) return valid;
+  // rt47: blend real fora da GPU (replay CPU), ver plan.
+  {
+    uint64_t real_segs = 0;
+    for (const GpuSegState& g : plan.tri_segs)
+      if (gpu_rt47_blend_refuse(g.abe, g.alpha_reg)) ++real_segs;
+    if (real_segs > 0) {
+      ++stats.rt47_blend_refused;
+      stats.rt47_blend_refused_segs += real_segs;
+      return GpuSinkRefusal::BlendReal;
+    }
+  }
   // rt11 blend dual C>128: so recusa (replay contado) se a sonda
   // de bringup provou que o Tegra clampa Src1Alpha; sem sonda/
   // sonda ok, alpha 0x44 (maioria) segue na GPU.
@@ -2565,6 +2580,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     seg.region = run_region;
     seg.subrects = run_subs;
     seg.abe = draw_abe;
+    if (draw_abe) ++stats.rt47_blend_drawn_segs;  // rt47: tem que ficar 0
     seg.tex_key = tkey;
     seg.color_mask = gpu_fbmsk_color_mask(plan.fbmsk);
     seg.use_z = g.zwrite || (g.ztest && g.zfunc != 1u);
