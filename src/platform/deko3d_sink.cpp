@@ -298,7 +298,7 @@ struct Deko3dSink::Impl {
     uint64_t rt47b_refused = 0, rt47b_segs = 0;
     uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
     uint64_t rt47b_drawn = 0;
-    uint64_t rt61b_blend_gpu = 0;
+    uint64_t rt62_blend_gpu = 0;
     uint64_t rt48_cross = 0, rt48_flush = 0, rt48_kept = 0;
     uint64_t rt49_fixed = 0, rt49_test = 0, rt49_write = 0;
     uint64_t rt52_gequal = 0, rt52_bias = 0;
@@ -1486,7 +1486,7 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt47b_replay_ok = s.rt47b_replay_ok;
   cur.rt47b_replay_fail = s.rt47b_replay_fail;
   cur.rt47b_drawn = s.rt47_blend_drawn_segs;
-  cur.rt61b_blend_gpu = s.rt61b_blend_gpu_segs;
+  cur.rt62_blend_gpu = s.rt62_blend_gpu_segs;
   cur.rt48_cross = s.rt48_order_cross;
   cur.rt48_flush = s.rt48_order_flush;
   cur.rt48_kept = s.rt48_order_kept;
@@ -1568,7 +1568,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt61b id=rt61b-blend-contador win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt62 id=rt62-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1605,17 +1605,17 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt61bsnap_win=held%llu/live%llu rt61bview=held%llu/live%llu "
-      "rt61b_blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt61b_blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt61border_win=cross%llu/flush%llu/kept%llu "
-      "rt61bz_win=fixed%llu/test%llu/write%llu "
-      "rt61b_bias_win=gequal%llu/bias%llu "
+      "rt62snap_win=held%llu/live%llu rt62view=held%llu/live%llu "
+      "rt62_blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt62_blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt62order_win=cross%llu/flush%llu/kept%llu "
+      "rt62z_win=fixed%llu/test%llu/write%llu "
+      "rt62_bias_win=gequal%llu/bias%llu "
       "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
-      "rt61b_all_win=coal_saved_px%llu/coal_calls%llu "
-      "rt61b_blendgpu_win=gpu_segs%llu/unsafe_drawn%llu "
-      "rt61bres_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
-      "rt61bmat=%llu/fail%llu",
+      "rt62_all_win=coal_saved_px%llu/coal_calls%llu "
+      "rt62_blendgpu_win=gpu_segs%llu/unsafe_drawn%llu "
+      "rt62res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
+      "rt62mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1822,7 +1822,7 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt53_ord_kept, pr.rt53_ord_kept),
       (unsigned long long)d(cur.rt57_coal_saved, pr.rt57_coal_saved),
       (unsigned long long)d(cur.rt57_coal_calls, pr.rt57_coal_calls),
-      (unsigned long long)d(cur.rt61b_blend_gpu, pr.rt61b_blend_gpu),
+      (unsigned long long)d(cur.rt62_blend_gpu, pr.rt62_blend_gpu),
       (unsigned long long)d(cur.rt47b_drawn, pr.rt47b_drawn),
       (unsigned long long)d(cur.rt52_bias, pr.rt52_bias),
       (unsigned long long)d(cur.rt53_fill, pr.rt53_fill),
@@ -1889,16 +1889,17 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (stats.dead) return GpuSinkRefusal::Dead;
   const GpuSinkRefusal valid = gpu_plan_validate(plan);
   if (valid != GpuSinkRefusal::None) return valid;
-  // rt61b ms maior fatia segura: subset blend exato
-  // (gpu_rt61b_blend_gpu_safe, prova host exaustiva) desenha
-  // GPU; so blend NAO-seguro recusa/replay CPU. Rt60 log
-  // mz87: refused26193 gpu_segs=0 (subset nunca rodou:
-  // add_plan recusava tudo) e cada recusa cruzada paga
-  // materialize_all+subtract -> seed/rb/merge de novo.
+  // rt62: blend subset GPU REVERTIDO (comportamento rt60,
+  // quit ok; rt61b ligou o subset e o quit quebrou de novo,
+  // log zjw2 QuitBegin/End=0). TODO blend real recusa e
+  // replaya CPU (gpu_rt47_blend_refuse), inclusive o subset
+  // "seguro": gpu_rt62_blend_gpu_safe fica so como funcao
+  // provada host, NAO desenha. gpu_segs tem que ficar 0 e
+  // unsafe=0; ms volta ao nivel rt60 (sem promessa 33).
   {
     uint64_t real_segs = 0;
     for (const GpuSegState& g : plan.tri_segs)
-      if (gpu_rt61b_blend_refuse(g.abe, g.alpha_reg)) ++real_segs;
+      if (gpu_rt47_blend_refuse(g.abe, g.alpha_reg)) ++real_segs;
     if (real_segs > 0) {
       ++stats.rt47_blend_refused;
       stats.rt47_blend_refused_segs += real_segs;
@@ -2706,10 +2707,10 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     seg.region = run_region;
     seg.subrects = run_subs;
     seg.abe = draw_abe;
-    if (draw_abe && gpu_rt61b_blend_gpu_safe(g.abe, g.alpha_reg))
-      ++stats.rt61b_blend_gpu_segs;  // rt61b subset seguro
+    if (draw_abe && gpu_rt62_blend_gpu_safe(g.abe, g.alpha_reg))
+      ++stats.rt62_blend_gpu_segs;  // rt62: inalcancavel (add_plan recusa todo blend real); tem que ficar 0
     else if (draw_abe)
-      ++stats.rt47_blend_drawn_segs;  // nao-seguro: tem que ficar 0
+      ++stats.rt47_blend_drawn_segs;  // blend real desenhado: tem que ficar 0
     seg.tex_key = tkey;
     seg.color_mask = gpu_fbmsk_color_mask(plan.fbmsk);
     seg.use_z = g.zwrite || (g.ztest && g.zfunc != 1u);
@@ -3381,7 +3382,7 @@ bool Deko3dSink::Impl::materialize_slot(
     return !stats.dead;
   }
   const auto t_mat = Clock::now();
-  const uint64_t merge_us0 = stats.merge_us;  // rt61b rb excl merge
+  const uint64_t merge_us0 = stats.merge_us;  // rt62 rb excl merge
   // rt9 parcial: so rects que cruzam only_pages mergeiam; o
   // resto continua dirty (RT segue autoridade daquela area ate
   // a barreira real). Lista exata (B1: nunca uniao/gap).
@@ -3607,8 +3608,8 @@ bool Deko3dSink::Impl::materialize_slot(
     }
     stats.merge_us += us_since(t_merge);
   }
-  // rt61b ms: rb exclui merge (antes conta dupla no log).
-  stats.readback_us += gpu_rt61b_rb_excl_merge_us(
+  // rt62 ms: rb exclui merge (antes conta dupla no log).
+  stats.readback_us += gpu_rt62_rb_excl_merge_us(
       us_since(t_mat), stats.merge_us - merge_us0);
   ++stats.materializes;
   if (partial) ++stats.feedback_partial;

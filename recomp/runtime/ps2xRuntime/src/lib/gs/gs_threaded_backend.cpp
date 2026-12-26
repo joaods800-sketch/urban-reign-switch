@@ -253,7 +253,7 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     // qualquer outro flag (se ficou no SD, comportamento é 64 —
     // apagar p/ valer o padrão 8). gs_queue_8 antigo segue aceito
     // como no-op (já é o padrão), sem quebrar nada se existir.
-    // rt61b caminho 33ms (ordem Joao: fila sem esperar
+    // rt62 caminho 33ms (ordem Joao: fila sem esperar
     // present): 8->16 chunks (backlog 512KB->1MB); log rt57
     // publish_wait 51363ms/2607 esperas. Ordem preservada;
     // gs_queue_8 reverte, gs_queue_64 segue vencendo.
@@ -271,7 +271,7 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
     {
         char line[160];
         std::snprintf(line, sizeof(line),
-                      "gs queue chunk limit=%zu (rt61b default 16; gs_queue_64 = 64, gs_queue_8 = 8 reverte)",
+                      "gs queue chunk limit=%zu (rt62 default 16; gs_queue_64 = 64, gs_queue_8 = 8 reverte)",
                       m_queueChunkLimit);
         urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, line);
     }
@@ -1130,7 +1130,7 @@ void GSThreadedBackend::WatchdogLoop()
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info,
-                      "GS-RT61B id=rt61b-blend-contador watchdog=passive_atomic stage=off queue_trylock=off");
+                      "GS-RT62 id=rt62-tudo-combinada watchdog=passive_atomic stage=off queue_trylock=off");
 #endif
     auto lastTick = Clock::now();
     uint64_t lastCompleted = 0, lastProducerSeq = 0;
@@ -1160,7 +1160,7 @@ void GSThreadedBackend::WatchdogLoop()
             m_producerSeq.load(std::memory_order_relaxed);
         const uint64_t presentSeq =
             m_presentCallSeq.load(std::memory_order_relaxed);
-        // rt61b bisect missao2 (a23a3f6e sem watchdog x rt30
+        // rt62 bisect missao2 (a23a3f6e sem watchdog x rt30
         // falha; rt52m candidato watchdog+stage): watchdog
         // PASSIVO atomico -- sem try_lock de observacao na
         // fila (contention rt33 ~250ms) e sem stage SD.
@@ -1234,7 +1234,7 @@ void GSThreadedBackend::WatchdogLoop()
 #endif
             }
         }
-        // rt61b: stage SD removido do watchdog (bisect missao2).
+        // rt62: stage SD removido do watchdog (bisect missao2).
         const uint64_t nowUs = queueNowUs();
         const uint64_t execStart =
             m_workerExecStartUs.load(std::memory_order_relaxed);
