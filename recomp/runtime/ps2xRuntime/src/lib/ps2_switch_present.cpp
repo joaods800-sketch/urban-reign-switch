@@ -935,25 +935,35 @@ namespace ps2_switch_present
         // v18.4 A/B opt-in: barrier total antes do blit do present
         // (gs_present_barrier) e filtro do blit principal
         // (gs_present_nearest). Sem flag, nada muda.
-        void artifactBarrierBeforeBlit(bool force38 = false)
+        void artifactBarrierBeforeBlit(bool forceDirect = false)
         {
             // rt38: barrier incondicional antes do blit direct
             // (antes so flag opt-in gs_present_barrier).
-            if (!g_artifactBarrier && !force38)
+            // rt41 (experimento isolado, base rt40c): SO o modo da
+            // barrier pre-blit DIRECT muda Full->Fragments,
+            // mantendo as mesmas invalidate flags. Ideia (vcs_nx,
+            // GPL, so ideia): transferencia pos-render pede
+            // ordenacao de fragmentos (cache tiled Maxwell);
+            // Full so idle. Caminho software opt-in
+            // (gs_present_barrier) segue Full. Correcao NAO
+            // declarada: gate e pisca zero na tela, mesma
+            // cena/clock (docs/AUDITORIA-DEKO3D-VCSNX.md).
+            if (!g_artifactBarrier && !forceDirect)
                 return;
-            dkCmdBufBarrier(g_cmdbuf, DkBarrier_Full,
+            dkCmdBufBarrier(g_cmdbuf,
+                            forceDirect ? DkBarrier_Fragments : DkBarrier_Full,
                             DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
                                 DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors |
                                 DkInvalidateFlags_Zcull);
             ++g_artifactStats.barrierPresents;
-            if (force38 && (g_artifactStats.barrierPresents == 1u || (g_artifactStats.barrierPresents % 300u) == 0u))
+            if (forceDirect && (g_artifactStats.barrierPresents == 1u || (g_artifactStats.barrierPresents % 300u) == 0u))
             {
-                char b38[128];
-                std::snprintf(b38, sizeof(b38),
-                              "GS-RT40C barrier_blit_cum=%llu",
+                char b41[128];
+                std::snprintf(b41, sizeof(b41),
+                              "GS-RT41 barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
-                                  urban::log::Level::Info, b38);
+                                  urban::log::Level::Info, b41);
             }
         }
 
@@ -1616,7 +1626,7 @@ namespace ps2_switch_present
         noteDstRect(dstX, dstY, dstWidth, dstHeight);
         const DkImageRect srcRect{srcX, srcY, 0u, srcWidth, srcHeight, 1u};
         const DkImageRect dstRect{dstX, dstY, 0u, dstWidth, dstHeight, 1u};
-        artifactBarrierBeforeBlit(true); // rt38
+        artifactBarrierBeforeBlit(true); // rt41: Fragments pre-blit direct
         dkCmdBufBlitImage(g_cmdbuf, &srcView, &srcRect, &swapView, &dstRect, artifactBlitFilter(), 0u);
 
         if (g_overlayRate != 0u && pollOverlayToggle())
