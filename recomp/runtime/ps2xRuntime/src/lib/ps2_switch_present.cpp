@@ -960,7 +960,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT56C id=rt56c-cpu-fallback-proof barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT56D id=rt56d-cpu-ok-no-cache barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);

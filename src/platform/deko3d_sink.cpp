@@ -1563,7 +1563,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt56c id=rt56c-cpu-fallback-proof win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt56d id=rt56d-cpu-ok-no-cache win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1600,15 +1600,15 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt56csnap_win=held%llu/live%llu rt56cview=held%llu/live%llu "
-      "rt56cblend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt56cblend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt56corder_win=cross%llu/flush%llu/kept%llu "
-      "rt56cz_win=fixed%llu/test%llu/write%llu "
-      "rt56cbias_win=gequal%llu/bias%llu "
+      "rt56dsnap_win=held%llu/live%llu rt56dview=held%llu/live%llu "
+      "rt56dblend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt56dblend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt56dorder_win=cross%llu/flush%llu/kept%llu "
+      "rt56dz_win=fixed%llu/test%llu/write%llu "
+      "rt56dbias_win=gequal%llu/bias%llu "
       "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
-      "rt56cres_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded90/crop4 "
-      "rt56cmat=%llu/fail%llu",
+      "rt56dres_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded90/crop4 "
+      "rt56dmat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
