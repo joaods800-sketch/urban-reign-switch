@@ -3101,6 +3101,31 @@ inline GpuHudRefreshSlice gpu_hud_refresh_slice(
   }
   return out;
 }
+// rt44 experimento desenho residual/HUD pendente: log rt43f
+// huddefer 696-2071/janela hudpend ate 83 -- refresh fatiado
+// 32 rects/1-8 frame atualiza HUD/menu parcial por present,
+// resto adiado = parte velha alternando (pisca). Refresh
+// inteiro num present: cap128 (cap do acumulador), orcamento
+// frame inteiro; adiado so alem disso, contado igual.
+inline GpuHudRefreshSlice gpu_rt44_hud_refresh_full(
+    std::vector<GpuRect> rects, int64_t frame_px) {
+  GpuHudRefreshSlice out;
+  std::sort(rects.begin(), rects.end(),
+            [](GpuRect a, GpuRect b) {
+              return gpu_hud_rect_worse(b, a);
+            });
+  for (const GpuRect& r : rects) {
+    if (r.empty()) continue;
+    if (out.rects.size() < 128 && frame_px > 0 &&
+        out.px + r.area() <= frame_px) {
+      out.rects.push_back(r); out.px += r.area();
+    } else {
+      ++out.deferred_rects; out.deferred_px += r.area();
+      out.deferred.push_back(r);
+    }
+  }
+  return out;
+}
 // rt28b (bloqueio GPT rt28, defeito provado por leitura):
 // o caminho skip_reason != None do refresh HUD executava
 // held_redraw.clear() SEM recolocar hud_deferred -- refresh
@@ -3407,7 +3432,7 @@ inline constexpr bool gpu_rt43e_menu_capture_ok(
       content_same_since_snap, vsync_advanced_since_snap,
       disp_same_since_snap, held_age_presents);
 }
-// rt43f (GPT): chamador completo, sem drawing_phase &&
+// rt44 (GPT): chamador completo, sem drawing_phase &&
 // externo escondendo o estado false. A decisao pura devolve
 // modo + tipo de captura; backend so aplica/conta.
 // false: NormalSnapshot (snapshot normal fase completa).
@@ -3419,7 +3444,7 @@ struct GpuRt43fCallerDecision {
   GpuRt43fCaptureKind kind;
   bool live_expired;
 };
-inline constexpr GpuRt43fCallerDecision gpu_rt43f_caller_decide(
+inline constexpr GpuRt43fCallerDecision gpu_rt44_caller_decide(
     bool drawing_phase, GpuDirectPresentMode gate_mode,
     bool held_valid_same_key, bool content_same_since_snap,
     bool vsync_advanced_since_snap, bool disp_same_since_snap,
@@ -3442,7 +3467,7 @@ inline constexpr GpuRt43fCallerDecision gpu_rt43f_caller_decide(
 // (cb_ok) + copia aceita snap_state27==1 (preto=2/invalido=0
 // e cb falho recusam nos dois estados; None nunca conta).
 struct GpuRt43fAccepted { bool false_ok; bool true_ok; };
-inline constexpr GpuRt43fAccepted gpu_rt43f_capture_accepted(
+inline constexpr GpuRt43fAccepted gpu_rt44_capture_accepted(
     GpuRt43fCaptureKind kind, bool present_cb_ok, int snap_state27) {
   const bool accepted = present_cb_ok && snap_state27 == 1;
   return {accepted &&

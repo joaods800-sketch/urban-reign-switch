@@ -3921,41 +3921,41 @@ int main() {
   CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, false, true, true, true, 5)); // held invalido
   CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Held, true, true, true, true, 3)); // idade abaixo limite
   CHECK(!gpu_rt43e_menu_capture_ok(true, GpuDirectPresentMode::Live, true, false, true, true, 99)); // Live+GIF novo nao libera parcial
-  // rt43f chamador completo dois estados (sem && externo):
+  // rt44 chamador completo dois estados (sem && externo):
   {
     using K = GpuRt43fCaptureKind;
     using M = GpuDirectPresentMode;
     // false: snapshot normal mesmo sem protecoes de recaptura.
-    auto d0 = gpu_rt43f_caller_decide(false, M::Held, false, false, false, false, 0);
+    auto d0 = gpu_rt44_caller_decide(false, M::Held, false, false, false, false, 0);
     CHECK(d0.mode == M::SnapshotLive && d0.kind == K::NormalSnapshot && !d0.live_expired);
-    auto a0 = gpu_rt43f_capture_accepted(d0.kind, true, 1);
+    auto a0 = gpu_rt44_capture_accepted(d0.kind, true, 1);
     CHECK(a0.false_ok && !a0.true_ok);  // normal aceito
-    CHECK(!gpu_rt43f_capture_accepted(d0.kind, true, 2).false_ok);  // preto
-    CHECK(!gpu_rt43f_capture_accepted(d0.kind, true, 0).false_ok);  // invalido
-    CHECK(!gpu_rt43f_capture_accepted(d0.kind, false, 1).false_ok); // cb falho
+    CHECK(!gpu_rt44_capture_accepted(d0.kind, true, 2).false_ok);  // preto
+    CHECK(!gpu_rt44_capture_accepted(d0.kind, true, 0).false_ok);  // invalido
+    CHECK(!gpu_rt44_capture_accepted(d0.kind, false, 1).false_ok); // cb falho
     // true protegido: Held idade>=4 e Live recapturam.
-    auto d1 = gpu_rt43f_caller_decide(true, M::Held, true, true, true, true, 4);
+    auto d1 = gpu_rt44_caller_decide(true, M::Held, true, true, true, true, 4);
     CHECK(d1.mode == M::SnapshotLive && d1.kind == K::Recapture && !d1.live_expired);
-    auto a1 = gpu_rt43f_capture_accepted(d1.kind, true, 1);
+    auto a1 = gpu_rt44_capture_accepted(d1.kind, true, 1);
     CHECK(a1.true_ok && !a1.false_ok);  // recaptura aceita
-    CHECK(!gpu_rt43f_capture_accepted(d1.kind, true, 2).true_ok);
-    CHECK(!gpu_rt43f_capture_accepted(d1.kind, false, 1).true_ok);
-    auto d2 = gpu_rt43f_caller_decide(true, M::Live, true, true, true, true, 99);
+    CHECK(!gpu_rt44_capture_accepted(d1.kind, true, 2).true_ok);
+    CHECK(!gpu_rt44_capture_accepted(d1.kind, false, 1).true_ok);
+    auto d2 = gpu_rt44_caller_decide(true, M::Live, true, true, true, true, 99);
     CHECK(d2.kind == K::Recapture && d2.mode == M::SnapshotLive);
     // true sem protecao: None, parcial nunca liberado.
-    auto g = gpu_rt43f_caller_decide(true, M::Held, true, false, true, true, 5);
+    auto g = gpu_rt44_caller_decide(true, M::Held, true, false, true, true, 5);
     CHECK(g.kind == K::None && g.mode == M::Held);  // GIF novo
-    auto dp = gpu_rt43f_caller_decide(true, M::Held, true, true, true, false, 5);
+    auto dp = gpu_rt44_caller_decide(true, M::Held, true, true, true, false, 5);
     CHECK(dp.kind == K::None && dp.mode == M::Held);  // DISPFB alterado
-    auto hi = gpu_rt43f_caller_decide(true, M::Held, false, true, true, true, 5);
+    auto hi = gpu_rt44_caller_decide(true, M::Held, false, true, true, true, 5);
     CHECK(hi.kind == K::None && hi.mode == M::Held);  // held invalido
-    auto id = gpu_rt43f_caller_decide(true, M::Held, true, true, true, true, 3);
+    auto id = gpu_rt44_caller_decide(true, M::Held, true, true, true, true, 3);
     CHECK(id.kind == K::None && id.mode == M::Held);  // idade<4
-    auto vs = gpu_rt43f_caller_decide(true, M::Held, true, true, false, true, 5);
+    auto vs = gpu_rt44_caller_decide(true, M::Held, true, true, false, true, 5);
     CHECK(vs.kind == K::None && vs.mode == M::Held);  // vsync parado
-    auto lv = gpu_rt43f_caller_decide(true, M::Live, true, false, true, true, 99);
+    auto lv = gpu_rt44_caller_decide(true, M::Live, true, false, true, true, 99);
     CHECK(lv.kind == K::None && lv.mode == M::Live && lv.live_expired);  // Live+GIF
-    auto an = gpu_rt43f_capture_accepted(K::None, true, 1);
+    auto an = gpu_rt44_capture_accepted(K::None, true, 1);
     CHECK(!an.false_ok && !an.true_ok);
   }
   // rt43d: attempt != ok. Ok so cb confirmado + snap==1.
@@ -3987,6 +3987,20 @@ int main() {
   test_rt27b_pure();
   test_rt28_pure();
   test_rt28b_pure();
+  // rt44 refresh HUD inteiro: lote que fatiava (40 rects
+  // pequenos >1/8 frame) entra todo, deferred=0; alem do
+  // frame inteiro adia contado.
+  {
+    std::vector<GpuRect> many;
+    for (int i=0;i<40;++i) many.push_back({(i%10)*60,(i/10)*100,(i%10)*60+50,(i/10)*100+40});
+    auto full=gpu_rt44_hud_refresh_full(many,640*448);
+    CHECK(full.rects.size()==40 && full.deferred_rects==0);
+    auto sliced=gpu_hud_refresh_slice(many,640*448);
+    CHECK(sliced.deferred_rects>0);  // contraste rt43f
+    auto over=gpu_rt44_hud_refresh_full({{0,0,640,448},{0,0,640,448}},640*448);
+    CHECK(over.rects.size()==1 && over.deferred_rects==1);
+    CHECK(gpu_rt44_hud_refresh_full({},640*448).px==0);
+  }
   test_rt29_pure();
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
