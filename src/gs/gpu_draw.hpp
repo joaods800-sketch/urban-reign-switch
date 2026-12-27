@@ -555,10 +555,10 @@ struct GpuWriteRect {
   uint32_t base = 0, fbw = 1, psm = 0;
   GpuRect rect{};
 };
-// rt67 A: classe da escrita seguinte (cobertura exata so
+// rt68 A: classe da escrita seguinte (cobertura exata so
 // xfer dir0/sprite/const-fill/clear retangular; bbox de
 // triangulo NUNCA e cobertura).
-enum class GpuRt67WriteKind : uint8_t {
+enum class GpuRt68WriteKind : uint8_t {
   Unknown = 0, XferDir0, SpriteRect, ConstFillRect, ClearRect,
   TriangleBbox,
 };
@@ -762,6 +762,10 @@ struct GpuResidentState {
       int64_t* exact_px_out) {
     if (exact_px_out) *exact_px_out = 0;
     if (!key_valid) return 0;
+    // rt68: valid vazio nao paga paginas de rect (barreira
+    // quente, log rt67 barrier_us54,76s cumulativo).
+    if (color_valid_rects.empty() && depth_valid_rects.empty())
+      return 0;
     bool written[512] = {};
     for (const auto& rg : page_ranges) {
       if (rg.second <= rg.first) continue;
@@ -820,6 +824,48 @@ struct GpuResidentState {
         if (b <= 512u) return prefix[b] - prefix[a] > 0;
         return prefix[512] - prefix[a] + prefix[b - 512u] > 0;
       };
+      // rt68: sem hit de celula/alias/exato, valid nao e
+      // reconstruido (area 3x + out + coalesce eram custo
+      // puro nas barreiras disjuntas). Scan usa o mesmo
+      // superconjunto de paginas do loop abaixo: pular so
+      // quando nem ele cruza -- resultado identico.
+      {
+        bool any_hit = false;
+        for (const GpuRect& r : valid) {
+          if (r.empty()) continue;
+          const int32_t c0 = std::max(0, r.x0) >> 6;
+          const int32_t c1 = (std::max(1, r.x1) - 1) >> 6;
+          const int32_t r0 = std::max(0, r.y0) / ph;
+          const int32_t r1 = (std::max(1, r.y1) - 1) / ph;
+          const uint32_t plo =
+              base + uint32_t(std::max(0, r0)) * w +
+              uint32_t(std::max(0, c0));
+          const uint32_t phi =
+              base + uint32_t(std::max(0, r1)) * w +
+              uint32_t(std::max(0, c1)) + 1u;
+          const bool canonical_rect =
+              c0 >= 0 && uint32_t(c1) < w &&
+              base + uint32_t(std::max(0, r1)) * w +
+                      uint32_t(c1) <
+                  512u;
+          if (pages_hit(cell_prefix, plo, phi) ||
+              (!canonical_rect &&
+               pages_hit(alias_prefix, plo, phi))) {
+            any_hit = true;
+            break;
+          }
+          if (has_exact)
+            for (size_t i = 0; i < n_rects; ++i)
+              if (gpu_write_rect_exact_for_plane(rects[i], base,
+                                                 w, psm) &&
+                  gpu_rects_overlap(r, rects[i].rect)) {
+                any_hit = true;
+                break;
+              }
+          if (any_hit) break;
+        }
+        if (!any_hit) return;
+      }
       const int64_t before = gpu_rects_area(valid);
       std::vector<GpuRect> out;
       out.reserve(valid.size() + 4);
@@ -1023,7 +1069,7 @@ struct GpuDrawSink {
   // (ok = todas as prims replayadas). Sink conta p/ o gate
   // janela recusa+replay; default ignora (host/modelo).
   virtual void note_rt47b_blend_replay(bool /*ok*/) {}
-  // rt67 (append-only, fim da vtable): touch A/B -- rects de
+  // rt68 (append-only, fim da vtable): touch A/B -- rects de
   // LEITURA exatos + classe/exatidao da escrita. Default cai
   // no touch3 (pagina, semantica antiga).
   virtual void set_barrier_touch4(
@@ -1031,7 +1077,7 @@ struct GpuDrawSink {
       const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
       const std::vector<GpuWriteRect>& write_rects,
       const std::vector<GpuWriteRect>& /*read_rects*/,
-      GpuRt67WriteKind /*kind*/, bool /*write_exact*/,
+      GpuRt68WriteKind /*kind*/, bool /*write_exact*/,
       bool /*read_rects_complete*/) {
     set_barrier_touch3(write_ranges, read_ranges, write_rects);
   }

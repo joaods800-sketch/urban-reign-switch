@@ -68,7 +68,7 @@ FILE *tap_file() {
 /* --- A/B switch --------------------------------------------------------- */
 bool g_enabled_known = false;
 bool g_enabled = false;  // rt54 missao2 janela: IPU native OFF padrao (env/file religam)
-/* rt67 decoder shadow: medicao full-frame SO (pictures/blocks/
+/* rt68 decoder shadow: medicao full-frame SO (pictures/blocks/
  * push_us/diff amostrado), present intocado, SERVE proibido.
  * Opt-in arquivo moviedecoder.shadow ou URBAN_DECODER_SHADOW=1;
  * kill-switch moviedecoder.off / URBAN_DECODER_SHADOW=0 /
@@ -418,7 +418,7 @@ extern "C" void ps2_ipu_native_feed_bits(const uint8_t *base, uint64_t from_bit,
         if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0) &&
             !shadow_enabled())
             return;
-        /* rt67 cap fila shadow: estouro desliga shadow contado,
+        /* rt68 cap fila shadow: estouro desliga shadow contado,
          * nunca bloqueia o guest nem cresce sem teto. */
         if (shadow_enabled() && !ps2_ipu_native_enabled() &&
             g_input.size() > kShadowQueueCapBytes) {
@@ -494,7 +494,7 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
     if (!n) return;
     std::lock_guard<std::mutex> lk(g_mu);
     int w = std::snprintf(buf, n,
-                  "native: %s idx=%llu compared=%llu served=%llu fallback=%llu mismatch=%llu q=%zu decblocks=%llu qmat=I%d/N%d qup=%llu dup=%llu serr=%llu lead=%lld resync=%llu refund=%llu rt67shadow(on=%d serve=0 pictures=%llu push_us=%llu push_max_us=%llu dropped=%llu diff_sample=64)",
+                  "native: %s idx=%llu compared=%llu served=%llu fallback=%llu mismatch=%llu q=%zu decblocks=%llu qmat=I%d/N%d qup=%llu dup=%llu serr=%llu lead=%lld resync=%llu refund=%llu rt68shadow(on=%d serve=0 pictures=%llu push_us=%llu push_max_us=%llu dropped=%llu diff_sample=64)",
                   g_disabled ? "OFF(mismatch)" : (ps2_ipu_native_enabled() ? "on" : "off"),
                   (unsigned long long)g_bdec_index,
                   (unsigned long long)g_compared,
@@ -572,7 +572,7 @@ extern "C" int ps2_ipu_native_enabled(void) {
 }
 
 extern "C" int ps2_ipu_native_mode(void) {
-    /* rt67 shadow: COMPARE/medicao so, SERVE proibido; sem
+    /* rt68 shadow: COMPARE/medicao so, SERVE proibido; sem
      * native ligado o guest segue 100% emulado (present
      * intocado). */
     if (shadow_enabled() && !ps2_ipu_native_enabled())

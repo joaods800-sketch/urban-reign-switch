@@ -3238,3 +3238,28 @@ e arvore de build sinalizada nao executada sem
 aprovacao; NRO rt67 nao gerado. NAO entregue, correcao
 quit/pisca NAO declarada, pai/GPT. Rollback rt60 visual
 rt63 desempenho rt66 f26369e.
+
+## rt68 (26/12/2026, tudo combinada; NAO entregue)
+Joao rt67 log urban__24__0_z40v gate falhou producao:
+unique combate2-6 med4 pior rt66 4-9, pacing avg99-127ms,
+GS worker95-101%, rt17 barrier_us54,76s maior custo.
+Gargalo provado: wo med698/janela wo_px=0 em TODAS
+(cum>=900) wo_fb med120 flush incondicional fragmentando
+submit (med291/janela segs/submit5,85); clip exato
+med206+clip_fb264 matpartial med1166 sem clip-worth rt28
+e telemetria coalescendo dirty 2x. rt68
+id=rt68-tudo-combinada: wo sem overlap dirty/pend/alias
+nao flusha (wo_skip/wo_flush, truth16 host, subtract_valid
+intacto), clip exato pelo clip-worth (clip_full), subtract
+sem hit sem coalesce/rebuild valid, barrier move vetores.
+Gate check_rt68 rejeita log rt67 real passa sintetico,
+exige wo_skip>0 unique mediano combate>=7. Host
+test_gpu_sink_plan OK exact2016 amplo197 golden D1195719
+(full host OOM -j paralelo + outro agente; alvo unico -j1
+OK). Build 8TUs -Wformat archive74 relink libdeko3d
+elf2nro strings rt68=5 rt67=0. NRO
+entrega-jogo/urban-gpu-rt68.nro sha256
+c294e68a393fec4d099aba5ea5839addfdfd03d18eb91286ae88f368dc044251
+90988600 B. NAO entregue, correcao NAO declarada sem
+tela/log mesmo clock/cena, pai/GPT. Rollback rt66 f26369e
+unique4-9, rt63 desempenho, rt60 visual.

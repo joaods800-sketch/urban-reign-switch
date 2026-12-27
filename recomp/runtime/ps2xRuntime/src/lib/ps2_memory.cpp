@@ -48,8 +48,8 @@ namespace
     // Hang diagnosis: empty DMA completions (see writeIORegister).
     std::atomic<uint64_t> g_emptyDmaCount{0};
     std::atomic<uint64_t> g_rt57DmaCallOverflow{0};  // rt57 missao2
-    std::atomic<uint64_t> g_rt67SigWatchdogRelease{0};  // rt67 quit
-    std::atomic<uint64_t> g_rt67SigReassert{0};         // rt67 quit re-disparo nivel
+    std::atomic<uint64_t> g_rt68SigWatchdogRelease{0};  // rt68 quit
+    std::atomic<uint64_t> g_rt68SigReassert{0};         // rt68 quit re-disparo nivel
     std::atomic<uint32_t> g_emptyDmaChannel{0};
     std::atomic<uint32_t> g_emptyDmaTadr{0};
     std::atomic<uint32_t> g_emptyDmaTagLo{0};
@@ -369,68 +369,68 @@ namespace
     // came (hang at 0x1298a0). On hardware the handler is over long before the GS reaches the next SIGNAL, so SIGNAL
     // and FINISH wait for it like for a pending CSR.SIGNAL.
     std::atomic<bool> g_gsHandlerBusy{false};
-    // rt67 quit instrumentacao (so leitura): ultimo evento
+    // rt68 quit instrumentacao (so leitura): ultimo evento
     // SIGNAL/FINISH entregue ou enfileirado, ultimo ack CSR
     // do EE e ultimo GIF submetido. Atomicos relaxed, sem
     // log por evento, sem escrever ABA/fabricar evento.
-    std::atomic<uint64_t> g_rt67LastSigMs{0}, g_rt67LastAckMs{0},
-        g_rt67LastGifMs{0}, g_rt67AckCount{0};
-    std::atomic<uint32_t> g_rt67LastSigKind{0}, g_rt67LastSigId{0},
-        g_rt67LastSigMask{0}, g_rt67LastSigQueued{0},
-        g_rt67LastAckValue{0}, g_rt67LastGifPath{0},
-        g_rt67LastGifSrc{0xFFFFFFFFu}, g_rt67LastGifSize{0},
-        g_rt67LastGifTagLo{0}, g_rt67LastGifTagHi{0};
-    std::atomic<uint64_t> g_rt67LastSigCsr{0}, g_rt67LastAckCsrBefore{0},
-        g_rt67LastAckCsrAfter{0};
-    // rt67 quit1-6 trace ring transicao (so leitura): ultimos
+    std::atomic<uint64_t> g_rt68LastSigMs{0}, g_rt68LastAckMs{0},
+        g_rt68LastGifMs{0}, g_rt68AckCount{0};
+    std::atomic<uint32_t> g_rt68LastSigKind{0}, g_rt68LastSigId{0},
+        g_rt68LastSigMask{0}, g_rt68LastSigQueued{0},
+        g_rt68LastAckValue{0}, g_rt68LastGifPath{0},
+        g_rt68LastGifSrc{0xFFFFFFFFu}, g_rt68LastGifSize{0},
+        g_rt68LastGifTagLo{0}, g_rt68LastGifTagHi{0};
+    std::atomic<uint64_t> g_rt68LastSigCsr{0}, g_rt68LastAckCsrBefore{0},
+        g_rt68LastAckCsrAfter{0};
+    // rt68 quit1-6 trace ring transicao (so leitura): ultimos
     // 32 eventos submit/SIGNAL/FINISH/ack/ABA/handler/IMR/
     // vsint/wake/CHCR com pc/gs6a/sem/wake quando conhecidos.
     // kind: 1 submit 2 SIGNAL 3 FINISH 4 ackCSR 5 ABAset
     // 6 ABAclear 7 wake 8 handlerIn 9 handlerOut 10 IMR
     // 11 vsint 12 cdwake 13 gifCHCR. Sem escrever ABA nem
     // fabricar SIGNAL/FINISH/vsync.
-    struct Rt67TraceEvent {
+    struct Rt68TraceEvent {
         uint32_t kind = 0, arg = 0, pc = 0, gs6a = 0, sem = 0,
                  wake = 0;
         uint64_t seq = 0;
     };
-    std::mutex g_rt67TraceMutex;
-    Rt67TraceEvent g_rt67Trace[32]{};
-    uint64_t g_rt67TraceTotal = 0;
-    void rt67TracePush(uint32_t kind, uint32_t arg, uint32_t pc,
+    std::mutex g_rt68TraceMutex;
+    Rt68TraceEvent g_rt68Trace[32]{};
+    uint64_t g_rt68TraceTotal = 0;
+    void rt68TracePush(uint32_t kind, uint32_t arg, uint32_t pc,
                        uint32_t gs6a, uint32_t sem, uint32_t wake)
     {
-        std::lock_guard<std::mutex> lock(g_rt67TraceMutex);
-        g_rt67Trace[g_rt67TraceTotal % 32u] = Rt67TraceEvent{
-            kind, arg, pc, gs6a, sem, wake, g_rt67TraceTotal};
-        ++g_rt67TraceTotal;
+        std::lock_guard<std::mutex> lock(g_rt68TraceMutex);
+        g_rt68Trace[g_rt68TraceTotal % 32u] = Rt68TraceEvent{
+            kind, arg, pc, gs6a, sem, wake, g_rt68TraceTotal};
+        ++g_rt68TraceTotal;
     }
     // quit2 tag continuacao GIF EOP + quit3 handler entry gs6a
     // (gs6a amostrado no runtime) + quit4 IMR + quit6 CHCR.
-    std::atomic<uint32_t> g_rt67GifEop{0}, g_rt67GifFlg{0},
-        g_rt67GifNloop{0}, g_rt67GifCont{0};
-    std::atomic<uint64_t> g_rt67HandlerIn{0}, g_rt67HandlerOut{0};
-    std::atomic<uint32_t> g_rt67LastImr{0}, g_rt67LastChcr{0};
-    std::atomic<uint64_t> g_rt67ImrWrites{0}, g_rt67ImrMs{0},
-        g_rt67ChcrWrites{0}, g_rt67ChcrMs{0};
-    uint64_t rt67NowMs()
+    std::atomic<uint32_t> g_rt68GifEop{0}, g_rt68GifFlg{0},
+        g_rt68GifNloop{0}, g_rt68GifCont{0};
+    std::atomic<uint64_t> g_rt68HandlerIn{0}, g_rt68HandlerOut{0};
+    std::atomic<uint32_t> g_rt68LastImr{0}, g_rt68LastChcr{0};
+    std::atomic<uint64_t> g_rt68ImrWrites{0}, g_rt68ImrMs{0},
+        g_rt68ChcrWrites{0}, g_rt68ChcrMs{0};
+    uint64_t rt68NowMs()
     {
         return static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
     }
-    void rt67LatchSig(uint32_t kind, uint32_t id, uint32_t mask,
+    void rt68LatchSig(uint32_t kind, uint32_t id, uint32_t mask,
                       bool queued, uint64_t csrBefore)
     {
-        g_rt67LastSigKind.store(kind, std::memory_order_relaxed);
-        g_rt67LastSigId.store(id, std::memory_order_relaxed);
-        g_rt67LastSigMask.store(mask, std::memory_order_relaxed);
-        g_rt67LastSigQueued.store(queued ? 1u : 0u,
+        g_rt68LastSigKind.store(kind, std::memory_order_relaxed);
+        g_rt68LastSigId.store(id, std::memory_order_relaxed);
+        g_rt68LastSigMask.store(mask, std::memory_order_relaxed);
+        g_rt68LastSigQueued.store(queued ? 1u : 0u,
                                   std::memory_order_relaxed);
-        g_rt67LastSigCsr.store(csrBefore, std::memory_order_relaxed);
-        g_rt67LastSigMs.store(rt67NowMs(), std::memory_order_relaxed);
-        rt67TracePush(kind == 1u ? 2u : 3u,
+        g_rt68LastSigCsr.store(csrBefore, std::memory_order_relaxed);
+        g_rt68LastSigMs.store(rt68NowMs(), std::memory_order_relaxed);
+        rt68TracePush(kind == 1u ? 2u : 3u,
                       id | (queued ? 0x10000u : 0u), 0, 0, 0, 0);
     }
 
@@ -445,7 +445,7 @@ namespace
 
     void setGsFinish(GSRegisters &gs)
     {
-        rt67LatchSig(2u, 0u, 0u, false, gs.csr.load());
+        rt68LatchSig(2u, 0u, 0u, false, gs.csr.load());
         gs.csr.fetch_or(0x2u);
         g_gsFinishSerial.fetch_add(1u, std::memory_order_acq_rel);
         ps2x::asyncvif::traceEvent('N');
@@ -462,7 +462,7 @@ namespace
 
     void applyGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask)
     {
-        rt67LatchSig(1u, id, mask, false, gs.csr.load());
+        rt68LatchSig(1u, id, mask, false, gs.csr.load());
         uint32_t lo = static_cast<uint32_t>(gs.siglblid & 0xFFFFFFFFull);
         lo = (lo & ~mask) | (id & mask);
         gs.siglblid = (gs.siglblid & 0xFFFFFFFF00000000ull) | lo;
@@ -537,14 +537,14 @@ namespace
         } while (!csr.compare_exchange_weak(expected, desired));
         if (off == 0u && (value & 0x1Fu) != 0u)
         {
-            rt67TracePush(4u, value & 0x1Fu, 0, 0, 0, 0);
-            g_rt67LastAckValue.store(value, std::memory_order_relaxed);
-            g_rt67LastAckCsrBefore.store(expected,
+            rt68TracePush(4u, value & 0x1Fu, 0, 0, 0, 0);
+            g_rt68LastAckValue.store(value, std::memory_order_relaxed);
+            g_rt68LastAckCsrBefore.store(expected,
                                          std::memory_order_relaxed);
-            g_rt67LastAckCsrAfter.store(desired,
+            g_rt68LastAckCsrAfter.store(desired,
                                         std::memory_order_relaxed);
-            g_rt67AckCount.fetch_add(1u, std::memory_order_relaxed);
-            g_rt67LastAckMs.store(rt67NowMs(),
+            g_rt68AckCount.fetch_add(1u, std::memory_order_relaxed);
+            g_rt68LastAckMs.store(rt68NowMs(),
                                   std::memory_order_relaxed);
         }
         if (off == 0u && (value & 0x3u) != 0u)
@@ -566,16 +566,16 @@ namespace
         } while (!csr.compare_exchange_weak(expected, desired));
         if ((value & 0x1Fu) != 0u)
         {
-            rt67TracePush(4u, uint32_t(value) & 0x1Fu, 0, 0, 0, 0);
-            g_rt67LastAckValue.store(
+            rt68TracePush(4u, uint32_t(value) & 0x1Fu, 0, 0, 0, 0);
+            g_rt68LastAckValue.store(
                 static_cast<uint32_t>(value),
                 std::memory_order_relaxed);
-            g_rt67LastAckCsrBefore.store(expected,
+            g_rt68LastAckCsrBefore.store(expected,
                                          std::memory_order_relaxed);
-            g_rt67LastAckCsrAfter.store(desired,
+            g_rt68LastAckCsrAfter.store(desired,
                                         std::memory_order_relaxed);
-            g_rt67AckCount.fetch_add(1u, std::memory_order_relaxed);
-            g_rt67LastAckMs.store(rt67NowMs(),
+            g_rt68AckCount.fetch_add(1u, std::memory_order_relaxed);
+            g_rt68LastAckMs.store(rt68NowMs(),
                                   std::memory_order_relaxed);
             if ((value & 0x3u) != 0u)
                 releaseQueuedGsSignal(gs);
@@ -1848,12 +1848,12 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
             *reg = newVal;
-            if (regOff == 0x1010u) {  // rt67 quit4 IMR write
-                g_rt67LastImr.store(uint32_t(newVal),
+            if (regOff == 0x1010u) {  // rt68 quit4 IMR write
+                g_rt68LastImr.store(uint32_t(newVal),
                                     std::memory_order_relaxed);
-                g_rt67ImrWrites.fetch_add(1u, std::memory_order_relaxed);
-                g_rt67ImrMs.store(rt67NowMs(), std::memory_order_relaxed);
-                rt67TracePush(10u, uint32_t(newVal), 0, 0, 0, 0);
+                g_rt68ImrWrites.fetch_add(1u, std::memory_order_relaxed);
+                g_rt68ImrMs.store(rt68NowMs(), std::memory_order_relaxed);
+                rt68TracePush(10u, uint32_t(newVal), 0, 0, 0, 0);
             }
             if ((regOff == 0x70u || regOff == 0x90u) && off == 0u)
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | (value & 0x1FFu)); // display flip
@@ -1938,12 +1938,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
                 std::fprintf(stderr, "[gs-sig2] EE SIGLBLID write 0x%llx (was 0x%llx)\n", static_cast<unsigned long long>(value),
                              static_cast<unsigned long long>(*reg));
             *reg = value;
-            if (regOff == 0x1010u) {  // rt67 quit4 IMR write
-                g_rt67LastImr.store(uint32_t(value),
+            if (regOff == 0x1010u) {  // rt68 quit4 IMR write
+                g_rt68LastImr.store(uint32_t(value),
                                     std::memory_order_relaxed);
-                g_rt67ImrWrites.fetch_add(1u, std::memory_order_relaxed);
-                g_rt67ImrMs.store(rt67NowMs(), std::memory_order_relaxed);
-                rt67TracePush(10u, uint32_t(value), 0, 0, 0, 0);
+                g_rt68ImrWrites.fetch_add(1u, std::memory_order_relaxed);
+                g_rt68ImrMs.store(rt68NowMs(), std::memory_order_relaxed);
+                rt68TracePush(10u, uint32_t(value), 0, 0, 0, 0);
             }
             if (regOff == 0x70u || regOff == 0x90u)
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | static_cast<uint32_t>(value & 0x1FFu)); // display flip
@@ -2079,11 +2079,11 @@ void ps2xRaiseIntcStat(uint32_t bits) noexcept
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
-    if (address == 0x1000A000u) {  // rt67 quit6 latch CHCR GIF
-        g_rt67LastChcr.store(value, std::memory_order_relaxed);
-        g_rt67ChcrWrites.fetch_add(1u, std::memory_order_relaxed);
-        g_rt67ChcrMs.store(rt67NowMs(), std::memory_order_relaxed);
-        rt67TracePush(13u, value, 0, 0, 0, 0);
+    if (address == 0x1000A000u) {  // rt68 quit6 latch CHCR GIF
+        g_rt68LastChcr.store(value, std::memory_order_relaxed);
+        g_rt68ChcrWrites.fetch_add(1u, std::memory_order_relaxed);
+        g_rt68ChcrMs.store(rt68NowMs(), std::memory_order_relaxed);
+        rt68TracePush(13u, value, 0, 0, 0, 0);
     }
     ps2xEeFlushDeferredCycles(); // the exact EE cycle for timers, DMA and the scheduler (EeScheduler::checkpointDue)
     if (address == kIntcStatAddress)
@@ -3382,30 +3382,30 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         uint32_t tagLo = 0, tagHi = 0;
         std::memcpy(&tagLo, data, 4);
         std::memcpy(&tagHi, data + 4, 4);
-        g_rt67LastGifPath.store(
+        g_rt68LastGifPath.store(
             static_cast<uint32_t>(pathId),
             std::memory_order_relaxed);
-        g_rt67LastGifSrc.store(g_gsTraceSrc,
+        g_rt68LastGifSrc.store(g_gsTraceSrc,
                                std::memory_order_relaxed);
-        g_rt67LastGifSize.store(sizeBytes,
+        g_rt68LastGifSize.store(sizeBytes,
                                 std::memory_order_relaxed);
-        g_rt67LastGifTagLo.store(tagLo, std::memory_order_relaxed);
-        g_rt67LastGifTagHi.store(tagHi, std::memory_order_relaxed);
-        g_rt67LastGifMs.store(rt67NowMs(),
+        g_rt68LastGifTagLo.store(tagLo, std::memory_order_relaxed);
+        g_rt68LastGifTagHi.store(tagHi, std::memory_order_relaxed);
+        g_rt68LastGifMs.store(rt68NowMs(),
                               std::memory_order_relaxed);
         // quit2: GIFtag EOP/FLG/NLOOP + continuacao (submits
         // desde o ultimo EOP; tagLo bit15=EOP, 58-59=FLG).
         const uint32_t eop = (tagLo >> 15) & 1u;
-        g_rt67GifEop.store(eop, std::memory_order_relaxed);
-        g_rt67GifFlg.store((tagHi >> 26) & 3u,
+        g_rt68GifEop.store(eop, std::memory_order_relaxed);
+        g_rt68GifFlg.store((tagHi >> 26) & 3u,
                            std::memory_order_relaxed);
-        g_rt67GifNloop.store(tagLo & 0x7FFFu,
+        g_rt68GifNloop.store(tagLo & 0x7FFFu,
                              std::memory_order_relaxed);
         if (eop)
-            g_rt67GifCont.store(0, std::memory_order_relaxed);
+            g_rt68GifCont.store(0, std::memory_order_relaxed);
         else
-            g_rt67GifCont.fetch_add(1u, std::memory_order_relaxed);
-        rt67TracePush(1u, sizeBytes, g_gsTraceSrc, 0, 0, 0);
+            g_rt68GifCont.fetch_add(1u, std::memory_order_relaxed);
+        rt68TracePush(1u, sizeBytes, g_gsTraceSrc, 0, 0, 0);
     }
     // PS2X_GIF_SUBMIT_LOG=<n>: log the first n scratchpad-sourced GIF packets (size + whole packet, up to 512 bytes).
     static uint32_t submitLogLeft = []
@@ -4100,7 +4100,7 @@ void ps2xGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask)
     if (gsSignalBlocked(gs) || !g_gsSignalQueue.empty())
     {
         g_gsSignalQueue.push_back({id, mask, false});
-        rt67LatchSig(1u, id, mask, true, gs.csr.load());
+        rt68LatchSig(1u, id, mask, true, gs.csr.load());
         if (gsSignalTraceAll())
             std::fprintf(stderr, "[gs-sig2] queue id=%x mask=%x depth=%zu\n", id, mask, g_gsSignalQueue.size());
         return;
@@ -4119,7 +4119,7 @@ void ps2xGsFinish(GSRegisters &gs)
     if (!g_gsSignalQueue.empty() || gsSignalBlocked(gs))
     {
         g_gsSignalQueue.push_back({0u, 0u, true});
-        rt67LatchSig(2u, 0u, 0u, true, gs.csr.load());
+        rt68LatchSig(2u, 0u, 0u, true, gs.csr.load());
         if (gsSignalTraceAll())
             std::fprintf(stderr, "[gs-sig2] queue finish depth=%zu\n", g_gsSignalQueue.size());
         return;
@@ -4149,7 +4149,7 @@ bool ps2xGsSignalBlocked(const GSRegisters &gs)
     return gsSignalBlocked(gs);
 }
 
-// rt67 quit/missao2: watchdog de release perdido. Fila
+// rt68 quit/missao2: watchdog de release perdido. Fila
 // SIGNAL/FINISH com CSR livre e handler livre so espera um
 // ack que ja aconteceu; sem pacote novo ninguem soltava
 // (rt57 soltava no proximo SIGNAL/FINISH, que no hang nao
@@ -4174,11 +4174,11 @@ uint64_t ps2xGsReleaseQueuedIfUnblocked(GSRegisters &gs)
     }
     const uint64_t released = before > after ? before - after : 0u;
     if (released != 0u)
-        g_rt67SigWatchdogRelease.fetch_add(released, std::memory_order_relaxed);
+        g_rt68SigWatchdogRelease.fetch_add(released, std::memory_order_relaxed);
     return released;
 }
 
-// rt67 quit/missao2: re-disparo por NIVEL da interrupcao GS.
+// rt68 quit/missao2: re-disparo por NIVEL da interrupcao GS.
 // No hardware a causa INTC 0 e nivel: CSR.SIGNAL/FINISH
 // pendente e nao mascarado no IMR mantem a causa ativa ate o
 // ack. Aqui a entrega e por borda (serial + latch no
@@ -4205,7 +4205,7 @@ uint64_t ps2xGsReassertPendingInterrupt(GSRegisters &gs)
         g_gsSignalSerial.fetch_add(1u, std::memory_order_acq_rel);
     if ((pending & 0x2u) != 0u)
         g_gsFinishSerial.fetch_add(1u, std::memory_order_acq_rel);
-    g_rt67SigReassert.fetch_add(1u, std::memory_order_relaxed);
+    g_rt68SigReassert.fetch_add(1u, std::memory_order_relaxed);
     ps2xWakeEeForGsInterrupt();
     return pending;
 }
@@ -4214,9 +4214,9 @@ void ps2xGsSetHandlerBusy(GSRegisters &gs, bool busy)
 {
     // quit3: handler entry/exit (gs6a amostrado no runtime
     // na transicao ABA; aqui so contagem/trace).
-    if (busy) g_rt67HandlerIn.fetch_add(1u, std::memory_order_relaxed);
-    else g_rt67HandlerOut.fetch_add(1u, std::memory_order_relaxed);
-    rt67TracePush(busy ? 8u : 9u, busy ? 1u : 0u, 0, 0, 0, 0);
+    if (busy) g_rt68HandlerIn.fetch_add(1u, std::memory_order_relaxed);
+    else g_rt68HandlerOut.fetch_add(1u, std::memory_order_relaxed);
+    rt68TracePush(busy ? 8u : 9u, busy ? 1u : 0u, 0, 0, 0, 0);
     g_gsHandlerBusy.store(busy, std::memory_order_release);
     if (!busy)
         releaseQueuedGsSignal(gs);
@@ -4235,7 +4235,7 @@ void ps2xHangDiagIo(const PS2Memory &mem, char *out, size_t outSize)
                   "io(dctrl=0x%x dstat=0x%x dpcr=0x%x gif[chcr=0x%x madr=0x%x qwc=0x%x tadr=0x%x] "
                   "vif1[chcr=0x%x madr=0x%x qwc=0x%x tadr=0x%x] toIpu[chcr=0x%x qwc=0x%x] "
                   "fromIpu[chcr=0x%x qwc=0x%x] pendGif=%zu pendVif1=%zu path3Masked=%d/%zu "
-                  "emptyDma=%llu last[ch=0x%x tadr=0x%x tag=0x%x_%x] gifBusyGaveUp=%u rt67dma(call_overflow=%llu)",
+                  "emptyDma=%llu last[ch=0x%x tadr=0x%x tag=0x%x_%x] gifBusyGaveUp=%u rt68dma(call_overflow=%llu)",
                   reg(0x1000E000u), reg(0x1000E010u), reg(0x1000E020u), reg(0x1000A000u), reg(0x1000A010u),
                   reg(0x1000A020u), reg(0x1000A030u), reg(0x10009000u), reg(0x10009010u), reg(0x10009020u),
                   reg(0x10009030u), reg(0x1000B000u), reg(0x1000B020u), reg(0x1000B400u), reg(0x1000B420u),
@@ -4267,93 +4267,93 @@ void ps2xGsHangDiag(char *out, size_t outSize)
             frontFinish = g_gsSignalQueue.front().finish ? 1 : 0;
         }
     }
-    const uint64_t nowMs = rt67NowMs();
+    const uint64_t nowMs = rt68NowMs();
     auto ageMs = [nowMs](uint64_t t) {
         return t && nowMs >= t ? nowMs - t : 0ull;
     };
     std::snprintf(out, outSize,
-                  "handlerBusy=%d sigQueue=%zu front(id=0x%x mask=0x%x finish=%d) sigSerial=%u finSerial=%u rt67sig(watchdog_release=%llu reassert=%llu) "
-                  "rt67lastsig(kind=%u id=0x%x mask=0x%x queued=%u csr_before=0x%llx age_ms=%llu) "
-                  "rt67lastack(value=0x%x csr_before=0x%llx csr_after=0x%llx count=%llu age_ms=%llu) "
-                  "rt67lastgif(path=%u src=0x%x size=%u tag=0x%x_%x age_ms=%llu) "
-                  "rt67quit2(eop=%u flg=%u nloop=%u cont=%u handler_in=%llu handler_out=%llu imr_last=0x%x imr_writes=%llu imr_age_ms=%llu chcr=0x%x chcr_writes=%llu chcr_age_ms=%llu ack_bits=0x%x)",
+                  "handlerBusy=%d sigQueue=%zu front(id=0x%x mask=0x%x finish=%d) sigSerial=%u finSerial=%u rt68sig(watchdog_release=%llu reassert=%llu) "
+                  "rt68lastsig(kind=%u id=0x%x mask=0x%x queued=%u csr_before=0x%llx age_ms=%llu) "
+                  "rt68lastack(value=0x%x csr_before=0x%llx csr_after=0x%llx count=%llu age_ms=%llu) "
+                  "rt68lastgif(path=%u src=0x%x size=%u tag=0x%x_%x age_ms=%llu) "
+                  "rt68quit2(eop=%u flg=%u nloop=%u cont=%u handler_in=%llu handler_out=%llu imr_last=0x%x imr_writes=%llu imr_age_ms=%llu chcr=0x%x chcr_writes=%llu chcr_age_ms=%llu ack_bits=0x%x)",
                   g_gsHandlerBusy.load(std::memory_order_acquire) ? 1 : 0, depth, frontId, frontMask, frontFinish,
                   g_gsSignalSerial.load(std::memory_order_acquire),
                   g_gsFinishSerial.load(std::memory_order_acquire),
-                  static_cast<unsigned long long>(g_rt67SigWatchdogRelease.load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(g_rt67SigReassert.load(std::memory_order_relaxed)),
-                  g_rt67LastSigKind.load(std::memory_order_relaxed),
-                  g_rt67LastSigId.load(std::memory_order_relaxed),
-                  g_rt67LastSigMask.load(std::memory_order_relaxed),
-                  g_rt67LastSigQueued.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_rt68SigWatchdogRelease.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt68SigReassert.load(std::memory_order_relaxed)),
+                  g_rt68LastSigKind.load(std::memory_order_relaxed),
+                  g_rt68LastSigId.load(std::memory_order_relaxed),
+                  g_rt68LastSigMask.load(std::memory_order_relaxed),
+                  g_rt68LastSigQueued.load(std::memory_order_relaxed),
                   static_cast<unsigned long long>(
-                      g_rt67LastSigCsr.load(std::memory_order_relaxed)),
+                      g_rt68LastSigCsr.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(ageMs(
-                      g_rt67LastSigMs.load(std::memory_order_relaxed))),
-                  g_rt67LastAckValue.load(std::memory_order_relaxed),
+                      g_rt68LastSigMs.load(std::memory_order_relaxed))),
+                  g_rt68LastAckValue.load(std::memory_order_relaxed),
                   static_cast<unsigned long long>(
-                      g_rt67LastAckCsrBefore.load(
+                      g_rt68LastAckCsrBefore.load(
                           std::memory_order_relaxed)),
                   static_cast<unsigned long long>(
-                      g_rt67LastAckCsrAfter.load(
+                      g_rt68LastAckCsrAfter.load(
                           std::memory_order_relaxed)),
                   static_cast<unsigned long long>(
-                      g_rt67AckCount.load(std::memory_order_relaxed)),
+                      g_rt68AckCount.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(ageMs(
-                      g_rt67LastAckMs.load(std::memory_order_relaxed))),
-                  g_rt67LastGifPath.load(std::memory_order_relaxed),
-                  g_rt67LastGifSrc.load(std::memory_order_relaxed),
-                  g_rt67LastGifSize.load(std::memory_order_relaxed),
-                  g_rt67LastGifTagHi.load(std::memory_order_relaxed),
-                  g_rt67LastGifTagLo.load(std::memory_order_relaxed),
+                      g_rt68LastAckMs.load(std::memory_order_relaxed))),
+                  g_rt68LastGifPath.load(std::memory_order_relaxed),
+                  g_rt68LastGifSrc.load(std::memory_order_relaxed),
+                  g_rt68LastGifSize.load(std::memory_order_relaxed),
+                  g_rt68LastGifTagHi.load(std::memory_order_relaxed),
+                  g_rt68LastGifTagLo.load(std::memory_order_relaxed),
                   static_cast<unsigned long long>(ageMs(
-                      g_rt67LastGifMs.load(std::memory_order_relaxed))),
-                  g_rt67GifEop.load(std::memory_order_relaxed),
-                  g_rt67GifFlg.load(std::memory_order_relaxed),
-                  g_rt67GifNloop.load(std::memory_order_relaxed),
-                  g_rt67GifCont.load(std::memory_order_relaxed),
+                      g_rt68LastGifMs.load(std::memory_order_relaxed))),
+                  g_rt68GifEop.load(std::memory_order_relaxed),
+                  g_rt68GifFlg.load(std::memory_order_relaxed),
+                  g_rt68GifNloop.load(std::memory_order_relaxed),
+                  g_rt68GifCont.load(std::memory_order_relaxed),
                   static_cast<unsigned long long>(
-                      g_rt67HandlerIn.load(std::memory_order_relaxed)),
+                      g_rt68HandlerIn.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(
-                      g_rt67HandlerOut.load(std::memory_order_relaxed)),
-                  g_rt67LastImr.load(std::memory_order_relaxed),
+                      g_rt68HandlerOut.load(std::memory_order_relaxed)),
+                  g_rt68LastImr.load(std::memory_order_relaxed),
                   static_cast<unsigned long long>(
-                      g_rt67ImrWrites.load(std::memory_order_relaxed)),
+                      g_rt68ImrWrites.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(ageMs(
-                      g_rt67ImrMs.load(std::memory_order_relaxed))),
-                  g_rt67LastChcr.load(std::memory_order_relaxed),
+                      g_rt68ImrMs.load(std::memory_order_relaxed))),
+                  g_rt68LastChcr.load(std::memory_order_relaxed),
                   static_cast<unsigned long long>(
-                      g_rt67ChcrWrites.load(std::memory_order_relaxed)),
+                      g_rt68ChcrWrites.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(ageMs(
-                      g_rt67ChcrMs.load(std::memory_order_relaxed))),
-                  g_rt67LastAckValue.load(std::memory_order_relaxed) &
+                      g_rt68ChcrMs.load(std::memory_order_relaxed))),
+                  g_rt68LastAckValue.load(std::memory_order_relaxed) &
                       0x1Fu);
 }
 
-// rt67 quit1: push externo (runtime ABA/wake com pc/gs6a/sem)
+// rt68 quit1: push externo (runtime ABA/wake com pc/gs6a/sem)
 // + dump do anel (ultimos 16, ordem de chegada).
-void ps2xRt67TracePush(uint32_t kind, uint32_t arg, uint32_t pc,
+void ps2xRt68TracePush(uint32_t kind, uint32_t arg, uint32_t pc,
                        uint32_t gs6a, uint32_t sem, uint32_t wake)
 {
-    rt67TracePush(kind, arg, pc, gs6a, sem, wake);
+    rt68TracePush(kind, arg, pc, gs6a, sem, wake);
 }
-void ps2xRt67TraceDiag(char *out, size_t outSize)
+void ps2xRt68TraceDiag(char *out, size_t outSize)
 {
-    Rt67TraceEvent ev[32];
+    Rt68TraceEvent ev[32];
     uint64_t total = 0;
     {
-        std::lock_guard<std::mutex> lock(g_rt67TraceMutex);
-        total = g_rt67TraceTotal;
-        for (int i = 0; i < 32; ++i) ev[i] = g_rt67Trace[i];
+        std::lock_guard<std::mutex> lock(g_rt68TraceMutex);
+        total = g_rt68TraceTotal;
+        for (int i = 0; i < 32; ++i) ev[i] = g_rt68Trace[i];
     }
     int used = std::snprintf(out, outSize,
-                             "rt67ring(total=%llu last16:",
+                             "rt68ring(total=%llu last16:",
                              static_cast<unsigned long long>(total));
     const uint64_t first = total > 16u ? total - 16u : 0u;
     for (uint64_t s = first; s < total && used > 0 &&
          static_cast<size_t>(used) < outSize - 96u; ++s)
     {
-        const Rt67TraceEvent &e = ev[s % 32u];
+        const Rt68TraceEvent &e = ev[s % 32u];
         used += std::snprintf(
             out + used, outSize - static_cast<size_t>(used),
             " %llu:k%u/a0x%x/pc0x%x/g6a%u/sem%u/wk%u",

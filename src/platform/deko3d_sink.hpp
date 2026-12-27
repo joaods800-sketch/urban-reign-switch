@@ -114,21 +114,26 @@ struct Deko3dSinkStats {
   uint64_t rt47_blend_refused = 0, rt47_blend_refused_segs = 0;
   uint64_t rt47_blend_drawn_segs = 0;  // rt63: so blend NAO-seguro desenhado (tem que ficar 0)
   uint64_t rt63_blend_gpu_segs = 0;  // rt63 33ms subset seguro GPU
-  // rt67 residente completo: blend exato feedback (0x44
+  // rt68 residente completo: blend exato feedback (0x44
   // incluso), copia GPU da regiao, alloc da imagem feedback.
-  uint64_t rt67_exact_segs = 0, rt67_exact_copy_kb = 0;
-  uint64_t rt67_amplo_segs = 0;  // rt67 amplo dual sem copia
-  uint64_t rt67_exact_alloc_ok = 0;
-  // rt67 A-D + pisca: write-only sem readback, clip leitura
+  uint64_t rt68_exact_segs = 0, rt68_exact_copy_kb = 0;
+  uint64_t rt68_amplo_segs = 0;  // rt68 amplo dual sem copia
+  uint64_t rt68_exact_alloc_ok = 0;
+  // rt68 A-D + pisca: write-only sem readback, clip leitura
   // exato, seed skip exato, snapshot CopyImage amostrado,
   // snapblack nz%, recusa px por classe.
-  uint64_t rt67_wo_barriers = 0, rt67_wo_sub_px = 0;
-  uint64_t rt67_wo_fallback = 0, rt67_clip_exact = 0;
-  uint64_t rt67_clip_page_fallback = 0, rt67_clip_saved_px = 0;
-  uint64_t rt67_seed_skip_exact = 0, rt67_seed_dst = 0;
-  uint64_t rt67_seed_gap = 0, rt67_snap_copyimage = 0;
-  uint64_t rt67_snap_sample_kb = 0, rt67_snap_nz_pct = 0;
-  uint64_t rt67_refusal_px_class[5] = {};
+  uint64_t rt68_wo_barriers = 0, rt68_wo_sub_px = 0;
+  uint64_t rt68_wo_fallback = 0, rt68_clip_exact = 0;
+  // rt68 producao: wo disjunta sem flush (agregado segue),
+  // wo com overlap que flushou, clip exato rebaixado p/
+  // merge full pelo clip-worth rt28.
+  uint64_t rt68_wo_skip_noflush = 0, rt68_wo_flush = 0;
+  uint64_t rt68_clip_full_worth = 0;
+  uint64_t rt68_clip_page_fallback = 0, rt68_clip_saved_px = 0;
+  uint64_t rt68_seed_skip_exact = 0, rt68_seed_dst = 0;
+  uint64_t rt68_seed_gap = 0, rt68_snap_copyimage = 0;
+  uint64_t rt68_snap_sample_kb = 0, rt68_snap_nz_pct = 0;
+  uint64_t rt68_refusal_px_class[5] = {};
   // rt47b: batches blend recusados replayados CPU (core
   // reporta via note_rt47b_blend_replay).
   uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
@@ -437,7 +442,7 @@ class Deko3dSink final : public gs::GpuDrawSink {
       const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
       const std::vector<gs::GpuWriteRect>& write_rects,
       const std::vector<gs::GpuWriteRect>& read_rects,
-      gs::GpuRt67WriteKind kind, bool write_exact,
+      gs::GpuRt68WriteKind kind, bool write_exact,
       bool read_rects_complete) override;
   bool direct_present_prepare2(uint32_t fbp, uint32_t fbw,
                                uint32_t psm, int w, int h,
