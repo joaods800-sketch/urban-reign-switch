@@ -8,6 +8,7 @@
 #include <cstring>
 #include <unordered_set>
 #include "gs/psm_sink.hpp"
+#include "gs/rt_authority.hpp"
 #include "gs/swizzle.hpp"
 #include "platform/deko3d_sink_shaders.hpp"
 
@@ -1638,7 +1639,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt68 id=rt68-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt69 id=rt69-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1686,7 +1687,8 @@ int Deko3dSink::format_window(char* buf, int size,
       "rt68_blendgpu_win=gpu_segs%llu/exact_segs%llu/amplo_segs%llu/unsafe_drawn%llu/seed_kb%llu/rb_kb%llu/copy_kb%llu "
       "rt68res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
       "rt68quad_win=wo%llu/wo_px%llu/wo_fb%llu/wo_skip%llu/wo_flush%llu/clip%llu/clip_fb%llu/clip_full%llu/clip_saved_px%llu/seed_skip%llu/seed_dst%llu/seed_gap%llu/snap_ci%llu/snap_sample_kb%llu/snap_nz_pct%llu/refpx%llu,%llu,%llu,%llu,%llu "
-      "rt68mat=%llu/fail%llu",
+      "rt68mat=%llu/fail%llu "
+      "rt69auth=hudblocked%llu/held%llu/fullmat%llu,%llu,%llu,%llu/hudrefresh%llu/hudgpu%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1927,7 +1929,15 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt68_ref_class[3], pr.rt68_ref_class[3]),
       (unsigned long long)d(cur.rt68_ref_class[4], pr.rt68_ref_class[4]),
       (unsigned long long)s.rt37_mat_before_direct,
-      (unsigned long long)s.rt37_mat_fail);
+      (unsigned long long)s.rt37_mat_fail,
+      (unsigned long long)s.rt69_hud_refresh_blocked,
+      (unsigned long long)s.rt69_held_presents,
+      (unsigned long long)s.rt69_full_mat_ceiling[0],
+      (unsigned long long)s.rt69_full_mat_ceiling[1],
+      (unsigned long long)s.rt69_full_mat_ceiling[2],
+      (unsigned long long)s.rt69_full_mat_ceiling[3],
+      (unsigned long long)s.rt24_hud_refresh,
+      (unsigned long long)s.rt24b_hud_gpu_refresh);
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -4638,6 +4648,15 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
   im.touch_read_rects.clear();
   im.touch_write_exact = false;
   const bool keep = !gs::gpu_barrier_invalidates(reason);
+  // rt69 teto: sem touch, acesso CPU desconhecido/Materialize
+  // explicito materializa full -- contado por motivo, gate
+  // exige frequencia/bytes caindo, nunca silencioso.
+  if (gs::rt69_barrier_decide(false, true) ==
+      gs::Rt69Barrier::FullCeiling)
+    ++im.stats.rt69_full_mat_ceiling[
+        reason == gs::GpuFlushReason::CpuPrim ? 0
+        : reason == gs::GpuFlushReason::Xfer ? 1
+        : reason == gs::GpuFlushReason::Materialize ? 2 : 3];
   const bool ok = im.materialize_all(keep);
   // Sem hint de touch, escrita CPU/xfer/flagoff e desconhecida:
   // memo de textura cai inteiro (Materialize so le, mantem).
@@ -4709,6 +4728,13 @@ bool Deko3dSink::direct_present_prepare5(
         im.held_w != w || im.held_h != h ||
         w <= 0 || h <= 0 || w > kGpuRtMaxW || h > kGpuRtMaxH)
       return fallback();
+    // rt69: HUD refresh sobre held ELIMINADO (autoridade
+    // unica, HUD mesmo frame da cena no snapshot completo).
+    // Blocos rt24b/rt24 abaixo ficam mortos por gate puro;
+    // acumuladores sao liquidados no proximo snapshot.
+    if (!gs::rt69_hud_refresh_onto_held_allowed())
+      ++im.stats.rt69_hud_refresh_blocked;
+    ++im.stats.rt69_held_presents;
     // rt24b HUD GPU sobre held: valid NOVO desde o snapshot
     // (draws GPU aceitos depois, HUD de dano no pend) copia
     // RT->held so nessa area, com o mesmo gate de tamanho das
@@ -4716,7 +4742,7 @@ bool Deko3dSink::direct_present_prepare5(
     // nao esta no RT); crescimento grande = cena parcial,
     // pula contado. Sem promover valid, cena held intacta
     // fora dos rects novos.
-    {
+    if (gs::rt69_hud_refresh_onto_held_allowed()) {
       // rt26: epoch do snapshot, nunca o ultimo com mesma
       // chave (held sem epoch/seq era hipotese de corrupcao).
       int epoch_i = im.held_epoch_i;
@@ -4965,7 +4991,7 @@ bool Deko3dSink::direct_present_prepare5(
     // parcial, sem promover valid do RT). Strip grande =
     // subtract da cena/feedback: pula contado (gate puro),
     // nunca semeia VRAM velha sobre a cena completa.
-    {
+    if (gs::rt69_hud_refresh_onto_held_allowed()) {
       int epoch_i = im.held_epoch_i;  // rt26 snapshot epoch
       if (epoch_i < 0 || epoch_i >= im.epochs_ ||
           !im.rt_[epoch_i].key_valid ||

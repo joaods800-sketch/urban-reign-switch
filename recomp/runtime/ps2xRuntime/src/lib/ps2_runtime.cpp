@@ -45,6 +45,7 @@
 void ps2xSetLocalToHostGs(GS *gs); // ps2_memory.cpp: VIF1 FIFO image downloads
 void ps2xRequestVu1Trace(uint32_t fields); // vu/ps2_vu1_core.cpp: F8 debug capture
 void ps2xGsHangDiag(char *out, size_t outSize);    // ps2_memory.cpp
+void ps2xRt69FlushDeferredDmac(PS2Memory &memory); // rt69 produtor
 void ps2xRt68TracePush(uint32_t, uint32_t, uint32_t, uint32_t,
                        uint32_t, uint32_t);  // rt68 quit ring
 void ps2xRt68TraceDiag(char *out, size_t outSize);
@@ -80,6 +81,18 @@ namespace ps2_stubs { void audioHangDiag(char *out, size_t outSize); } // Kernel
 #include <thread>
 #include <unordered_map>
 #include <sstream>
+// rt69 frente B: blocos SIF/ADX e RPC IOP contados (ids de
+// bloco ja vem no sifDma diag externo); idade separa "SIF
+// vivo ciclando" de "bloco ping-pong perdido" (causa PC n.5).
+namespace {
+std::atomic<uint64_t> g_rt69SifNotify{0}, g_rt69Rpc{0},
+    g_rt69RpcNowait{0}, g_rt69SifNotifyMs{0}, g_rt69RpcMs{0};
+uint64_t rt69NowMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<
+        std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
 #if !defined(PLATFORM_SWITCH)
 #include <rlgl.h> // raylib low-level GL (screenshots); no raylib on Switch
 #endif
@@ -974,11 +987,17 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
     // busy forever; PROGRESS §66).
     if (request.callToken == 0u)
         request.callToken = scope.token();
+    else
+        g_rt69RpcNowait.fetch_add(1u, std::memory_order_relaxed);
+    g_rt69Rpc.fetch_add(1u, std::memory_order_relaxed);
+    g_rt69RpcMs.store(rt69NowMs(), std::memory_order_relaxed);
     return m_iopSubsystem->handleRpc(request);
 }
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
 {
+    g_rt69SifNotify.fetch_add(1u, std::memory_order_relaxed);
+    g_rt69SifNotifyMs.store(rt69NowMs(), std::memory_order_relaxed);
     auto scope = m_iopHost->enterCall(nullptr, rdram);
     m_iopSubsystem->onSifTransfer(transfer);
 }
@@ -3823,6 +3842,7 @@ void PS2Runtime::run()
                 }
                 if (rt37Aba >= 0) rt37AbaPrev = rt37Aba;
             }
+            ps2xRt69FlushDeferredDmac(m_memory); // rt69
             const auto rt32Now = PresentClock::now();
             const uint64_t rt32Gif = m_memory.gifCopyCount();
             const uint64_t rt32Dma = m_memory.dmaStartCount();
@@ -3992,7 +4012,7 @@ void PS2Runtime::run()
                         runRa = th.ra;
                     }
                 }
-                char gsDiag[2048], audioDiag[512];
+                char gsDiag[4096], audioDiag[512]; // rt69 rt69prod
                 char stallDiag[256], cdDiag[1024], schedDiag[512];
                 char ioDiag[512], ringDiag[2048];
                 ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
@@ -4083,7 +4103,8 @@ void PS2Runtime::run()
                     "aba_sets=%llu aba_clears=%llu "
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
                     "threads[%s]) rt68quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu vsint=%llu cdwake=%llu vsint_masked_skip=%llu wake_no_source_skip=%llu) rt68quit3(gif_age_s=%lld dma_age_s=%lld cd_no_stream_skip=%llu cd_not_paused_skip=%llu) "
-                    "rt68wait(imr=0x%llx siglblid=0x%llx same_pc_lines=%llu) rt68diag(sem[%s] evf[%s]) %s %s %s %s %s %s",
+                    "rt68wait(imr=0x%llx siglblid=0x%llx same_pc_lines=%llu) rt68diag(sem[%s] evf[%s]) "
+                    "rt69sif(notify=%llu rpc=%llu rpc_nowait=%llu notify_age_ms=%llu rpc_age_ms=%llu) %s %s %s %s %s %s",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
@@ -4137,6 +4158,11 @@ void PS2Runtime::run()
                         m_memory.gs().siglblid),
                     static_cast<unsigned long long>(rt68SamePcLines),
                     rt68Sem, rt68Evf,
+                    static_cast<unsigned long long>(g_rt69SifNotify.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_rt69Rpc.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_rt69RpcNowait.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(rt69NowMs() - g_rt69SifNotifyMs.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(rt69NowMs() - g_rt69RpcMs.load(std::memory_order_relaxed)),
                     stallDiag, cdDiag, schedDiag, audioDiag, ioDiag,
                     ringDiag);
 #if defined(PLATFORM_SWITCH)
@@ -4203,7 +4229,7 @@ void PS2Runtime::run()
                 // GIF stall, scheduler INTC/invocation state, flag bytes
                 // AB9/ABA/ACA, thread snapshot, SIF DMA ok/fail.
                 {
-                    char gsDiag[1024], stallDiag[192], schedDiag[384], sifDiag[768], ioDiag[384];
+                    char gsDiag[3072], stallDiag[192], schedDiag[384], sifDiag[768], ioDiag[384]; // rt69
                     char cdDiag[896], syncDiag[256], thrDiag[256], audioDiag[512];
                     ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
                     ps2xGsStallDiag(stallDiag, sizeof(stallDiag));

@@ -15,6 +15,7 @@
 
 #include "gs/clut.hpp"
 #include "gs/gpu_sink_plan.hpp"
+#include "gs/rt_authority.hpp"
 #include "gs/gs_core.hpp"
 #include "gs/raw_gif_batch.hpp"
 #include "gs/scanout.hpp"
@@ -385,6 +386,23 @@ class GsNovoBackend final : public GSRasterBackend {
                 stats_.vsync_count > rt43_snap_vsync_,
                 fbp == rt43_snap_disp_, rt44_held_age);
         GpuDirectPresentMode pmode23 = rt44_decision.mode;
+        // rt69 autoridade unica: desenho com frame completo
+        // residente mesma chave repete a autoridade (mesma
+        // imagem), mesmo com idade alem do gate rt56d -- nunca
+        // Live parcial, nunca fallback CPU materialize+scanout
+        // (source_switch + readback/merge quentes). Teto de
+        // streak 600: estourado, bootstrap CPU contado abaixo.
+        const Rt69Present rt69_decision = rt69_present_decide(
+            drawing_phase, rt43_held_key, rt69_repeat_streak_);
+        if (drawing_phase &&
+            pmode23 == GpuDirectPresentMode::Live &&
+            rt69_decision == Rt69Present::RepeatAuthority) {
+          pmode23 = GpuDirectPresentMode::Held;
+          ++rt69_repeat_;
+          ++rt69_repeat_streak_;
+        } else if (!drawing_phase) {
+          rt69_repeat_streak_ = 0;
+        }
         const bool rt43_recapture_this =
             rt44_decision.kind ==
             GpuRt43fCaptureKind::Recapture;
@@ -439,18 +457,45 @@ class GsNovoBackend final : public GSRasterBackend {
             core_.gpu_sink()->direct_present_prepare5(
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
                 view_buf, pmode23, &snap_state27);
-        if (!prepared) {
+        bool prepared69 = prepared;
+        if (!prepared69 &&
+            pmode23 != GpuDirectPresentMode::Held &&
+            rt43_held_key &&
+            rt69_repeat_streak_ < kRt69MaxRepeatStreak) {
+          // rt69: prepare do novo falhou mas a autoridade
+          // completa existe: repete ela, nao materializa CPU.
+          int snap_retry = 0;
+          if (core_.gpu_sink()->direct_present_prepare5(
+                  choice.fbp, choice.fbw, choice.psm, int(w),
+                  int(h), view_buf, GpuDirectPresentMode::Held,
+                  &snap_retry)) {
+            prepared69 = true;
+            pmode23 = GpuDirectPresentMode::Held;
+            snap_state27 = 0;
+            ++rt69_prepare_retry_;
+            ++rt69_repeat_;
+            ++rt69_repeat_streak_;
+          }
+        }
+        if (!prepared69) {
           ++rt68_snap_inc_prepare_;  // rt68 pisca5
           ++stats_.rt11_direct_prepare_fail;
           direct_hyst_.note_prepare_fail();  // rt21
         }
-        const bool rt68_unique_candidate = prepared &&
+        const bool rt68_unique_candidate = prepared69 &&
+            rt69_unique_candidate(
+                drawing_phase ? Rt69Present::RepeatAuthority
+                              : Rt69Present::NewComplete,
+                snap_state27 == 1 &&
+                    pmode23 == GpuDirectPresentMode::SnapshotLive,
+                !rt68_last_counted_valid_ ||
+                    content_seq_ != rt68_last_counted_content_) &&
             gpu_rt68_unique_direct_candidate(
                 drawing_phase, pmode23, rt44_decision.kind,
                 snap_state27,
                 !rt68_last_counted_valid_ ||
                     content_seq_ != rt68_last_counted_content_);
-        const bool cb_ok = prepared && direct_present_cb_(
+        const bool cb_ok = prepared69 && direct_present_cb_(
             view_buf, w, h, rt68_unique_candidate);
         if (cb_ok && rt68_unique_candidate) {
           rt68_last_counted_content_ = content_seq_;
@@ -522,7 +567,7 @@ class GsNovoBackend final : public GSRasterBackend {
           rt42d_prev_drawing_ = drawing_phase ? 1 : 0;
           rt42d_prev_disp_ = fbp;
         }
-        if (prepared && !cb_ok) ++stats_.rt11_direct_cb_fail;
+        if (prepared69 && !cb_ok) ++stats_.rt11_direct_cb_fail;
         if (cb_ok) {
           dirty_ = false;
           // rt19 furo 1: direct exibiu o frame atual; held/cache
@@ -546,6 +591,7 @@ class GsNovoBackend final : public GSRasterBackend {
             // rt23b (bloqueio GPT): so arma held se o sink
             // confirmou a copia; skip invalida gate antigo.
             if (snap_state27 == 1) {
+              rt69_repeat_streak_ = 0;  // autoridade renovada
               held_gate_.note_snapshot(stats_.present_count,
                                        choice.fbp, choice.fbw,
                                        choice.psm, int(w), int(h));
@@ -673,6 +719,9 @@ class GsNovoBackend final : public GSRasterBackend {
       held_gate_.note_nondirect();
     }
     // Fallback: materializa RT na VRAM e scanout CPU (ordem).
+    // rt69 teto/bootstrap: so sem autoridade residente ou
+    // prepare impossivel; contado p/ gate seed+rb.
+    ++rt69_cpu_fallback_;
     core_.flush_gpu_batch(GpuFlushReason::Materialize);
     core_.flush_pending_copy();
     { // log so em transicao de tupla (sem sonda periodica)
@@ -1562,9 +1611,9 @@ class GsNovoBackend final : public GSRasterBackend {
         barrier_cum41 >= rt42_prev_barrier_
             ? barrier_cum41 - rt42_prev_barrier_ : barrier_cum41;
     rt42_prev_barrier_ = barrier_cum41;
-    char line[2560];  // rt68: token pisca no fim nao trunca
+    char line[2816];  // rt69: token auth no fim nao trunca
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt68 id=rt68-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt69 id=rt69-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1586,7 +1635,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt68state=false_ok%llu/true_ok%llu "
       "rt68part_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_cache%llu/cpu_fail%llu/renew_complete%llu/max_age%llu "
       "rt68pisca_win=snap_inc_blocked%llu/snap_inc_black%llu/snap_inc_invalid%llu/snap_inc_prepare%llu/source_switch%llu/hud_divergent%llu "
-      "rt68pisca2_win=live%llu/held%llu/renew%llu/source_switch%llu/hud_divergent%llu/max_age%llu\n",
+      "rt68pisca2_win=live%llu/held%llu/renew%llu/source_switch%llu/hud_divergent%llu/max_age%llu "
+      "rt69auth_win=repeat%llu/retry%llu/cpu_fb%llu/streak%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1724,7 +1774,13 @@ class GsNovoBackend final : public GSRasterBackend {
                            rt68_prev_source_switch_),
       (unsigned long long)(rt68_hud_divergent_ -
                            rt68_prev_hud_divergent_),
-      (unsigned long long)held_gate_.max_age_presents);
+      (unsigned long long)held_gate_.max_age_presents,
+      (unsigned long long)(rt69_repeat_ - rt69_prev_repeat_),
+      (unsigned long long)(rt69_prepare_retry_ -
+                           rt69_prev_retry_),
+      (unsigned long long)(rt69_cpu_fallback_ -
+                           rt69_prev_cpu_fb_),
+      (unsigned long long)rt69_repeat_streak_);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1771,6 +1827,9 @@ class GsNovoBackend final : public GSRasterBackend {
     rt68_prev_snap_prepare_ = rt68_snap_inc_prepare_;
     rt68_prev_source_switch_ = rt68_source_switch_;
     rt68_prev_hud_divergent_ = rt68_hud_divergent_;
+    rt69_prev_repeat_ = rt69_repeat_;
+    rt69_prev_retry_ = rt69_prepare_retry_;
+    rt69_prev_cpu_fb_ = rt69_cpu_fallback_;
     rt43_age_win_max_ = 0;
     rt22_prev_direct_ = stats_.direct_frame;
     rt22_prev_prepare_fail_ = stats_.rt11_direct_prepare_fail;
@@ -1866,6 +1925,11 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt68_prev_source_switch_ = 0;
   uint64_t rt68_prev_hud_divergent_ = 0;
   int rt68_prev_source_mode_ = -1;
+  // rt69 Frente A autoridade unica present fonte unica.
+  uint64_t rt69_repeat_ = 0, rt69_prepare_retry_ = 0;
+  uint64_t rt69_cpu_fallback_ = 0, rt69_repeat_streak_ = 0;
+  uint64_t rt69_prev_repeat_ = 0, rt69_prev_retry_ = 0;
+  uint64_t rt69_prev_cpu_fb_ = 0;
   uint64_t rt56_prev_live_ = 0;
   uint64_t rt56d_cpu_fallback_attempt_ = 0;
   uint64_t rt56d_cpu_fallback_ok_ = 0;

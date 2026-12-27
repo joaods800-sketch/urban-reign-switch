@@ -10,6 +10,7 @@
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
+#include "ur_novo/gs/produtor_rt69.hpp" // rt69 frente B logica pura produtor
 
 // Defined in gs/gs_frontend.cpp: replays GIF data deferred at a stalled GS SIGNAL.
 void ps2xGsReleaseStall();
@@ -67,6 +68,7 @@ void ps2xEeClearLatchedDmac(uint32_t channels); // Kernel/EeScheduler.cpp
 bool ps2xGsInterruptUndelivered() noexcept;      // Kernel/EeScheduler.cpp
 bool ps2xGsStallActive();                       // gs/gs_frontend.cpp
 bool ps2xGsSignalQueuePending();
+void ps2xRt69FlushDeferredDmac(PS2Memory &memory); // rt69
 
 namespace
 {
@@ -85,6 +87,7 @@ namespace
     // never came, SIGLBLID stuck at 2, main spinning at 0x1298a0). A 5 s backstop still bounds a worker that somehow
     // waits on the EE. After a give-up the EE sees the real STR until the workers are idle once.
     std::atomic<uint32_t> g_gifBusyGaveUp{0u};
+    std::atomic<bool> g_rt69GifBusy{false}, g_rt69GifGaveUp{false}; // rt69 produtor
     bool gifStillRunningOnGs(PS2Memory &memory)
     {
         static const bool enabled = [] { const char *v = std::getenv("PS2X_GIF_BUSY_UNTIL_GS"); return !v || *v != '0'; }();
@@ -95,15 +98,22 @@ namespace
         static bool gaveUp = false;
         const bool blocked = ps2xGsStallActive() || ps2xGsSignalQueuePending() || ps2xGsInterruptUndelivered();
         const bool running = ps2x::asyncvif::pipelineBusy(memory) || blocked;
+        // rt69: estado p/ a leitura de CHCR decidir sem apagar
+        // o STR guardado (ver produtor_rt69.hpp chcr_read).
+        g_rt69GifBusy.store(running, std::memory_order_relaxed);
         if (!running)
         {
             busySince = {};
             blockedSince = {};
             gaveUp = false;
+            g_rt69GifGaveUp.store(false, std::memory_order_relaxed);
             return false;
         }
         if (gaveUp)
+        {
+            g_rt69GifGaveUp.store(true, std::memory_order_relaxed);
             return false;
+        }
         const auto now = std::chrono::steady_clock::now();
         if (busySince == std::chrono::steady_clock::time_point{})
             busySince = now;
@@ -117,6 +127,7 @@ namespace
         if (blockedTooLong || busyTooLong)
         {
             gaveUp = true;
+            g_rt69GifGaveUp.store(true, std::memory_order_relaxed);
             if (g_gifBusyGaveUp.fetch_add(1u) < 10u)
                 std::fprintf(stderr, "[mtvu] D2_CHCR busy (%s); showing the EE the real STR\n",
                              blockedTooLong ? "blocked on EE 100 ms" : "workers busy 5 s");
@@ -358,6 +369,7 @@ namespace
         uint32_t id;
         uint32_t mask;
         bool finish; // FINISH queued behind pending SIGNALs keeps its place in the packet order
+        uint32_t path = 0xFFFFFFFFu; // rt69: GIF path de origem (2/3)
     };
     std::mutex g_gsSignalMutex;
     std::deque<QueuedGsSignal> g_gsSignalQueue;
@@ -414,6 +426,87 @@ namespace
     std::atomic<uint32_t> g_rt68LastImr{0}, g_rt68LastChcr{0};
     std::atomic<uint64_t> g_rt68ImrWrites{0}, g_rt68ImrMs{0},
         g_rt68ChcrWrites{0}, g_rt68ChcrMs{0};
+    // rt69 frente B produtor (so leitura/contagem, sem ABA
+    // nem sinal fabricado): SIGNAL id/caminho com SIGLBLID
+    // antes/depois, fila por id, RMW do EE que sobrescreve
+    // bit aplicado depois da leitura dele (clobber), leituras
+    // STR/TADR, download VIF1 DIR=0 e FDR.
+    std::atomic<uint64_t> g_rt69SigApply{0}, g_rt69SigQueue{0},
+        g_rt69SigQueueId1{0}, g_rt69SigQueueId2{0},
+        g_rt69SigQueueOther{0}, g_rt69EeSigRead{0},
+        g_rt69EeSigWrite{0}, g_rt69EeSigClobber{0},
+        g_rt69LabelWrite{0}, g_rt69StrBusy{0}, g_rt69StrIdle{0},
+        g_rt69StrGaveUp{0}, g_rt69StrLegacyClear{0},
+        g_rt69TadrRead{0}, g_rt69DlNormal{0}, g_rt69DlChainGuard{0},
+        g_rt69DlShort{0}, g_rt69FdrSet{0}, g_rt69FdrClear{0},
+        g_rt69FdrDroppedBytes{0};
+    std::atomic<uint32_t> g_rt69SigLastId{0}, g_rt69SigLastMask{0},
+        g_rt69SigLastPath{0xFFFFFFFFu}, g_rt69SigBefore{0},
+        g_rt69SigAfter{0}, g_rt69SigQueueMax{0},
+        g_rt69EeSigLastRead{0}, g_rt69EeSigWriteBefore{0},
+        g_rt69EeSigWriteAfter{0}, g_rt69EeSigClobberMask{0},
+        g_rt69EeSigWriteBusy{0}, g_rt69TadrLast{0},
+        g_rt69TadrLastCh{0};
+    std::atomic<uint64_t> g_rt69TadrLastMs{0}, g_rt69Vif1ChcrMs{0};
+    std::atomic<uint64_t> g_rt69EeSigLastRead64{0}, g_rt69EeSigMerge{0},
+        g_rt69DeferSet{0}, g_rt69DeferFlush{0}, g_rt69DlChainDone{0};
+    std::atomic<uint32_t> g_rt69DeferPending{0}; // bit0 VIF1 bit1 GIF
+    uint32_t g_rt69DeferCount[2] = {0u, 0u}; // so thread EE/present
+    bool rt69DeferOn()
+    {
+        static const bool on = [] {
+            const char *v = std::getenv("PS2X_RT69_DEFER_DMAC");
+            return !(v && *v == '0');
+        }();
+        return on;
+    }
+    // rt69 correcao causa PC n.2: escrita SIGLBLID do EE sob
+    // o mesmo mutex da aplicacao SIGNAL/LABEL, preservando
+    // bits aplicados depois da ultima leitura do EE (no
+    // hardware estariam stallados atras do ack). Contado em
+    // clobber (teria perdido) e merge (preservou).
+    // PS2X_RT69_SIG_MERGE=0 volta a escrita pura rt68.
+    void rt69EeSigWriteLocked(uint64_t *reg, uint64_t written)
+    {
+        static const bool mergeOn = [] {
+            const char *v = std::getenv("PS2X_RT69_SIG_MERGE");
+            return !(v && *v == '0');
+        }();
+        std::lock_guard<std::mutex> lock(g_gsSignalMutex);
+        const uint64_t before = *reg;
+        const uint32_t lost = ur::gs::rt69::siglblid_ee_clobber(
+            g_rt69EeSigLastRead.load(std::memory_order_relaxed),
+            static_cast<uint32_t>(before),
+            static_cast<uint32_t>(written));
+        const uint64_t merged = mergeOn
+            ? ur::gs::rt69::siglblid_ee_merge(
+                  g_rt69EeSigLastRead64.load(std::memory_order_relaxed),
+                  before, written)
+            : written;
+        *reg = merged;
+        g_rt69EeSigWrite.fetch_add(1u, std::memory_order_relaxed);
+        g_rt69EeSigWriteBefore.store(static_cast<uint32_t>(before),
+                                     std::memory_order_relaxed);
+        g_rt69EeSigWriteAfter.store(static_cast<uint32_t>(merged),
+                                    std::memory_order_relaxed);
+        g_rt69EeSigWriteBusy.store(
+            g_gsHandlerBusy.load(std::memory_order_acquire) ? 1u : 0u,
+            std::memory_order_relaxed);
+        if (lost != 0u)
+        {
+            g_rt69EeSigClobber.fetch_add(1u, std::memory_order_relaxed);
+            g_rt69EeSigClobberMask.store(lost, std::memory_order_relaxed);
+            if (merged != written)
+                g_rt69EeSigMerge.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    void rt69LatchEeSigRead(uint64_t value)
+    {
+        g_rt69EeSigRead.fetch_add(1u, std::memory_order_relaxed);
+        g_rt69EeSigLastRead.store(static_cast<uint32_t>(value),
+                                  std::memory_order_relaxed);
+        g_rt69EeSigLastRead64.store(value, std::memory_order_relaxed);
+    }
     uint64_t rt68NowMs()
     {
         return static_cast<uint64_t>(
@@ -461,12 +554,20 @@ namespace
         return enabled;
     }
 
-    void applyGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask)
+    void applyGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask,
+                       uint32_t path = 0xFFFFFFFFu)
     {
         rt68LatchSig(1u, id, mask, false, gs.csr.load());
+        const uint64_t sigBefore = gs.siglblid;
+        gs.siglblid = ur::gs::rt69::siglblid_apply(sigBefore, id, mask);
         uint32_t lo = static_cast<uint32_t>(gs.siglblid & 0xFFFFFFFFull);
-        lo = (lo & ~mask) | (id & mask);
-        gs.siglblid = (gs.siglblid & 0xFFFFFFFF00000000ull) | lo;
+        g_rt69SigApply.fetch_add(1u, std::memory_order_relaxed);
+        g_rt69SigLastId.store(id, std::memory_order_relaxed);
+        g_rt69SigLastMask.store(mask, std::memory_order_relaxed);
+        g_rt69SigLastPath.store(path, std::memory_order_relaxed);
+        g_rt69SigBefore.store(static_cast<uint32_t>(sigBefore),
+                              std::memory_order_relaxed);
+        g_rt69SigAfter.store(lo, std::memory_order_relaxed);
         if (gsSignalTraceAll())
             std::fprintf(stderr, "[gs-sig2] apply id=%x mask=%x -> SIGID=%x csr=0x%llx\n", id, mask, lo,
                          static_cast<unsigned long long>(gs.csr.load()));
@@ -505,7 +606,7 @@ namespace
                     std::fprintf(stderr, "[gs-signal] queued FINISH released csr=0x%llx\n", static_cast<unsigned long long>(gs.csr.load()));
             }
             else
-                applyGsSignal(gs, next.id, next.mask);
+                applyGsSignal(gs, next.id, next.mask, next.path);
         }
     }
 
@@ -1289,6 +1390,8 @@ uint32_t PS2Memory::read32(uint32_t address)
         if (!reg)
             return 0;
         uint64_t val = *reg;
+        if (regOff == 0x1080u && off == 0u)
+            rt69LatchEeSigRead(val); // rt69 RMW handler
         return (uint32_t)(val >> (off * 8));
     }
 
@@ -1652,6 +1755,8 @@ uint64_t PS2Memory::read64(uint32_t address)
             return csrForRead(gs_regs.csr.load());
         }
         uint64_t *reg = gsRegPtr(gs_regs, address);
+        if (reg && regOff == 0x1080u)
+            rt69LatchEeSigRead(*reg); // rt69 RMW handler
         return reg ? *reg : 0;
     }
 
@@ -1848,7 +1953,10 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         {
             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
-            *reg = newVal;
+            if (regOff == 0x1080u && off == 0u)
+                rt69EeSigWriteLocked(reg, newVal); // rt69 merge
+            else
+                *reg = newVal;
             if (regOff == 0x1010u) {  // rt68 quit4 IMR write
                 g_rt68LastImr.store(uint32_t(newVal),
                                     std::memory_order_relaxed);
@@ -1938,7 +2046,10 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
             if (gsSignalTraceAll() && regOff == 0x1080u)
                 std::fprintf(stderr, "[gs-sig2] EE SIGLBLID write 0x%llx (was 0x%llx)\n", static_cast<unsigned long long>(value),
                              static_cast<unsigned long long>(*reg));
-            *reg = value;
+            if (regOff == 0x1080u)
+                rt69EeSigWriteLocked(reg, value); // rt69 merge
+            else
+                *reg = value;
             if (regOff == 0x1010u) {  // rt68 quit4 IMR write
                 g_rt68LastImr.store(uint32_t(value),
                                     std::memory_order_relaxed);
@@ -2080,6 +2191,9 @@ void ps2xRaiseIntcStat(uint32_t bits) noexcept
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    ps2xRt69FlushDeferredDmac(*this); // rt69 conclusao DMA real
+    if (address == 0x10009000u)  // rt69 latch CHCR VIF1
+        g_rt69Vif1ChcrMs.store(rt68NowMs(), std::memory_order_relaxed);
     if (address == 0x1000A000u) {  // rt68 quit6 latch CHCR GIF
         g_rt68LastChcr.store(value, std::memory_order_relaxed);
         g_rt68ChcrWrites.fetch_add(1u, std::memory_order_relaxed);
@@ -2171,7 +2285,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
             const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
-            *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
+            const uint64_t newVal =
+                (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
+            if (regOff == 0x1080u && off == 0u)
+                rt69EeSigWriteLocked(reg, newVal); // rt69 merge
+            else
+                *reg = newVal;
             if ((regOff == 0x70u || regOff == 0x90u) && off == 0u)
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | (value & 0x1FFu)); // display flip
         }
@@ -2265,10 +2384,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             // A download starts here: with MTVU the TRXDIR = 1 packet may still be queued for the GIF thread, and the
             // FIFO would stay empty forever (the save-load dialog hung on its VRAM download). Drain it first.
             if (fdr && !g_vif1Fdr.load(std::memory_order_acquire))
+            {
+                g_rt69FdrSet.fetch_add(1u, std::memory_order_relaxed);
                 ps2x::asyncvif::sync(*this);
+            }
             if (g_vif1Fdr.exchange(fdr, std::memory_order_acq_rel) && !fdr)
             {
+                g_rt69FdrClear.fetch_add(1u, std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(g_vif1DownloadMutex);
+                g_rt69FdrDroppedBytes.fetch_add(
+                    g_vif1DownloadFifo.size(), std::memory_order_relaxed);
                 g_vif1DownloadFifo.clear();
                 g_vif1DownloadActive = false;
                 g_vif1DownloadSeen = g_gsDownloadSerial.load(std::memory_order_acquire);
@@ -2361,9 +2486,119 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             // VRAM download this way, after TRXDIR = 1). The runtime used to treat the destination buffer as VIF
             // codes, which fed garbage to VIF1 and stopped every later frame (Urban Reign's story-mode fighter
             // select froze on its one download). PS2X_VIF1_DOWNLOAD=0 disables it together with the FIFO reads.
+            // rt69 produtor causa PC n.3: download VIF1 DIR=0
+            // em chain caia no walk generico e alimentava o
+            // VIF1 com o buffer destino como VIFcodes,
+            // envenenando as cadeias seguintes. Agora e chain
+            // de destino de verdade: anda as tags e copia os
+            // bytes do download GS->FIFO p/ cada destino.
+            if (channelBase == 0x10009000u &&
+                ur::gs::rt69::vif1_dir0_action(value) == 2u &&
+                vif1DownloadEnabled())
+            {
+                g_rt69DlChainGuard.fetch_add(1u,
+                                             std::memory_order_relaxed);
+                ps2x::asyncvif::sync(*this);
+                uint32_t tagAddr = m_ioRegisters[channelBase + 0x30u];
+                uint32_t asr0 = m_ioRegisters[channelBase + 0x40u];
+                uint32_t asr1 = m_ioRegisters[channelBase + 0x50u];
+                uint32_t asp = (value >> 4) & 0x3u;
+                const bool tie = (value & 0x80u) != 0u;
+                uint32_t lastTagUpper = (value >> 16) & 0xFFFFu;
+                uint32_t lastDst = madr & 0x7FFFFFF0u;
+                std::lock_guard<std::mutex> dlLock(g_vif1DownloadMutex);
+                refillVif1DownloadFifo();
+                for (int tags = 0; tags < (1 << 20); ++tags)
+                {
+                    const uint32_t physTag = tagAddr & 0x7FFFFFF0u;
+                    if (!m_rdram || physTag > PS2_RAM_SIZE - 16u)
+                        break;
+                    uint64_t tag = 0;
+                    std::memcpy(&tag, m_rdram + physTag, 8);
+                    const uint32_t tagQwc =
+                        static_cast<uint32_t>(tag & 0xFFFFu);
+                    const uint32_t id =
+                        static_cast<uint32_t>((tag >> 28) & 0x7u);
+                    const bool irq = ((tag >> 31) & 1u) != 0u;
+                    const uint32_t addr =
+                        static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFFu);
+                    lastTagUpper =
+                        static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
+                    uint32_t dataAddr = 0;
+                    bool endChain = false;
+                    switch (id)
+                    {
+                    case 0: dataAddr = addr; tagAddr += 16u; endChain = true; break;
+                    case 1: dataAddr = tagAddr + 16u; tagAddr = dataAddr + tagQwc * 16u; break;
+                    case 2: dataAddr = tagAddr + 16u; tagAddr = addr; break;
+                    case 3: case 4: dataAddr = addr; tagAddr += 16u; break;
+                    case 5:
+                        dataAddr = tagAddr + 16u;
+                        if (asp == 0u) { asr0 = dataAddr + tagQwc * 16u; asp = 1u; }
+                        else if (asp == 1u) { asr1 = dataAddr + tagQwc * 16u; asp = 2u; }
+                        else endChain = true;
+                        tagAddr = addr;
+                        break;
+                    case 6:
+                        dataAddr = tagAddr + 16u;
+                        if (asp == 2u) { tagAddr = asr1; asp = 1u; }
+                        else if (asp == 1u) { tagAddr = asr0; asp = 0u; }
+                        else endChain = true;
+                        break;
+                    default: dataAddr = tagAddr + 16u; endChain = true; break;
+                    }
+                    const uint32_t bytes = tagQwc * 16u;
+                    const uint32_t dst = dataAddr & 0x7FFFFFF0u;
+                    if (bytes != 0u && dst <= PS2_RAM_SIZE - bytes)
+                    {
+                        uint32_t produced = 0;
+                        while (produced < bytes &&
+                               !g_vif1DownloadFifo.empty())
+                        {
+                            m_rdram[dst + produced++] =
+                                g_vif1DownloadFifo.front();
+                            g_vif1DownloadFifo.pop_front();
+                        }
+                        if (produced < bytes && g_vif1DownloadActive &&
+                            g_localToHostGs)
+                        {
+                            produced += g_localToHostGs->
+                                consumeLocalToHostBytes(
+                                    m_rdram + dst + produced,
+                                    bytes - produced);
+                            if (produced < bytes)
+                                g_vif1DownloadActive = false;
+                        }
+                        if (produced < bytes)
+                        {
+                            g_rt69DlShort.fetch_add(
+                                1u, std::memory_order_relaxed);
+                            std::memset(m_rdram + dst + produced, 0,
+                                        bytes - produced);
+                        }
+                        markModified(dst, bytes);
+                        lastDst = dst + bytes;
+                    }
+                    if ((irq && tie) || endChain)
+                        break;
+                }
+                m_ioRegisters[channelBase + 0x10u] = lastDst & 0x7FFFFFF0u;
+                m_ioRegisters[channelBase + 0x20u] = 0u;
+                m_ioRegisters[channelBase + 0x30u] = tagAddr;
+                m_ioRegisters[channelBase + 0x40u] = asr0;
+                m_ioRegisters[channelBase + 0x50u] = asr1;
+                m_ioRegisters[channelBase + 0x00u] =
+                    ((value & 0x0000FFCFu) | (asp << 4u) |
+                     (lastTagUpper << 16u)) & ~0x100u;
+                g_rt69DlChainDone.fetch_add(1u,
+                                            std::memory_order_relaxed);
+                completeDmacChannel(channelBase, 1u);
+                return true;
+            }
             if (channelBase == 0x10009000u && (value & 0x1u) == 0u && ((value >> 2) & 0x3u) == 0u &&
                 vif1DownloadEnabled())
             {
+                g_rt69DlNormal.fetch_add(1u, std::memory_order_relaxed);
                 ps2x::asyncvif::sync(*this); // the GS must have seen TRXDIR = 1 (see VIF1_STAT.FDR)
                 const uint32_t bytes = (qwc & 0xFFFFu) * 16u;
                 const uint32_t dst = madr & 0x7FFFFFF0u;
@@ -2400,6 +2635,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         std::memset(m_rdram + offset + produced, 0, bytes - produced);
                     markModified(offset, bytes);
                 }
+                if (produced < bytes)
+                    g_rt69DlShort.fetch_add(1u, std::memory_order_relaxed);
                 if (const char *v = std::getenv("PS2X_GS_DOWNLOAD_LOG"); v && *v == '1')
                     std::fprintf(stderr, "[gs-download] VIF1 DMA GS->MEM madr=0x%x qwc=0x%x: %u of %u bytes from the GS\n",
                                  dst, qwc & 0xFFFFu, produced, bytes);
@@ -3296,10 +3533,24 @@ void PS2Memory::processPendingTransfers()
 
     if (hadGif)
     {
-        raiseDStatChannel(2u); // GIF channel
-        queueCompletedDmacCause(2u);
-        m_ioRegisters[GIF_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[GIF_CHANNEL + 0x20] = 0;
+        // rt69 causa PC n.1 na origem: com async, concluir
+        // (D_STAT+STR=0) no enqueue liberava o canal antes do
+        // GS consumir; handler/outro produtor intercalava.
+        // Conclusao adiada ate pipeline ocioso (flush em IO
+        // read/write e no present). PS2X_RT69_DEFER_DMAC=0 volta.
+        if (asyncVif && rt69DeferOn())
+        {
+            ++g_rt69DeferCount[1];
+            g_rt69DeferPending.fetch_or(0x2u, std::memory_order_relaxed);
+            g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
+        }
+        else
+        {
+            raiseDStatChannel(2u); // GIF channel
+            queueCompletedDmacCause(2u);
+            m_ioRegisters[GIF_CHANNEL + 0x00] &= ~0x100u;
+            m_ioRegisters[GIF_CHANNEL + 0x20] = 0;
+        }
     }
     if (hadVif0)
     {
@@ -3310,10 +3561,53 @@ void PS2Memory::processPendingTransfers()
     }
     if (hadVif1)
     {
-        raiseDStatChannel(1u); // VIF1 channel
-        queueCompletedDmacCause(1u);
-        m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
+        if (asyncVif && rt69DeferOn())
+        {
+            ++g_rt69DeferCount[0];
+            g_rt69DeferPending.fetch_or(0x1u, std::memory_order_relaxed);
+            g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
+        }
+        else
+        {
+            raiseDStatChannel(1u); // VIF1 channel
+            queueCompletedDmacCause(1u);
+            m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
+            m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
+        }
+    }
+}
+
+// rt69: emite conclusoes DMA adiadas quando o worker do
+// canal esta ocioso. Chamado em IO read/write (EE) e no
+// present (runtime). Sem fabricar conclusao: so emite a do
+// DMA que o guest iniciou, quando o dado foi consumido.
+void ps2xRt69FlushDeferredDmac(PS2Memory &memory)
+{
+    const uint32_t pending =
+        g_rt69DeferPending.load(std::memory_order_relaxed);
+    if (pending == 0u)
+        return;
+    if ((pending & 0x1u) != 0u &&
+        !ps2x::asyncvif::vu1Busy(memory))
+    {
+        const uint32_t n = g_rt69DeferCount[0];
+        g_rt69DeferCount[0] = 0u;
+        g_rt69DeferPending.fetch_and(~0x1u, std::memory_order_relaxed);
+        for (uint32_t i = 0; i < n; ++i)
+            memory.completeDmacChannel(0x10009000u, 1u);
+        memory.m_ioRegisters[0x10009020u] = 0u;
+        g_rt69DeferFlush.fetch_add(n, std::memory_order_relaxed);
+    }
+    if ((pending & 0x2u) != 0u &&
+        !ps2x::asyncvif::pipelineBusy(memory))
+    {
+        const uint32_t n = g_rt69DeferCount[1];
+        g_rt69DeferCount[1] = 0u;
+        g_rt69DeferPending.fetch_and(~0x2u, std::memory_order_relaxed);
+        for (uint32_t i = 0; i < n; ++i)
+            memory.completeDmacChannel(0x1000A000u, 2u);
+        memory.m_ioRegisters[0x1000A020u] = 0u;
+        g_rt69DeferFlush.fetch_add(n, std::memory_order_relaxed);
     }
 }
 
@@ -3771,6 +4065,7 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    ps2xRt69FlushDeferredDmac(*this); // rt69 conclusao DMA real
     ps2xEeFlushDeferredCycles(); // the exact EE cycle for timer counts (EeScheduler::checkpointDue)
     // PS2X_IO_READ_HIST=1: the 12 most read I/O registers every 2^22 reads (finds guest polling loops).
     static const bool readHist = [] { const char *v = std::getenv("PS2X_IO_READ_HIST"); return v && *v == '1'; }();
@@ -3807,10 +4102,55 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     }
     if (address == kIntcStatAddress)
         return g_intcStat.load(std::memory_order_acquire);
-    if (address == 0x10009000u && ps2x::asyncvif::vu1Busy(*this))
-        return (m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u) | 0x100u;
-    if (address == 0x1000A000u && gifStillRunningOnGs(*this))
-        return (m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u) | 0x100u;
+    // rt69 produtor: leitura de CHCR/TADR dos canais com
+    // estado async (VIF0/VIF1/GIF) nao apaga STR guardado.
+    // A rt68 apagava na leitura generica: apos o give-up do
+    // gifStillRunningOnGs o EE lia STR=0 com worker ocupado
+    // e outro produtor intercalava cadeia sobrescrevendo
+    // TADR (causa PC n.1). Give-up continua existindo, mas
+    // contado (str_gaveup) e sem destruir o estado.
+    if (address == 0x1000A030u || address == 0x10009030u ||
+        address == 0x10008030u)
+    {
+        const uint32_t tadr =
+            m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
+        g_rt69TadrRead.fetch_add(1u, std::memory_order_relaxed);
+        g_rt69TadrLast.store(tadr, std::memory_order_relaxed);
+        g_rt69TadrLastCh.store(address & 0xFFFFFF00u,
+                               std::memory_order_relaxed);
+        g_rt69TadrLastMs.store(rt68NowMs(), std::memory_order_relaxed);
+        return tadr;
+    }
+    if (address == 0x10009000u || address == 0x1000A000u ||
+        address == 0x10008000u)
+    {
+        bool busy = false;
+        bool gaveUp = false;
+        if (address == 0x1000A000u)
+        {
+            (void)gifStillRunningOnGs(*this); // atualiza busy/gaveup
+            busy = g_rt69GifBusy.load(std::memory_order_relaxed);
+            gaveUp = g_rt69GifGaveUp.load(std::memory_order_relaxed);
+        }
+        else if (address == 0x10009000u)
+            busy = ps2x::asyncvif::vu1Busy(*this) ||
+                   !m_pendingVif1Transfers.empty();
+        else
+            busy = !m_pendingVif0Transfers.empty();
+        const uint32_t stored =
+            m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
+        const auto dec = ur::gs::rt69::chcr_read(address, stored,
+                                                 busy, gaveUp);
+        if (dec.kind == 1u)
+            g_rt69StrBusy.fetch_add(1u, std::memory_order_relaxed);
+        else if (dec.kind == 2u)
+            g_rt69StrGaveUp.fetch_add(1u, std::memory_order_relaxed);
+        else
+            g_rt69StrIdle.fetch_add(1u, std::memory_order_relaxed);
+        if (dec.clear_stored_str)
+            m_ioRegisters[address] = stored & ~0x100u;
+        return dec.value;
+    }
     if (isAsyncVifRegister(address))
         ps2x::asyncvif::sync(*this);
     size_t timerIndex = 0u;
@@ -3908,6 +4248,11 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         {
             if ((address & 0xFF) == 0x00)
             {
+                // rt69: canais sem estado async proprio (SIF/
+                // IPU/SPR...) mantem o legado rt68, contado.
+                if ((m_ioRegisters[address] & 0x100u) != 0u)
+                    g_rt69StrLegacyClear.fetch_add(
+                        1u, std::memory_order_relaxed);
                 uint32_t channelStatus = m_ioRegisters[address] & ~0x100u;
                 m_ioRegisters[address] = channelStatus;
                 return channelStatus;
@@ -4091,7 +4436,8 @@ void PS2Memory::clearModifiedFlag(uint32_t address, uint32_t size)
 }
 
 // Called by the GS frontend for every SIGNAL register write (see the SIGNAL stall notes above).
-void ps2xGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask)
+void ps2xGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask,
+                  uint32_t path)
 {
     // rt57 missao2: fila SIGNAL/FINISH com CSR livre = ack
     // perdido; solta a fila antes de enfileirar atras dela
@@ -4100,13 +4446,36 @@ void ps2xGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask)
     std::lock_guard<std::mutex> lock(g_gsSignalMutex);
     if (gsSignalBlocked(gs) || !g_gsSignalQueue.empty())
     {
-        g_gsSignalQueue.push_back({id, mask, false});
+        g_gsSignalQueue.push_back({id, mask, false, path});
+        g_rt69SigQueue.fetch_add(1u, std::memory_order_relaxed);
+        if (id == 1u) g_rt69SigQueueId1.fetch_add(1u, std::memory_order_relaxed);
+        else if (id == 2u) g_rt69SigQueueId2.fetch_add(1u, std::memory_order_relaxed);
+        else g_rt69SigQueueOther.fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t depth = static_cast<uint32_t>(g_gsSignalQueue.size());
+        uint32_t prevMax = g_rt69SigQueueMax.load(std::memory_order_relaxed);
+        while (depth > prevMax &&
+               !g_rt69SigQueueMax.compare_exchange_weak(
+                   prevMax, depth, std::memory_order_relaxed))
+        {
+        }
         rt68LatchSig(1u, id, mask, true, gs.csr.load());
         if (gsSignalTraceAll())
             std::fprintf(stderr, "[gs-sig2] queue id=%x mask=%x depth=%zu\n", id, mask, g_gsSignalQueue.size());
         return;
     }
-    applyGsSignal(gs, id, mask);
+    applyGsSignal(gs, id, mask, path);
+}
+
+// rt69: LABEL (LBLID, metade alta) contado p/ separar de
+// SIGNAL no hang-diag; sem tocar o valor.
+void ps2xRt69LabelWrite(GSRegisters &gs, uint32_t id, uint32_t mask)
+{
+    std::lock_guard<std::mutex> lock(g_gsSignalMutex);
+    uint32_t hi = static_cast<uint32_t>(gs.siglblid >> 32);
+    hi = (hi & ~mask) | (id & mask);
+    gs.siglblid = (static_cast<uint64_t>(hi) << 32) |
+                  (gs.siglblid & 0xFFFFFFFFull);
+    g_rt69LabelWrite.fetch_add(1u, std::memory_order_relaxed);
 }
 
 // Called by the GS frontend for FINISH: delivered after any SIGNALs still queued ahead of it, and after a SIGNAL that
@@ -4287,7 +4656,8 @@ void ps2xGsHangDiag(char *out, size_t outSize)
                   "rt68lastsig(kind=%u id=0x%x mask=0x%x queued=%u csr_before=0x%llx age_ms=%llu) "
                   "rt68lastack(value=0x%x csr_before=0x%llx csr_after=0x%llx count=%llu age_ms=%llu) "
                   "rt68lastgif(path=%u src=0x%x size=%u tag=0x%x_%x age_ms=%llu) "
-                  "rt68quit2(eop=%u flg=%u nloop=%u cont=%u handler_in=%llu handler_out=%llu imr_last=0x%x imr_writes=%llu imr_age_ms=%llu chcr=0x%x chcr_writes=%llu chcr_age_ms=%llu ack_bits=0x%x)",
+                  "rt68quit2(eop=%u flg=%u nloop=%u cont=%u handler_in=%llu handler_out=%llu imr_last=0x%x imr_writes=%llu imr_age_ms=%llu chcr=0x%x chcr_writes=%llu chcr_age_ms=%llu ack_bits=0x%x) "
+                  "rt69prod(sig_apply=%llu sig_id=%u sig_mask=0x%x sig_path=%u sig_before=0x%x sig_after=0x%x sig_queue=%llu q_id1=%llu q_id2=%llu q_other=%llu q_max=%u ee_read=%llu ee_last_read=0x%x ee_write=%llu ee_w_before=0x%x ee_w_after=0x%x ee_w_busy=%u clobber=%llu clobber_mask=0x%x label=%llu str_busy=%llu str_idle=%llu str_gaveup=%llu str_legacy_clear=%llu tadr_read=%llu tadr_last=0x%x tadr_ch=0x%x tadr_age_ms=%llu dl_normal=%llu dl_chain_guard=%llu dl_chain_done=%llu dl_short=%llu merge=%llu defer_set=%llu defer_flush=%llu defer_pending=%u fdr_set=%llu fdr_clear=%llu fdr_dropped=%llu)",
                   g_gsHandlerBusy.load(std::memory_order_acquire) ? 1 : 0, depth, frontId, frontMask, frontFinish,
                   g_gsSignalSerial.load(std::memory_order_acquire),
                   g_gsFinishSerial.load(std::memory_order_acquire),
@@ -4339,7 +4709,46 @@ void ps2xGsHangDiag(char *out, size_t outSize)
                   static_cast<unsigned long long>(ageMs(
                       g_rt68ChcrMs.load(std::memory_order_relaxed))),
                   g_rt68LastAckValue.load(std::memory_order_relaxed) &
-                      0x1Fu);
+                      0x1Fu,
+                  static_cast<unsigned long long>(g_rt69SigApply.load(std::memory_order_relaxed)),
+                  g_rt69SigLastId.load(std::memory_order_relaxed),
+                  g_rt69SigLastMask.load(std::memory_order_relaxed),
+                  g_rt69SigLastPath.load(std::memory_order_relaxed),
+                  g_rt69SigBefore.load(std::memory_order_relaxed),
+                  g_rt69SigAfter.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_rt69SigQueue.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69SigQueueId1.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69SigQueueId2.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69SigQueueOther.load(std::memory_order_relaxed)),
+                  g_rt69SigQueueMax.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_rt69EeSigRead.load(std::memory_order_relaxed)),
+                  g_rt69EeSigLastRead.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_rt69EeSigWrite.load(std::memory_order_relaxed)),
+                  g_rt69EeSigWriteBefore.load(std::memory_order_relaxed),
+                  g_rt69EeSigWriteAfter.load(std::memory_order_relaxed),
+                  g_rt69EeSigWriteBusy.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_rt69EeSigClobber.load(std::memory_order_relaxed)),
+                  g_rt69EeSigClobberMask.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_rt69LabelWrite.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69StrBusy.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69StrIdle.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69StrGaveUp.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69StrLegacyClear.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69TadrRead.load(std::memory_order_relaxed)),
+                  g_rt69TadrLast.load(std::memory_order_relaxed),
+                  g_rt69TadrLastCh.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(ageMs(g_rt69TadrLastMs.load(std::memory_order_relaxed))),
+                  static_cast<unsigned long long>(g_rt69DlNormal.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69DlChainGuard.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69DlChainDone.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69DlShort.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69EeSigMerge.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69DeferSet.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69DeferFlush.load(std::memory_order_relaxed)),
+                  g_rt69DeferPending.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(g_rt69FdrSet.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69FdrClear.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt69FdrDroppedBytes.load(std::memory_order_relaxed)));
 }
 
 // rt68 quit1: push externo (runtime ABA/wake com pc/gs6a/sem)

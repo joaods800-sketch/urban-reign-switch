@@ -18,6 +18,7 @@
 #include "ps2_ipu_native.h"
 
 #include "native_mpeg2/mpeg2_decoder.h"
+#include "ur_novo/present/cutscene_ring.hpp"  // rt69 frente C
 
 #include <condition_variable>
 #include <chrono>
@@ -97,6 +98,106 @@ bool shadow_enabled() {
             g_shadow = false;  /* kill-switch vence opt-in */
     }
     return g_shadow && !g_shadow_killed;
+}
+
+/* --- rt69 frente C: cutscene ring + CSC shader + present direto ---
+ * rt69 tudo-combinada: caminho ATIVO por default, sem flag manual
+ * (Joao: implementar tudo): decode full-frame + ring em shadow e
+ * present do ring SO apos o gate provar 90 frames integros
+ * (serr=0/dims/hash/indice); antes disso e em qualquer falha o
+ * guest apresenta (L2, fallback livre). Arquivo ao lado do NRO:
+ * moviedirect.shadow = shadow-only (nunca serve);
+ * moviedirect.serve = explicito (idem default). Kill-switch
+ * moviedirect.off / movienative.off vence tudo. Env
+ * URBAN_MOVIE_DIRECT=shadow|serve|0 (teste host). */
+bool g_movie_known = false;
+ur::present::CutsceneGate g_movie_gate;
+std::mutex g_movie_mu;
+ur::present::CutsceneRing g_movie_ring;
+ur::present::CutsceneAudioClock g_movie_clock;
+std::vector<uint8_t> g_movie_planes[ur::present::kCutsceneRingSlots];
+uint64_t g_movie_frame_index = 0;
+uint64_t g_movie_last_serr = 0;
+uint64_t g_movie_present_seq = 0;
+uint64_t g_movie_last_push_mono_us = 0;
+uint64_t g_movie_present_fails = 0;
+bool g_movie_anchored = false;
+bool g_movie_clock_audio = false;
+
+uint64_t movie_now_us() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+void movie_flags_init() {
+    if (g_movie_known) return;
+    g_movie_known = true;
+    const char *env = getenv("URBAN_MOVIE_DIRECT");
+    if (env && strcmp(env, "shadow") == 0) g_movie_gate.shadow_flag = true;
+    if (env && strcmp(env, "serve") == 0) g_movie_gate.serve_flag = true;
+    if (file_exists("moviedirect.shadow")) g_movie_gate.shadow_flag = true;
+    if (file_exists("moviedirect.serve")) g_movie_gate.serve_flag = true;
+    if (env && strcmp(env, "0") == 0) g_movie_gate.kill = true;
+    if (file_exists("moviedirect.off") || file_exists("movienative.off"))
+        g_movie_gate.kill = true;  /* kill-switch vence tudo */
+    /* Default ativo gated: so shadow explicito (sem serve) segura
+     * o serve; sem nenhuma flag, auto serve apos gate provado. */
+    if (!g_movie_gate.shadow_flag || g_movie_gate.serve_flag)
+        g_movie_gate.auto_default = true;
+}
+bool movie_shadow_on() {
+    movie_flags_init();
+    return g_movie_gate.shadow_on();
+}
+/* Worker: frame full decodificado -> gate + ring. Retorna false se
+ * o ring nao aceitou agora (Full/janela): o worker segura o frame
+ * (backpressure de decode) e tenta de novo -- nunca dropa em
+ * silencio, senao o indice pula e o gate latcha. */
+bool movie_on_frame(const gt3r::video::Frame &f, double fps,
+                    uint64_t serr_total) {
+    std::lock_guard<std::mutex> lk(g_movie_mu);
+    if (fps > 1.0) g_movie_ring.set_frame_rate(fps);
+    const uint64_t serr_delta = serr_total - g_movie_last_serr;
+    const int64_t pts = (int64_t)g_movie_frame_index *
+                        g_movie_ring.frame_dur_us;
+    const uint64_t hash = ur::present::cutscene_frame_hash(
+        f.y.data(), f.u.data(), f.v.data(), (uint32_t)f.width,
+        (uint32_t)f.height);
+    const uint64_t mono = movie_now_us();
+    if (!g_movie_anchored) {
+        g_movie_clock.anchor(pts, mono);
+        g_movie_anchored = true;
+    }
+    const int64_t media = g_movie_clock.media_us(mono);
+    int slot = -1;
+    auto pr = g_movie_ring.push(g_movie_ring.gen, g_movie_frame_index, pts,
+                                (uint32_t)f.width, (uint32_t)f.height, hash,
+                                media, &slot);
+    if (pr == ur::present::CutscenePush::Full ||
+        pr == ur::present::CutscenePush::TooFarAhead)
+        return false;  /* segura e retenta (gate ainda nao observou) */
+    g_movie_last_serr = serr_total;
+    g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
+                               (uint32_t)f.height, hash, serr_delta);
+    if (pr == ur::present::CutscenePush::Ok && slot >= 0) {
+        auto &dst = g_movie_planes[slot];
+        dst.clear();
+        dst.insert(dst.end(), f.y.begin(), f.y.end());
+        dst.insert(dst.end(), f.u.begin(), f.u.end());
+        dst.insert(dst.end(), f.v.begin(), f.v.end());
+        g_movie_last_push_mono_us = mono;
+    }
+    ++g_movie_frame_index;
+    return true;
+}
+void movie_reset_locked() {
+    g_movie_ring.bump_generation();
+    g_movie_gate.new_movie();
+    g_movie_clock.reset();
+    g_movie_frame_index = 0;
+    g_movie_last_serr = 0;
+    g_movie_anchored = false;
+    g_movie_present_fails = 0;
 }
 
 /* --- engine state -------------------------------------------------------- */
@@ -250,7 +351,10 @@ void worker_main() {
 #endif
     Mpeg2Decoder dec;
     dec.set_mb_record_fn(on_mb_record, nullptr);
-    dec.set_records_only(true); /* v15 M2: IDCT records only, no MC/frames */
+    /* rt69: full-frame (MC+saida) SO com moviedirect shadow/serve;
+     * sem flag, records-only identico ao caminho atual. Records MB
+     * sao emitidos nos dois modos (rec_emit incondicional). */
+    dec.set_records_only(!movie_shadow_on());
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_dec = &dec;
@@ -312,10 +416,22 @@ void worker_main() {
                 g_dec_blocks = dec.stats().coded_mbs_blocks;
                 g_dec_slice_err = dec.stats().slice_errors;
             }
-            /* Drain decoded frames (the engine only needs the MB records;
-             * never letting the decoder's output queue grow). */
+            /* Drain decoded frames. Sem moviedirect: descarta (so
+             * records importam). Com shadow/serve: frame vai p/ o
+             * ring; ring cheio/janela = segura o frame e retenta
+             * com espera curta (backpressure, nunca drop silencioso
+             * nem espera sem teto: stop/reset interrompe). */
             gt3r::video::Frame f;
             while (dec.pop(f)) {
+                if (!movie_shadow_on()) continue;
+                while (!movie_on_frame(f, dec.sequence().frame_rate,
+                                       dec.stats().slice_errors)) {
+                    std::unique_lock<std::mutex> lk(g_mu);
+                    if (g_cv_in.wait_for(lk, std::chrono::milliseconds(2),
+                                         [] { return g_stop; }))
+                        break;
+                }
+                if (g_stop) break;
             }
         }
     }
@@ -412,11 +528,13 @@ extern "C" void ps2_ipu_native_set_quant(int nonintra, const uint8_t *matrix_ras
 extern "C" void ps2_ipu_native_feed_bits(const uint8_t *base, uint64_t from_bit, uint64_t to_bit) {
     uint64_t b = from_bit;
     if (to_bit <= b) return;
-    if (!ps2_ipu_native_enabled() && !shadow_enabled()) return;
+    if (!ps2_ipu_native_enabled() && !shadow_enabled() &&
+        !movie_shadow_on())
+        return;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0) &&
-            !shadow_enabled())
+            !shadow_enabled() && !movie_shadow_on())
             return;
         /* rt68 cap fila shadow: estouro desliga shadow contado,
          * nunca bloqueia o guest nem cresce sem teto. */
@@ -447,6 +565,10 @@ extern "C" uint64_t ps2_ipu_native_tap_bits(void) {
 
 extern "C" void ps2_ipu_native_reset(void) {
     stop_worker();
+    {
+        std::lock_guard<std::mutex> lk(g_movie_mu);
+        movie_reset_locked();  /* rt69: geracao nova, gate rearma shadow */
+    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_input.clear();
@@ -545,6 +667,42 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
                 g_worker_core_rc, g_worker_prio_rc);
             if (w3 > 0) w += w3;
         }
+    }
+    if (w > 0 && (size_t)w < n) {
+        /* rt69 frente C: census do filme direto. Contadores fecham:
+         * pushed = presented+drop_old+drop_late+drop_gen+occ. */
+        std::lock_guard<std::mutex> mlk(g_movie_mu);
+        const auto &c = g_movie_ring.cnt;
+        int w4 = std::snprintf(
+            buf + w, n - (size_t)w,
+            " MOVIE-DIRECT shadow=%d serve_flag=%d auto=%d serve=%d proven=%d "
+            "streak=%u gen=%u occ=%u/%u pushed=%llu pres=%llu rep=%llu "
+            "starved=%llu drop_old=%llu drop_late=%llu drop_gen=%llu "
+            "push_full=%llu push_ahead=%llu late_ms=%lld/%lld clock=%s "
+            "drift_stale=%llu fallback=%llu reason=%s closes=%d",
+            g_movie_gate.shadow_on() ? 1 : 0,
+            g_movie_gate.serve_flag ? 1 : 0,
+            g_movie_gate.auto_default ? 1 : 0,
+            g_movie_gate.serve_on() ? 1 : 0, g_movie_gate.proven ? 1 : 0,
+            g_movie_gate.clean_streak, g_movie_ring.gen,
+            g_movie_ring.occupancy(), ur::present::kCutsceneRingSlots,
+            (unsigned long long)c.pushed,
+            (unsigned long long)c.presented,
+            (unsigned long long)c.repeats,
+            (unsigned long long)c.starved,
+            (unsigned long long)c.drop_due_old,
+            (unsigned long long)c.drop_late,
+            (unsigned long long)c.drop_gen,
+            (unsigned long long)c.push_full,
+            (unsigned long long)c.push_ahead,
+            (long long)(c.last_late_us / 1000),
+            (long long)(c.max_late_us / 1000),
+            g_movie_clock_audio ? "audio" : "mono",
+            (unsigned long long)g_movie_clock.stale_fallbacks,
+            (unsigned long long)g_movie_gate.fallbacks,
+            ur::present::cutscene_fallback_name(g_movie_gate.latched),
+            c.closes(g_movie_ring.ready_occupancy()) ? 1 : 0);
+        if (w4 > 0) w += w4;
     }
     if (g_mm.kind && w > 0 && (size_t)w < n) {
         std::snprintf(buf + w, n - (size_t)w,
@@ -734,4 +892,63 @@ extern "C" uint64_t ps2_ipu_native_pictures(void) {
      * reset zera g_dec_pictures e o delta do census
      * (cur-base, u64) underflowava p/ drop astronomico. */
     return g_cum_pics;
+}
+
+/* --- rt69 frente C: API do present (ps2_switch_present.cpp) --- */
+/* 1 = frame do ring p/ apresentar agora (planos validos ate o
+ * present_done); 0 = nao servindo/starved (guest apresenta). */
+extern "C" int ps2_movie_direct_poll(const uint8_t **y, const uint8_t **u,
+                                     const uint8_t **v, uint32_t *w,
+                                     uint32_t *h, int *is_new) {
+    movie_flags_init();
+    std::lock_guard<std::mutex> lk(g_movie_mu);
+    if (!g_movie_gate.serve_on() || !g_movie_anchored) return 0;
+    const uint64_t mono = movie_now_us();
+    /* Guest saiu do filme/skip: 2 s sem frame novo e ring vazio =
+     * fallback nomeado; proximo filme rearma shadow via reset. */
+    if (g_movie_ring.occupancy() == 0 &&
+        mono - g_movie_last_push_mono_us > 2000000ull) {
+        g_movie_gate.latch(ur::present::CutsceneFallback::GuestLeftMovie);
+        return 0;
+    }
+    bool from_audio = false;
+    const int64_t media = g_movie_clock.media_us(mono, &from_audio);
+    g_movie_clock_audio = from_audio;
+    int slot = -1;
+    auto pol = g_movie_ring.poll(media, g_movie_present_seq, &slot);
+    if (pol == ur::present::CutscenePoll::Starved || slot < 0) return 0;
+    const auto &s = g_movie_ring.slots[slot];
+    const auto &planes = g_movie_planes[slot];
+    const size_t ysz = size_t(s.w) * s.h;
+    const size_t csz = size_t((s.w + 1) / 2) * ((s.h + 1) / 2);
+    if (planes.size() < ysz + 2 * csz) return 0;
+    *y = planes.data();
+    *u = planes.data() + ysz;
+    *v = planes.data() + ysz + csz;
+    *w = s.w;
+    *h = s.h;
+    *is_new = pol == ur::present::CutscenePoll::PresentNew ? 1 : 0;
+    return 1;
+}
+extern "C" void ps2_movie_direct_present_done(int ok) {
+    std::lock_guard<std::mutex> lk(g_movie_mu);
+    /* Planos CPU ja copiados p/ staging no present: slot libera p/
+     * reuso (staging GPU protegido pelo fence do filme no present). */
+    g_movie_ring.fence_ack(g_movie_present_seq);
+    ++g_movie_present_seq;
+    if (ok) {
+        g_movie_present_fails = 0;
+    } else if (++g_movie_present_fails >= 3) {
+        /* 3 falhas seguidas de present = fallback latched nomeado;
+         * guest segue apresentando (L2), sem travar. */
+        g_movie_gate.latch(ur::present::CutsceneFallback::FenceTimeout);
+    }
+}
+/* Relogio de audio mestre: produtor = saida de audio (amostras
+ * efetivamente tocadas). Hoje o audio e stub sem produtor, entao o
+ * census diz clock=mono ate a saida real chamar isto. */
+extern "C" void ps2_movie_direct_note_audio_samples(uint64_t played,
+                                                    uint32_t rate_hz) {
+    std::lock_guard<std::mutex> lk(g_movie_mu);
+    g_movie_clock.note_samples(played, rate_hz, movie_now_us());
 }

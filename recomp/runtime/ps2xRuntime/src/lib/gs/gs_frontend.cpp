@@ -118,7 +118,8 @@ namespace
 }
 
 // Defined in ps2_memory.cpp: SIGNAL delivery with stall (queue) semantics.
-void ps2xGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask);
+void ps2xGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask, uint32_t path); // rt69 path
+void ps2xRt69LabelWrite(GSRegisters &gs, uint32_t id, uint32_t mask); // rt69
 bool ps2xGsSignalBlocked(const GSRegisters &gs);
 void ps2xGsFinish(GSRegisters &gs);
 
@@ -1978,7 +1979,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             m_backend->Sync(GSSyncReason::Finish);
         }
         if (m_privRegs)
-            ps2xGsSignal(*m_privRegs, static_cast<uint32_t>(value & 0xFFFFFFFF), static_cast<uint32_t>(value >> 32));
+            ps2xGsSignal(*m_privRegs, static_cast<uint32_t>(value & 0xFFFFFFFF), static_cast<uint32_t>(value >> 32),
+                         static_cast<uint32_t>(g_gsTracePath)); // rt69 caminho PATH2/PATH3
         break;
     }
     case GS_REG_FINISH:
@@ -2008,9 +2010,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         {
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
             uint32_t mask = static_cast<uint32_t>(value >> 32);
-            uint32_t hi = static_cast<uint32_t>(m_privRegs->siglblid >> 32);
-            hi = (hi & ~mask) | (id & mask);
-            m_privRegs->siglblid = (static_cast<uint64_t>(hi) << 32) | (m_privRegs->siglblid & 0xFFFFFFFF);
+            ps2xRt69LabelWrite(*m_privRegs, id, mask); // rt69 locked
         }
         break;
     }

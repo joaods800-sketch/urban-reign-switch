@@ -1131,7 +1131,7 @@ void GSThreadedBackend::WatchdogLoop()
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info,
-                      "GS-RT68 id=rt68-tudo-combinada watchdog=passive_atomic stage=off queue_trylock=off");
+                      "GS-RT69 id=rt69-tudo-combinada watchdog=passive_atomic stage=off queue_trylock=off");
 #endif
     auto lastTick = Clock::now();
     uint64_t lastCompleted = 0, lastProducerSeq = 0;

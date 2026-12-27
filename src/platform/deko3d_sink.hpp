@@ -366,6 +366,12 @@ struct Deko3dSinkStats {
   uint64_t rt29_hot_blocked = 0;
   uint64_t rt29_hud_drop_class[3] = {};
   uint64_t rt29_hud_coalesced = 0;
+  // rt69 Frente A autoridade unica: HUD refresh sobre held
+  // bloqueado (por ausencia), full materialize teto por motivo
+  // (cpuprim/xfer/materialize/flagoff sem touch), held repeat.
+  uint64_t rt69_hud_refresh_blocked = 0;
+  uint64_t rt69_full_mat_ceiling[4] = {};
+  uint64_t rt69_held_presents = 0;
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };

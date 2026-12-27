@@ -3667,9 +3667,14 @@ inline constexpr bool gpu_snapshot_show_held(
 // sumir/menor = divergencia RT x VRAM/materialize participava;
 // igual = desenho/materialize absolvido, foco volta selecao/
 // blit/held. Pacing pior esperado (readback/merge), nao e fps.
+// rt69 Frente A autoridade unica: materialize antes do direct
+// ELIMINADO. Era readback+merge por present p/ sincronizar
+// RT->VRAM (autoridade dupla); present le o RT residente, VRAM
+// CPU e sombra. Quem precisa da VRAM pede Materialize explicito
+// (teto contado rt69_full_mat_*), nunca o present.
 inline constexpr bool gpu_rt37_materialize_before_direct(
-    GpuDirectPresentMode mode) {
-  return mode != GpuDirectPresentMode::Held;
+    GpuDirectPresentMode) {
+  return false;
 }
 // rt38 pisca (mortos guillotine rt34, held-view rt36,
 // materialize rt37 pisca voltou gate OK; rt33 GPU off sumiu,

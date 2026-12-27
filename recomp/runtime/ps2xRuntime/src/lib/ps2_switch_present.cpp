@@ -21,6 +21,16 @@
 
 #include "runtime/latency_hist.h" // v20 frente D: press->present + ritmo
 #include "ur_novo/present/present_ring.hpp" // passo1: anel upload 3 frames
+#include "ur_novo/present/cutscene_ring.hpp" // rt69 frente C: ring filme
+#include "ur_novo/platform/cutscene_shaders.hpp" // rt69: CSC YUV shader (uam)
+
+// rt69 frente C: o modulo do filme (ps2_ipu_native.cpp) dona do
+// ring/gate/relogio; o present so pergunta se ha frame p/ servir e
+// desenha. 0 = nao servindo/starved: caminho guest intacto (L2).
+extern "C" int ps2_movie_direct_poll(const uint8_t **y, const uint8_t **u,
+                                     const uint8_t **v, uint32_t *w,
+                                     uint32_t *h, int *is_new);
+extern "C" void ps2_movie_direct_present_done(int ok);
 #include "ur_novo/gs/gpu_sink_plan.hpp" // rt24 acquire gate puro
 #include "urban/log.h" // v7: diagnostics go through urban::log::write (the one
                         // persistent FILE* that reaches urban.log).
@@ -109,7 +119,7 @@ namespace ps2_switch_present
                 g_presentedFpsLogUs = nowUs;
                 char buf[224];
                 std::snprintf(buf, sizeof(buf),
-                              "GS-RT68 id=rt68-tudo-combinada presented_fps=%u "
+                              "GS-RT69 id=rt69-tudo-combinada presented_fps=%u "
                               "unique_fps=%u presented_total=%llu "
                               "unique_total=%llu repeat_total=%llu window_ms=500",
                               g_presentedFpsMeter.fps,
@@ -481,6 +491,20 @@ namespace ps2_switch_present
         uint32_t g_ringStageStride = 0;
         DkMemBlock g_ringTexMemBlock = nullptr;
         DkImage g_ringTexImages[3];
+        // rt69 frente C: recursos do present do filme (init preguicoso
+        // em initMoviePresent, destruidos em shutdownDeko3d).
+        DkMemBlock g_movieStageMem = nullptr;
+        void *g_movieStageCpu = nullptr;
+        DkMemBlock g_movieImgMem = nullptr;
+        DkImage g_movieImages[3];  // Y, U, V (R8)
+        DkMemBlock g_movieDescMem = nullptr;
+        DkMemBlock g_movieCodeMem = nullptr;
+        DkShader g_movieVsh{}, g_movieFsh{};
+        bool g_movieReady = false;
+        bool g_movieInitFailed = false;
+        DkFence g_movieFence{};
+        bool g_movieFenceUsed = false;
+        uint64_t g_moviePresents = 0;
         DkMemBlock g_cmdMemBlock = nullptr; // cmdbuf ring (3 x 16KB)
         DkCmdBuf g_cmdbuf = nullptr;
         uint32_t g_cmdSlot = 0u;
@@ -991,7 +1015,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT68 id=rt68-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT69 id=rt69-tudo-combinada barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1173,6 +1197,13 @@ namespace ps2_switch_present
                 g_hashCpu = nullptr;
                 g_hashCopyPending = false;
             }
+            // rt69 frente C: recursos do present do filme.
+            if (g_movieStageMem) { dkMemBlockDestroy(g_movieStageMem); g_movieStageMem = nullptr; g_movieStageCpu = nullptr; }
+            if (g_movieImgMem) { dkMemBlockDestroy(g_movieImgMem); g_movieImgMem = nullptr; }
+            if (g_movieDescMem) { dkMemBlockDestroy(g_movieDescMem); g_movieDescMem = nullptr; }
+            if (g_movieCodeMem) { dkMemBlockDestroy(g_movieCodeMem); g_movieCodeMem = nullptr; }
+            g_movieReady = false;
+            g_movieFenceUsed = false;
             if (g_device)
             {
                 dkDeviceDestroy(g_device);
@@ -1521,6 +1552,265 @@ namespace ps2_switch_present
             }
             return true;
         }
+
+        // ---------------- rt69 frente C: present do filme ----------------
+        // Ring 3 frames + CSC no shader + present direto, nivel L2:
+        // guest segue BDEC/CSC (estado integro, fallback livre); so
+        // o present do filme sai do ring. Recursos proprios criados
+        // preguiçosamente no 1o frame servido (gate shadow provado +
+        // default gated rt69, ver ps2_ipu_native.cpp); sem isso
+        // este bloco nunca roda e o caminho atual fica intacto.
+        // Staging unico protegido pelo fence do ultimo present do
+        // filme (espera curta com timeout; estourou = fallback
+        // nomeado no modulo do filme, guest apresenta).
+        bool initMoviePresent()
+        {
+            if (g_movieReady)
+                return true;
+            if (g_movieInitFailed || !g_dekoReady)
+                return false;
+            auto fail = [](const char *what) {
+                g_movieInitFailed = true;
+                urban::log::write(urban::log::Category::Gs,
+                                  urban::log::Level::Error,
+                                  std::string("MOVIE-DIRECT init FAILED ") +
+                                      what + ": fallback guest");
+                return false;
+            };
+            const uint32_t yw = ur::present::kCutsceneMaxWidth;
+            const uint32_t yh = ur::present::kCutsceneMaxHeight;
+            const uint32_t cw = yw / 2, ch = yh / 2;
+            DkMemBlockMaker memMaker;
+            dkMemBlockMakerDefaults(&memMaker, g_device,
+                                    yw * yh + 2u * cw * ch);
+            memMaker.flags = DkMemBlockFlags_CpuUncached |
+                             DkMemBlockFlags_GpuCached;
+            g_movieStageMem = dkMemBlockCreate(&memMaker);
+            if (!g_movieStageMem)
+                return fail("staging");
+            g_movieStageCpu = dkMemBlockGetCpuAddr(g_movieStageMem);
+            if (!g_movieStageCpu)
+                return fail("staging cpu addr");
+            // 3 imagens R8 num memblock so, offsets alinhados.
+            uint32_t offsets[3] = {};
+            uint32_t total = 0;
+            DkImageLayout layouts[3];
+            const uint32_t dims[3][2] = {{yw, yh}, {cw, ch}, {cw, ch}};
+            for (int i = 0; i < 3; ++i)
+            {
+                DkImageLayoutMaker lm;
+                dkImageLayoutMakerDefaults(&lm, g_device);
+                lm.flags = DkImageFlags_Usage2DEngine;
+                lm.format = DkImageFormat_R8_Unorm;
+                lm.dimensions[0] = dims[i][0];
+                lm.dimensions[1] = dims[i][1];
+                dkImageLayoutInitialize(&layouts[i], &lm);
+                const uint32_t align = dkImageLayoutGetAlignment(&layouts[i]);
+                total = (total + align - 1u) & ~(align - 1u);
+                offsets[i] = total;
+                total += dkImageLayoutGetSize(&layouts[i]);
+            }
+            dkMemBlockMakerDefaults(&memMaker, g_device, total);
+            memMaker.flags = DkMemBlockFlags_GpuCached |
+                             DkMemBlockFlags_Image;
+            g_movieImgMem = dkMemBlockCreate(&memMaker);
+            if (!g_movieImgMem)
+                return fail("images");
+            for (int i = 0; i < 3; ++i)
+                dkImageInitialize(&g_movieImages[i], &layouts[i],
+                                  g_movieImgMem, offsets[i]);
+            dkMemBlockMakerDefaults(&memMaker, g_device, 0x1000);
+            memMaker.flags = DkMemBlockFlags_CpuUncached |
+                             DkMemBlockFlags_GpuCached;
+            g_movieDescMem = dkMemBlockCreate(&memMaker);
+            if (!g_movieDescMem)
+                return fail("descriptors");
+            uint8_t *desc =
+                static_cast<uint8_t *>(dkMemBlockGetCpuAddr(g_movieDescMem));
+            std::memset(desc, 0, 0x1000);
+            for (int i = 0; i < 3; ++i)
+            {
+                DkImageView view;
+                dkImageViewDefaults(&view, &g_movieImages[i]);
+                dkImageDescriptorInitialize(
+                    reinterpret_cast<DkImageDescriptor *>(
+                        desc + i * sizeof(DkImageDescriptor)),
+                    &view, false, false);
+            }
+            DkSampler sampler;
+            dkSamplerDefaults(&sampler);
+            sampler.minFilter = DkFilter_Linear;
+            sampler.magFilter = DkFilter_Linear;
+            sampler.wrapMode[0] = DkWrapMode_ClampToEdge;
+            sampler.wrapMode[1] = DkWrapMode_ClampToEdge;
+            sampler.wrapMode[2] = DkWrapMode_ClampToEdge;
+            dkSamplerDescriptorInitialize(
+                reinterpret_cast<DkSamplerDescriptor *>(desc + 0x100),
+                &sampler);
+            dkMemBlockMakerDefaults(&memMaker, g_device, 64u * 1024u);
+            memMaker.flags = DkMemBlockFlags_CpuUncached |
+                             DkMemBlockFlags_GpuCached |
+                             DkMemBlockFlags_Code;
+            g_movieCodeMem = dkMemBlockCreate(&memMaker);
+            if (!g_movieCodeMem)
+                return fail("code mem");
+            uint8_t *code =
+                static_cast<uint8_t *>(dkMemBlockGetCpuAddr(g_movieCodeMem));
+            using namespace ur::platform::cutscene_shaders;
+            std::memcpy(code, k_cutscene_yuv_vsh, k_cutscene_yuv_vsh_size);
+            const uint32_t fshOff =
+                (k_cutscene_yuv_vsh_size + DK_SHADER_CODE_ALIGNMENT - 1u) &
+                ~(DK_SHADER_CODE_ALIGNMENT - 1u);
+            std::memcpy(code + fshOff, k_cutscene_yuv_fsh,
+                        k_cutscene_yuv_fsh_size);
+            DkShaderMaker sm;
+            dkShaderMakerDefaults(&sm, g_movieCodeMem, 0);
+            dkShaderInitialize(&g_movieVsh, &sm);
+            dkShaderMakerDefaults(&sm, g_movieCodeMem, fshOff);
+            dkShaderInitialize(&g_movieFsh, &sm);
+            if (!dkShaderIsValid(&g_movieVsh) ||
+                !dkShaderIsValid(&g_movieFsh))
+                return fail("shader invalid");
+            g_movieReady = true;
+            urban::log::write(urban::log::Category::Gs,
+                              urban::log::Level::Info,
+                              "MOVIE-DIRECT present ready: ring3 CSC shader "
+                              "R8x3 aspect-fit (L2, fallback guest livre)");
+            return true;
+        }
+
+        // Desenha um frame YUV420 do ring no swapchain. Chamado sob
+        // g_presentMutex. False = fallback (guest apresenta este
+        // vsync; modulo do filme latcha se for falha dura).
+        bool presentMovieYuvInner(const uint8_t *y, const uint8_t *u,
+                                  const uint8_t *v, uint32_t w, uint32_t h,
+                                  bool isNew)
+        {
+            if (!g_dekoReady || g_queueDead.load() || !y || !u || !v ||
+                !w || !h || w > ur::present::kCutsceneMaxWidth ||
+                h > ur::present::kCutsceneMaxHeight)
+                return false;
+            if (!initMoviePresent())
+                return false;
+            // Staging unico: espera o fence do ultimo present do
+            // filme (curto, com timeout; nunca WaitIdle).
+            if (g_movieFenceUsed &&
+                dkFenceWait(&g_movieFence, kPresentFenceTimeoutShortNs) !=
+                    DkResult_Success)
+            {
+                urban::log::write(urban::log::Category::Gs,
+                                  urban::log::Level::Error,
+                                  "MOVIE-DIRECT fence timeout: fallback guest");
+                return false;
+            }
+            g_presentStage.store(2, std::memory_order_relaxed);
+            const int slot = acquireImageTimeout("acquire timeout rt69 movie");
+            g_presentStage.store(3, std::memory_order_relaxed);
+            if (slot < 0)
+                return false;
+            if (dkQueueIsInErrorState(g_queue))
+            {
+                markQueueDead("queue error state (movie present)");
+                return false;
+            }
+            const uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
+            uint8_t *stage = static_cast<uint8_t *>(g_movieStageCpu);
+            std::memcpy(stage, y, size_t(w) * h);
+            std::memcpy(stage + size_t(w) * h, u, size_t(cw) * ch);
+            std::memcpy(stage + size_t(w) * h + size_t(cw) * ch, v,
+                        size_t(cw) * ch);
+            const DkGpuAddr stageGpu = dkMemBlockGetGpuAddr(g_movieStageMem);
+
+            g_cmdSlot = (g_cmdSlot + 1u) % kCmdSlots;
+            dkCmdBufClear(g_cmdbuf);
+            dkCmdBufAddMemory(g_cmdbuf, g_cmdMemBlock,
+                              g_cmdSlot * kCmdSlotSize, kCmdSlotSize);
+            // Upload fundido: copy staging->R8 x3, barrier, draw CSC.
+            const uint32_t planeW[3] = {w, cw, cw};
+            const uint32_t planeH[3] = {h, ch, ch};
+            uint32_t planeOff[3] = {0u, w * h, w * h + cw * ch};
+            for (int i = 0; i < 3; ++i)
+            {
+                DkImageView view;
+                dkImageViewDefaults(&view, &g_movieImages[i]);
+                const DkCopyBuf src{stageGpu + planeOff[i], 0u, 0u};
+                const DkImageRect rect{0u, 0u, 0u, planeW[i], planeH[i], 1u};
+                dkCmdBufCopyBufferToImage(g_cmdbuf, &src, &view, &rect, 0u);
+            }
+            dkCmdBufBarrier(g_cmdbuf, DkBarrier_Full,
+                            DkInvalidateFlags_L2Cache |
+                                DkInvalidateFlags_Shader |
+                                DkInvalidateFlags_Image |
+                                DkInvalidateFlags_Descriptors);
+            DkImageView swapView;
+            dkImageViewDefaults(&swapView, &g_swapImages[slot]);
+            dkCmdBufBindRenderTarget(g_cmdbuf, &swapView, nullptr);
+            const DkScissor fullScissor = {0u, 0u, kScreenWidth,
+                                           kScreenHeight};
+            dkCmdBufSetScissors(g_cmdbuf, 0u, &fullScissor, 1u);
+            dkCmdBufClearColorFloat(g_cmdbuf, 0u, DkColorMask_RGBA, 0.0f,
+                                    0.0f, 0.0f, 1.0f);
+            const auto fit = ur::present::cutscene_aspect_fit(
+                w, h, kScreenWidth, kScreenHeight);
+            const DkViewport vp{float(fit.x), float(fit.y), float(fit.w),
+                                float(fit.h), 0.0f, 1.0f};
+            dkCmdBufSetViewports(g_cmdbuf, 0u, &vp, 1u);
+            const DkScissor sc{fit.x, fit.y, fit.w, fit.h};
+            dkCmdBufSetScissors(g_cmdbuf, 0u, &sc, 1u);
+            DkRasterizerState raster;
+            dkRasterizerStateDefaults(&raster);
+            raster.cullMode = DkFace_None;
+            dkCmdBufBindRasterizerState(g_cmdbuf, &raster);
+            DkColorState cs;
+            dkColorStateDefaults(&cs);
+            dkCmdBufBindColorState(g_cmdbuf, &cs);
+            DkColorWriteState cwState;
+            dkColorWriteStateDefaults(&cwState);
+            dkCmdBufBindColorWriteState(g_cmdbuf, &cwState);
+            DkDepthStencilState ds;
+            dkDepthStencilStateDefaults(&ds);
+            ds.depthTestEnable = false;
+            ds.depthWriteEnable = false;
+            dkCmdBufBindDepthStencilState(g_cmdbuf, &ds);
+            const DkShader *shaders[] = {&g_movieVsh, &g_movieFsh};
+            dkCmdBufBindShaders(g_cmdbuf, DkStageFlag_GraphicsMask,
+                                shaders, 2);
+            const DkGpuAddr descGpu = dkMemBlockGetGpuAddr(g_movieDescMem);
+            dkCmdBufBindImageDescriptorSet(g_cmdbuf, descGpu, 3);
+            dkCmdBufBindSamplerDescriptorSet(g_cmdbuf, descGpu + 0x100, 1);
+            for (uint32_t i = 0; i < 3; ++i)
+                dkCmdBufBindTexture(g_cmdbuf, DkStage_Fragment, i,
+                                    dkMakeTextureHandle(i, 0));
+            dkCmdBufDraw(g_cmdbuf, DkPrimitive_Triangles, 3, 1, 0, 0);
+            const DkCmdList list = dkCmdBufFinishList(g_cmdbuf);
+            {
+                std::lock_guard<std::mutex> lock(queueSubmitMutex());
+                dkQueueSubmitCommands(g_queue, list);
+                signalPresentFenceLocked();
+                dkQueueSignalFence(g_queue, &g_movieFence, true);
+                g_movieFenceUsed = true;
+                dkQueuePresentImage(g_queue, g_swapchain, slot);
+            }
+            ++g_moviePresents;
+            notePresentedFrame(isNew);
+            latency_hist::inputPresentTracker().notePresentNow();
+            return true;
+        }
+
+        // Hook dos presents: se o filme esta servindo e ha frame
+        // due/repeat, apresenta do ring e o guest nao apresenta
+        // neste vsync. Starved/falha = false, guest segue (L2).
+        bool tryMoviePresentInner()
+        {
+            const uint8_t *y = nullptr, *u = nullptr, *v = nullptr;
+            uint32_t w = 0, h = 0;
+            int isNew = 0;
+            if (!ps2_movie_direct_poll(&y, &u, &v, &w, &h, &isNew))
+                return false;
+            const bool ok = presentMovieYuvInner(y, u, v, w, h, isNew != 0);
+            ps2_movie_direct_present_done(ok ? 1 : 0);
+            return ok;
+        }
     }
 
 
@@ -1594,6 +1884,10 @@ namespace ps2_switch_present
         std::lock_guard<std::mutex> presentLock(g_presentMutex);
         if (!g_dekoReady || srcWidth == 0u || srcHeight == 0u || displayWidth == 0u || displayHeight == 0u)
             return false;
+        // rt69 frente C: filme servindo do ring substitui o quad GS
+        // neste vsync (guest segue BDEC/CSC; fallback livre).
+        if (tryMoviePresentInner())
+            return true;
         // v17.2: espera com timeout (2 s) no fence do present anterior
         // ANTES de adquirir — protege staging/tex do overlay e garante
         // saída se a fila travou (o chamador cai no present software,
@@ -1869,6 +2163,9 @@ namespace ps2_switch_present
       {
         // Serializa com o present direto do GS worker (mesmo cmdbuf).
         std::lock_guard<std::mutex> presentLock(g_presentMutex);
+        // rt69 frente C: idem present direto (filme do ring).
+        if (g_dekoReady && !g_queueDead.load() && tryMoviePresentInner())
+            return;
         // v18.4: hash por regiao do frame software ANTES do overlay
         // V/N (comparavel ao hash do target no present direto com a
         // mesma resolucao; so com gs_present_hash).

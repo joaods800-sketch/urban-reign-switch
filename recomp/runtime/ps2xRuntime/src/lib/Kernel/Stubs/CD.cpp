@@ -41,6 +41,8 @@ namespace ps2_stubs
         uint64_t g_cdStatusCalls=0, g_cdSyncCalls=0; uint32_t g_cdSyncRa=0;
         uint64_t g_rt68CdStatusPause=0, g_rt68CdStatusRead=0;  // rt68 quit
         uint64_t g_rt68CdWake=0;  // rt68 quit/title stream wake
+        uint64_t g_rt69CdCbByReason[9] = {}; // rt69 callback CD
+        uint32_t g_rt69CdCbLastReason=0;
 
         // Missao 2 (23/12): correcoes atras de flag, padrao OFF =
         // comportamento atual identico. Arquivo criado ANTES de abrir o
@@ -130,6 +132,8 @@ namespace ps2_stubs
             SET_GPR_U32(&invocation.context, 29, 0u); // scheduler poe a pilha de invocation
             SET_GPR_U32(&invocation.context, 31, 0u); // jr ra -> pc=0 -> conclusao
             ++g_cdCallbackCalls;
+            if (reason < 9u) ++g_rt69CdCbByReason[reason];
+            g_rt69CdCbLastReason = reason;
             if (g_cdCallbackCalls <= 32u || (g_cdCallbackCalls & 511u) == 0u)
             {
                 char line[192];
@@ -1242,12 +1246,16 @@ void ps2xCdHangDiag(char *out, size_t outSize)
 {
     using namespace ps2_stubs;
     int used = std::snprintf(out, outSize,
-                             "cdReq(total=%llu fail=%llu cb=0x%x cbRa=0x%x cbRegs=%llu cbCalls=%llu cbOn=%d stCalls=%llu stPause=%d syncCalls=%llu syncRa=0x%x rt68cd(status_pause=%llu status_read=%llu cdwake=%llu stream_init=%d stream_active=%d stream_paused=%d produced=%llu consumed=%llu lbn=%u end=%u) last16:",
+                             "cdReq(total=%llu fail=%llu cb=0x%x cbRa=0x%x cbRegs=%llu cbCalls=%llu rt69cdcb(last=%u r1=%llu r7=%llu r8=%llu) cbOn=%d stCalls=%llu stPause=%d syncCalls=%llu syncRa=0x%x rt68cd(status_pause=%llu status_read=%llu cdwake=%llu stream_init=%d stream_active=%d stream_paused=%d produced=%llu consumed=%llu lbn=%u end=%u) last16:",
                              static_cast<unsigned long long>(g_cdReqTotal),
                              static_cast<unsigned long long>(g_cdReqFail),
                              g_cdCallbackAddr, g_cdCallbackRa,
                              static_cast<unsigned long long>(g_cdCallbackRegs),
                              static_cast<unsigned long long>(g_cdCallbackCalls),
+                             g_rt69CdCbLastReason,
+                             static_cast<unsigned long long>(g_rt69CdCbByReason[1]),
+                             static_cast<unsigned long long>(g_rt69CdCbByReason[7]),
+                             static_cast<unsigned long long>(g_rt69CdCbByReason[8]),
                              cdCallbackOn() ? 1 : 0,
                              static_cast<unsigned long long>(g_cdStatusCalls),
                              cdStatusPauseOn() ? 1 : 0,
