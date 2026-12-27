@@ -555,6 +555,13 @@ struct GpuWriteRect {
   uint32_t base = 0, fbw = 1, psm = 0;
   GpuRect rect{};
 };
+// rt67 A: classe da escrita seguinte (cobertura exata so
+// xfer dir0/sprite/const-fill/clear retangular; bbox de
+// triangulo NUNCA e cobertura).
+enum class GpuRt67WriteKind : uint8_t {
+  Unknown = 0, XferDir0, SpriteRect, ConstFillRect, ClearRect,
+  TriangleBbox,
+};
 inline bool gpu_write_rect_matches_plane(const GpuWriteRect& wr,
                                          uint32_t base, uint32_t fbw,
                                          uint32_t psm) {
@@ -1016,6 +1023,18 @@ struct GpuDrawSink {
   // (ok = todas as prims replayadas). Sink conta p/ o gate
   // janela recusa+replay; default ignora (host/modelo).
   virtual void note_rt47b_blend_replay(bool /*ok*/) {}
+  // rt67 (append-only, fim da vtable): touch A/B -- rects de
+  // LEITURA exatos + classe/exatidao da escrita. Default cai
+  // no touch3 (pagina, semantica antiga).
+  virtual void set_barrier_touch4(
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
+      const std::vector<GpuWriteRect>& write_rects,
+      const std::vector<GpuWriteRect>& /*read_rects*/,
+      GpuRt67WriteKind /*kind*/, bool /*write_exact*/,
+      bool /*read_rects_complete*/) {
+    set_barrier_touch3(write_ranges, read_ranges, write_rects);
+  }
 };
 
 }  // namespace ur::gs

@@ -362,6 +362,21 @@ class GsCore {
                                     write_rects);
     flush_gpu_batch(reason);
   }
+  // rt67 A/B: touch com leitura exata + classe da escrita.
+  void flush_gpu_batch_touch4(
+      GpuFlushReason reason,
+      const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+      const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
+      const std::vector<GpuWriteRect>& write_rects,
+      const std::vector<GpuWriteRect>& read_rects,
+      GpuRt67WriteKind kind, bool write_exact,
+      bool read_rects_complete) {
+    if (gpu_sink_)
+      gpu_sink_->set_barrier_touch4(
+          write_ranges, read_ranges, write_rects, read_rects,
+          kind, write_exact, read_rects_complete);
+    flush_gpu_batch(reason);
+  }
   // Paginas [lo,hi) de um retangulo (x,y,w,h) num buffer psm/bw
   // (base em paginas). Geometria por PSM (B3: y>>5 p/ todo PSM
   // errava CT16/Z16 e o dsay do xfer sumia do range).
@@ -427,16 +442,27 @@ class GsCore {
         (!gpu_batch_.empty() || gpu_sink_->resident_dirty() ||
          gpu_sink_->resident_valid())) {
       std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
-      std::vector<GpuWriteRect> rects;
-      cpu_prim_touch(nv, wr, rd, rects);
-      gpu_sink_->set_barrier_touch3(wr, rd, rects);
+      std::vector<GpuWriteRect> rects, read_rects;
+      GpuRt67WriteKind kind = GpuRt67WriteKind::Unknown;
+      bool write_exact = false, read_complete = true;
+      cpu_prim_touch(nv, wr, rd, rects, read_rects, kind,
+                     write_exact, read_complete);
+      gpu_sink_->set_barrier_touch4(wr, rd, rects, read_rects,
+                                    kind, write_exact,
+                                    read_complete);
     }
     flush_gpu_batch(GpuFlushReason::CpuPrim);
   }
   void cpu_prim_touch(
       int nv, std::vector<std::pair<uint32_t, uint32_t>>& write_out,
       std::vector<std::pair<uint32_t, uint32_t>>& read_out,
-      std::vector<GpuWriteRect>& rects_out) {
+      std::vector<GpuWriteRect>& rects_out,
+      std::vector<GpuWriteRect>& read_rects_out,
+      GpuRt67WriteKind& kind_out, bool& write_exact_out,
+      bool& read_complete_out) {
+    kind_out = GpuRt67WriteKind::Unknown;
+    write_exact_out = false;
+    read_complete_out = true;
     const int c = ctx();
     int32_t bx0, by0, bx1, by1;
     prim_bbox_px(nv, &bx0, &by0, &bx1, &by1);
@@ -458,10 +484,16 @@ class GsCore {
         rects_out.push_back(GpuWriteRect{fbp_[c], fbw, psm_[c],
                                          bbox});
     }
-    if (abe || pabe_ || fbmsk_[c] != 0 ||
-        (at.enabled && at.fail_action != AlphaFailAction::Keep))
+    const bool dst_read_color = abe || pabe_ ||
+        fbmsk_[c] != 0 ||
+        (at.enabled && at.fail_action != AlphaFailAction::Keep);
+    if (dst_read_color) {
       rect_page_ranges(fbp_[c] * 32u, fbw, psm_[c], bx0, by0,
                        bx1 - bx0, by1 - by0, read_out);
+      if (!bbox.empty())
+        read_rects_out.push_back(
+            GpuWriteRect{fbp_[c], fbw, psm_[c], bbox});
+    }
     if (!zmsk_[c]) {
       rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
                        bx1 - bx0, by1 - by0, write_out);
@@ -469,9 +501,30 @@ class GsCore {
         rects_out.push_back(GpuWriteRect{zbp_[c], fbw, zpsm_[c],
                                          bbox});
     }
-    if (zte_[c] && ztst_[c] != 1u)
+    const bool dst_read_depth = zte_[c] && ztst_[c] != 1u;
+    if (dst_read_depth) {
       rect_page_ranges(zbp_[c] * 32u, fbw, zpsm_[c], bx0, by0,
                        bx1 - bx0, by1 - by0, read_out);
+      if (!bbox.empty())
+        read_rects_out.push_back(
+            GpuWriteRect{zbp_[c], fbw, zpsm_[c], bbox});
+    }
+    // rt67 A: sprite (tipo6) retangular; sem TME = const-fill.
+    // Exato so sem leitura/rejeicao do dst (blend/pabe/fbmsk/
+    // atest/ztest) e com rect de escrita; triangulo nunca.
+    {
+      const uint32_t ptype = prim_ & 7u;
+      const bool tme = ((prim_ >> 4) & 1u) != 0;
+      if (ptype == 6u)
+        kind_out = tme ? GpuRt67WriteKind::SpriteRect
+                       : GpuRt67WriteKind::ConstFillRect;
+      else if (ptype == 3u || ptype == 4u || ptype == 5u)
+        kind_out = GpuRt67WriteKind::TriangleBbox;
+      write_exact_out =
+          ptype == 6u && nv == 2 && !dst_read_color &&
+          !dst_read_depth && !at.enabled &&
+          !rects_out.empty() && !bbox.empty();
+    }
     if ((prim_ >> 4) & 1u) {  // footprint amostrado (leitura)
       int u_lo = vq_[0].u16 >> 16, u_hi = u_lo;
       int v_lo = vq_[0].v16 >> 16, v_hi = v_lo;
@@ -494,6 +547,16 @@ class GsCore {
           tex0_[c].tbp0, std::max<uint16_t>(1, tex0_[c].tbw),
           tex0_[c].psm, su_lo, sv_lo, su_hi - su_lo, sv_hi - sv_lo,
           read_out);
+      // rt67 B: rect de leitura exato so com tbp alinhado a
+      // pagina; desalinhado = leitura incompleta (pagina).
+      if ((tex0_[c].tbp0 & 31u) == 0 && su_hi > su_lo &&
+          sv_hi > sv_lo)
+        read_rects_out.push_back(GpuWriteRect{
+            uint32_t(tex0_[c].tbp0 / 32u),
+            std::max<uint16_t>(1, tex0_[c].tbw), tex0_[c].psm,
+            GpuRect{su_lo, sv_lo, su_hi, sv_hi}});
+      else
+        read_complete_out = false;
     }
   }
   void set_pal_slots(int n) { pal_slots_ = n < 1 ? 1 : n > 64 ? 64 : n; }
@@ -1057,7 +1120,8 @@ class GsCore {
       const int32_t rrw = int32_t(trxreg_ & 0xFFFu);
       const int32_t rrh = int32_t((trxreg_ >> 32) & 0xFFFu);
       std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
-      std::vector<GpuWriteRect> rects;
+      std::vector<GpuWriteRect> rects, read_rects;
+      bool read_complete = true;
       if (dir == 0 || dir == 2) {
         rect_page_ranges(dbp, dbw, dpsm, dsax, dsay, rrw, rrh, wr);
         // rt16: dst exato so casa plano com dbp alinhado a
@@ -1067,11 +1131,23 @@ class GsCore {
               dbp / 32u, dbw, dpsm,
               GpuRect{dsax, dsay, dsax + rrw, dsay + rrh}});
       }
-      if (dir == 2)
+      if (dir == 2 || dir == 1) {
         rect_page_ranges(sbp, sbw, spsm, ssax, ssay, rrw, rrh, rd);
-      if (dir == 1)  // LOCAL->HOST: leitura do src
-        rect_page_ranges(sbp, sbw, spsm, ssax, ssay, rrw, rrh, rd);
-      flush_gpu_batch_touch3(GpuFlushReason::Xfer, wr, rd, rects);
+        if ((sbp & 31u) == 0 && rrw > 0 && rrh > 0)
+          read_rects.push_back(GpuWriteRect{
+              sbp / 32u, sbw, spsm,
+              GpuRect{ssax, ssay, ssax + rrw, ssay + rrh}});
+        else
+          read_complete = false;
+      }
+      // rt67 A: xfer dst retangular exato (dir0 sem leitura;
+      // dir2 leitura src separada, dst nao e lido).
+      flush_gpu_batch_touch4(
+          GpuFlushReason::Xfer, wr, rd, rects, read_rects,
+          dir == 0 ? GpuRt67WriteKind::XferDir0
+                   : GpuRt67WriteKind::Unknown,
+          dir == 0 && !rects.empty(),
+          read_complete);
     }
     st_.survey.barrier();
     flush_pending_copy();  // xfer le/escreve VRAM
@@ -3993,9 +4069,14 @@ inline void GsCore::flush_pending_copy() {
       (!gpu_batch_.empty() || gpu_sink_->resident_dirty() ||
        gpu_sink_->resident_valid())) {
     std::vector<std::pair<uint32_t, uint32_t>> wr, rd;
-    std::vector<GpuWriteRect> rects;
-    cpu_prim_touch(2, wr, rd, rects);
-    gpu_sink_->set_barrier_touch3(wr, rd, rects);
+    std::vector<GpuWriteRect> rects, read_rects;
+    GpuRt67WriteKind kind = GpuRt67WriteKind::Unknown;
+    bool write_exact = false, read_complete = true;
+    cpu_prim_touch(2, wr, rd, rects, read_rects, kind,
+                   write_exact, read_complete);
+    gpu_sink_->set_barrier_touch4(wr, rd, rects, read_rects,
+                                  kind, write_exact,
+                                  read_complete);
     flush_gpu_batch(GpuFlushReason::CpuPrim);
   }
   executing_deferred_ = true;

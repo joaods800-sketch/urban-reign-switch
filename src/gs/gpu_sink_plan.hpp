@@ -1284,7 +1284,7 @@ inline GpuSinkRefusal gpu_plan_validate(const GpuDrawPlan& p) {
       return GpuSinkRefusal::FbZAlias;
   }
   if (p.abe && !valid_alpha_equation(p.alpha_reg))
-    return GpuSinkRefusal::BlendEquation;  // rt66: resto exato feedback
+    return GpuSinkRefusal::BlendEquation;  // rt67: resto exato feedback
   if (p.texture.present) {
     if (p.texture.width() > kGpuTexMaxW ||
         p.texture.height() > kGpuTexMaxH)
@@ -1351,7 +1351,7 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
         g.abe && (g.alpha_reg & 3u) == ((g.alpha_reg >> 2) & 3u) &&
         ((g.alpha_reg >> 6) & 3u) == 0u &&
         (g.alpha_reg & 3u) <= 2u && ((g.alpha_reg >> 4) & 3u) <= 2u;
-    // rt66: blend real valido desenha exato via feedback
+    // rt67: blend real valido desenha exato via feedback
     // (0x44/premul/C=Ad/PABE/COLCLAMP inclusos); so equacao
     // invalida recusa contado p/ replay CPU.
     if (g.abe && !blend_identity &&
@@ -3184,7 +3184,7 @@ inline constexpr bool gpu_rt63_blend_refuse(bool abe,
   return abe && !gs_alpha_identity(alpha_reg) &&
          !gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
 }
-// rt66 residente COMPLETO (ordem Joao): alpha exato GPU
+// rt67 residente COMPLETO (ordem Joao): alpha exato GPU
 // inclusive 0x44 (As>128), premul_unsafe, C=DstAlpha,
 // beta=1+C/128, PABE e COLCLAMP=0. Mecanismo: feedback
 // GPU -- antes do seg, copia GPU da regiao do RT residente
@@ -3196,21 +3196,21 @@ inline constexpr bool gpu_rt63_blend_refuse(bool abe,
 // exaustiva equacoes x amostras). Blend fixed-function
 // fica DESLIGADO no seg exato (shader escreve o resultado
 // final; dual-source C>128 clampado nao participa).
-// Recusa rt66: so equacao invalida (CPU tambem nao blend).
-inline constexpr bool gpu_rt66_blend_exact(bool abe,
+// Recusa rt67: so equacao invalida (CPU tambem nao blend).
+inline constexpr bool gpu_rt67_blend_exact(bool abe,
                                            uint64_t alpha_reg) {
   return abe && valid_alpha_equation(alpha_reg) &&
          !gs_alpha_identity(alpha_reg);
 }
-inline constexpr bool gpu_rt66_blend_refuse(bool abe,
+inline constexpr bool gpu_rt67_blend_refuse(bool abe,
                                             uint64_t alpha_reg) {
   return abe && !gs_alpha_identity(alpha_reg) &&
-         !gpu_rt66_blend_exact(abe, alpha_reg);
+         !gpu_rt67_blend_exact(abe, alpha_reg);
 }
 // Pack p/ Params.spr_org[3] (livre): bit16 enable, bits
 // 0-1 A, 2-3 B, 4-5 C, 6-7 D, 8-15 FIX, bit17 PABE,
 // bit18 COLCLAMP. Shader decodifica igual (host confere).
-inline constexpr uint32_t gpu_rt66_blend_pack(
+inline constexpr uint32_t gpu_rt67_blend_pack(
     uint64_t alpha_reg, bool pabe, bool colclamp) {
   const AlphaEquation e = decode_alpha(alpha_reg);
   return (1u << 16) | uint32_t(e.a) | (uint32_t(e.b) << 2) |
@@ -3220,7 +3220,7 @@ inline constexpr uint32_t gpu_rt66_blend_pack(
 }
 // Modelo host do shader exato (inteiro, sem float): tem que
 // ser bit-identico a gs_alpha_blend_eq p/ toda equacao.
-inline uint32_t gpu_rt66_blend_exact_model(uint32_t src,
+inline uint32_t gpu_rt67_blend_exact_model(uint32_t src,
                                            uint32_t dst,
                                            uint32_t pack) {
   const uint32_t sa = src >> 24, da = dst >> 24;
@@ -3250,7 +3250,7 @@ inline uint32_t gpu_rt66_blend_exact_model(uint32_t src,
   }
   return out;
 }
-// rt66 (log l8ad rt64: pacing med117/max160 vs rt63 med25,
+// rt67 (log l8ad rt64: pacing med117/max160 vs rt63 med25,
 // exact445 copy_kb10035/janela, icone HUD verde solido):
 // feedback exato p/ TODO blend custou copia+barreira por seg
 // e quebrou o icone pequeno do HUD. Amplo (dual provado
@@ -3258,49 +3258,49 @@ inline uint32_t gpu_rt66_blend_exact_model(uint32_t src,
 // copia; exact feedback SO onde dual nao e exato (0x44
 // C>128/premul/Ad/PABE/COLCLAMP). Barra de vida intocada:
 // mesmo caminho amplo da rt63.
-inline bool gpu_rt66_blend_exact_needed(bool abe,
+inline bool gpu_rt67_blend_exact_needed(bool abe,
                                         uint64_t alpha_reg) {
-  return gpu_rt66_blend_exact(abe, alpha_reg) &&
+  return gpu_rt67_blend_exact(abe, alpha_reg) &&
          !gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
 }
-inline bool gpu_rt66_blend_amplo_dual(bool abe,
+inline bool gpu_rt67_blend_amplo_dual(bool abe,
                                       uint64_t alpha_reg) {
   return gpu_rt63_blend_gpu_amplo(abe, alpha_reg);
 }
-// Gate janela rt66: gpu (amplo+exact)>0, unsafe=0, recusado
+// Gate janela rt67: gpu (amplo+exact)>0, unsafe=0, recusado
 // replayado na mesma janela (equacao invalida), seed/rb
 // reportados por janela (queda vs rt63 = tela/log decide).
-inline constexpr bool gpu_rt66_blend_window_ok(
+inline constexpr bool gpu_rt67_blend_window_ok(
     uint64_t gpu_win, uint64_t unsafe_win,
     uint64_t refused_win, uint64_t replay_ok_win) {
   return gpu_win > 0 && unsafe_win == 0 &&
          replay_ok_win >= refused_win;
 }
-// rt66 decoder shadow (auditoria): medicao full-frame SO,
+// rt67 decoder shadow (auditoria): medicao full-frame SO,
 // present intocado, SERVE proibido, native segue OFF padrao
 // (suspeito quit/missao2 desde rt54). Shadow opt-in com
 // kill-switch; fila com cap (estouro desliga shadow contado,
 // nunca bloqueia guest); diff amostrado (1 a cada N MBs).
 inline constexpr uint64_t kRt65ShadowQueueCapBytes = 4u<<20;
 inline constexpr uint64_t kRt65ShadowDiffSample = 64;
-inline constexpr bool gpu_rt66_shadow_feed_ok(
+inline constexpr bool gpu_rt67_shadow_feed_ok(
     bool opt_in, bool kill, uint64_t queued_bytes,
     uint64_t add_bytes) {
   return opt_in && !kill &&
          queued_bytes + add_bytes <= kRt65ShadowQueueCapBytes;
 }
-inline constexpr bool gpu_rt66_shadow_serve_allowed() {
-  return false;  // SERVE OFF sempre no shadow rt66
+inline constexpr bool gpu_rt67_shadow_serve_allowed() {
+  return false;  // SERVE OFF sempre no shadow rt67
 }
-inline constexpr bool gpu_rt66_shadow_diff_sample(
+inline constexpr bool gpu_rt67_shadow_diff_sample(
     uint64_t mb_index) {
   return mb_index % kRt65ShadowDiffSample == 0;
 }
-// rt66 quit/title: titulo alcancado (foto Joao) mas guest
+// rt67 quit/title: titulo alcancado (foto Joao) mas guest
 // parou de submeter, gif congelado 65s, wake/vsint 64 sem
 // efeito, CD avancando. Watchdog novo so observa/re-dispara
 // nivel CD/CRI + present da fonte titulo; nunca escreve ABA.
-inline constexpr bool gpu_rt66_quit_watchdog_due(
+inline constexpr bool gpu_rt67_quit_watchdog_due(
     uint64_t gif_age_s, uint64_t since_last_s) {
   return gif_age_s >= 1 && since_last_s >= 1;
 }
@@ -3890,7 +3890,7 @@ inline constexpr uint32_t gpu_rt63_overlay_key(
   return ((vsync_rate10 / 10u) << 16) |
          ((new_rate10 / 10u) & 0xFFFFu);
 }
-// rt66 contador honesto (Joao tela combate 10-15, rt65
+// rt67 contador honesto (Joao tela combate 10-15, rt65
 // presented 45-47 inflava held repetido): overlay = FPS
 // UNICO, primeiro present bem-sucedido de composicao
 // completa com conteudo ainda nao contado. Presented segue
@@ -3937,7 +3937,7 @@ struct GpuPresentedFpsMeter {
 // fase completa com conteudo mudado. Held/recaptura/preto/
 // invalido/live parcial nunca contam. Commit so apos cb_ok
 // (backend grava last_counted; cb falho pode contar no CPU).
-inline constexpr bool gpu_rt66_unique_direct_candidate(
+inline constexpr bool gpu_rt67_unique_direct_candidate(
     bool drawing_phase, GpuDirectPresentMode mode,
     GpuRt43fCaptureKind kind, int snap_state27,
     bool content_changed) {
@@ -3948,12 +3948,12 @@ inline constexpr bool gpu_rt66_unique_direct_candidate(
 }
 // Software: scanout fresco (nao held guard/cache), nao
 // suspeito, conteudo mudado desde ultimo contado.
-inline constexpr bool gpu_rt66_unique_software_candidate(
+inline constexpr bool gpu_rt67_unique_software_candidate(
     bool fresh_scanout, bool frame_suspect,
     bool content_changed) {
   return fresh_scanout && !frame_suspect && content_changed;
 }
-inline constexpr uint32_t gpu_rt66_overlay_key(uint32_t fps) {
+inline constexpr uint32_t gpu_rt67_overlay_key(uint32_t fps) {
   return fps + 1u;  // 0 FPS tambem sobe textura; 0 = sem overlay
 }
 inline constexpr bool gpu_rt63_draw_window_eligible(
@@ -4522,5 +4522,125 @@ inline std::vector<uint32_t> gpu_page_ranges_to_pages(
   return out;
 }
 
-}  // namespace ur::gs
 
+// --- rt67 quadro novo A-D (log iv95: seed max97988KB/janela,
+// rb80639 copy8001 exact414, pacing med72 max136, unique
+// combate4-9; quit hang ABA0). So o provado entra; correcao
+// quit/pisca NAO declarada (trace/contadores).
+// A write-only: cobertura retangular EXATA conhecida e sem
+// leitura do dst. Triangle bbox NUNCA (gap nao escrito).
+inline constexpr bool gpu_rt67_writeonly_exact(
+    GpuRt67WriteKind kind, bool dst_read, bool exact_rect,
+    bool full_mask) {
+  if (dst_read || !exact_rect || !full_mask) return false;
+  return kind == GpuRt67WriteKind::XferDir0 ||
+         kind == GpuRt67WriteKind::SpriteRect ||
+         kind == GpuRt67WriteKind::ConstFillRect ||
+         kind == GpuRt67WriteKind::ClearRect;
+}
+// Subtract dirty∩rect (A): resto exato, area removida.
+inline int64_t gpu_rt67_subtract_dirty_rect(
+    std::vector<GpuRect>& dirty, GpuRect rect) {
+  const int64_t before = gpu_rects_area(
+      gpu_rects_coalesce(dirty));
+  gpu_rects_subtract(dirty, rect);
+  dirty = gpu_rects_coalesce(dirty);
+  const int64_t after = gpu_rects_area(dirty);
+  return before > after ? before - after : 0;
+}
+// B clip materialize: dirty∩rects de leitura exatos (nunca
+// celula de pagina quando o plano casa; fallback pagina no
+// sink p/ plano que nao casa/alias).
+inline std::vector<GpuRect> gpu_rt67_clip_dirty_to_read(
+    const std::vector<GpuRect>& dirty,
+    const std::vector<GpuRect>& read_rects,
+    std::vector<GpuRect>* keep_out) {
+  std::vector<GpuRect> clip, keep;
+  for (const GpuRect& r : dirty) {
+    std::vector<GpuRect> rest{r};
+    for (const GpuRect& q : read_rects) {
+      if (!gpu_rects_overlap(r, q)) continue;
+      clip.push_back(GpuRect{std::max(r.x0, q.x0),
+                             std::max(r.y0, q.y0),
+                             std::min(r.x1, q.x1),
+                             std::min(r.y1, q.y1)});
+      gpu_rects_subtract(rest, q);
+    }
+    keep.insert(keep.end(), rest.begin(), rest.end());
+  }
+  if (keep_out) *keep_out = gpu_rects_coalesce(keep);
+  return gpu_rects_coalesce(clip);
+}
+// C seed-need truth table: seed so dst lido ou gap de merge
+// (dirty maior que cobertura escrita) ou rejeicao que
+// preserva dst (ztest/atest/fbmsk parcial). Opaco full-cover
+// exato sem nenhum desses = sem seed, dirty=cobertura.
+inline constexpr bool gpu_rt67_seed_need(
+    bool dst_read, bool gap_merge, bool z_reject,
+    bool atest_keep, bool fbmsk_partial,
+    bool exact_opaque_full_cover) {
+  if (dst_read || gap_merge || z_reject || atest_keep ||
+      fbmsk_partial)
+    return true;
+  return !exact_opaque_full_cover;
+}
+// D snapshot CopyImage GPU->GPU: so formato/dims/flags
+// identicos RT==held (ambos RGBA8_Unorm kGpuRtMaxW/H
+// rt_flags no sink; CopyImage RT->feedback ja roda).
+inline constexpr bool gpu_rt67_snapshot_copyimage_ok(
+    uint32_t rt_format, uint32_t held_format, int rt_w,
+    int rt_h, int held_w, int held_h, uint32_t rt_flags,
+    uint32_t held_flags, bool held_alloc_ok) {
+  return held_alloc_ok && rt_format == held_format &&
+         rt_w == held_w && rt_h == held_h &&
+         rt_flags == held_flags && rt_w > 0 && rt_h > 0;
+}
+// Pisca8: classe de px da recusa (0..4).
+inline constexpr uint32_t gpu_rt67_refusal_px_class(
+    int64_t px) {
+  if (px <= 0) return 0u;
+  if (px < 4096) return 1u;
+  if (px < 65536) return 2u;
+  if (px < 286720) return 3u;
+  return 4u;
+}
+// Quit1: anel de trace puro (ultimos N eventos, ordem de
+// chegada; kind/arg/pc/gs6a/sem/wake nomeados no sink).
+struct GpuRt67TraceEvent {
+  uint32_t kind = 0, arg = 0, pc = 0, gs6a = 0, sem = 0,
+           wake = 0;
+  uint64_t seq = 0;
+};
+struct GpuRt67TraceRing {
+  static constexpr size_t kCap = 32;
+  GpuRt67TraceEvent ev[kCap]{};
+  uint64_t total = 0;
+  constexpr void push(uint32_t kind, uint32_t arg, uint32_t pc,
+                      uint32_t gs6a, uint32_t sem,
+                      uint32_t wake) {
+    ev[total % kCap] = GpuRt67TraceEvent{kind, arg, pc, gs6a,
+                                         sem, wake, total};
+    ++total;
+  }
+  constexpr size_t size() const {
+    return total < kCap ? size_t(total) : kCap;
+  }
+  // i=0 mais antigo retido.
+  constexpr const GpuRt67TraceEvent& at(size_t i) const {
+    const uint64_t first = total > kCap ? total - kCap : 0;
+    return ev[(first + i) % kCap];
+  }
+};
+// Quit5: vsint so re-dispara desmascarado (IMR bit3=0;
+// iv95 imr=0x7c00 bit3=0, wake9 sem efeito = trace, nao
+// correcao). Quit6: sem signal/wait se fonte existir.
+inline constexpr bool gpu_rt67_vsint_unmasked(
+    uint64_t csr, uint64_t imr) {
+  return (csr & 0x8u) != 0u && (imr & 0x8u) == 0u;
+}
+inline constexpr bool gpu_rt67_quit_wake_allowed(
+    bool source_exists) {
+  return source_exists;
+}
+
+}  // namespace ur::gs

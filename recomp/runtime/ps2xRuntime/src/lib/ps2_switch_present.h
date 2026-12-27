@@ -22,7 +22,7 @@ namespace ps2_switch_present
     // Blits an RGBA frame (bytes R,G,B,A) to the screen, aspect-fit. No-op if
     // the frame is empty or the framebuffer is not ready.
     void present(const uint8_t *rgba, uint32_t width, uint32_t height, bool newFrame);
-    // rt66: ponte latch software (frontend grava, runtime consome 1x).
+    // rt67: ponte latch software (frontend grava, runtime consome 1x).
     void noteLatchedNewFrame(bool newFrame);
     bool consumeLatchedNewFrame();
     // v6: blits a solid magenta frame and logs "test frame presented" (via
@@ -58,7 +58,7 @@ namespace ps2_switch_present
     // (cumulative microseconds). False when no threaded GS backend is live
     // or the inner backend has no band pool.
     bool gsBandStats(uint64_t &coordWaitUs, uint64_t &bandIdleUs);
-    // rt66: overlay "<fps> FPS" verde canto superior esquerdo,
+    // rt67: overlay "<fps> FPS" verde canto superior esquerdo,
     // L3+R3 liga/desliga. FPS medido na camada de present:
     // presents bem-sucedidos/s (direct + software, janela
     // 500 ms), nunca vsync guest. Setters legados ficam p/

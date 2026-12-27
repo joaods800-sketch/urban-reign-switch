@@ -290,7 +290,7 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
             ? ((s.alpha_reg & ~0x30ull & ~(0xFFull << 32)) |
                (2ull << 4) | (128ull << 32))
             : s.alpha_reg;
-    // rt66: feedback exato cobre toda equacao valida
+    // rt67: feedback exato cobre toda equacao valida
     // (0x44 As>128, premul, C=DstAlpha, beta=1+C/128,
     // PABE, COLCLAMP=0); so invalida recusa.
     (void)ba; (void)bb; (void)bd; (void)eff_reg;

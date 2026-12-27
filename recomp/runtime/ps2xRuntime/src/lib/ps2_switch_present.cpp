@@ -87,11 +87,11 @@ namespace ps2_switch_present
             return g_overlayVisible.load(std::memory_order_relaxed);
         }
         std::atomic<uint32_t> g_newFrameRate10{0u}; // v18.0: quadros novos/s
-        // rt66: FPS apresentado (direct+software ok), janela
+        // rt67: FPS apresentado (direct+software ok), janela
         // 500 ms. Meter tocado sob g_presentMutex nos dois
         // caminhos de sucesso; atomico so p/ desenho/upload.
         ur::gs::GpuPresentedFpsMeter g_presentedFpsMeter;
-        std::atomic<uint32_t> g_presentedFps{0u};  // rt66 unico
+        std::atomic<uint32_t> g_presentedFps{0u};  // rt67 unico
         std::atomic<bool> g_latchedNewFrame{false};
         uint64_t g_presentedFpsLogUs = 0;
         void notePresentedFrame(bool newFrame)
@@ -109,7 +109,7 @@ namespace ps2_switch_present
                 g_presentedFpsLogUs = nowUs;
                 char buf[224];
                 std::snprintf(buf, sizeof(buf),
-                              "GS-RT66 id=rt66-tudo-combinada presented_fps=%u "
+                              "GS-RT67 id=rt67-tudo-combinada presented_fps=%u "
                               "unique_fps=%u presented_total=%llu "
                               "unique_total=%llu repeat_total=%llu window_ms=500",
                               g_presentedFpsMeter.fps,
@@ -312,7 +312,7 @@ namespace ps2_switch_present
             return 14;
         }
 
-        // rt66: desenha "<fps> FPS" verde a 3x em (2,2), com
+        // rt67: desenha "<fps> FPS" verde a 3x em (2,2), com
         // sombra. FPS = presents bem-sucedidos/s medidos nesta
         // camada (direct + software), nao vsync guest.
         // BUG corrigido: o guard antigo exigia height>=40, mas a textura
@@ -991,7 +991,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT66 id=rt66-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT67 id=rt67-tudo-combinada barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1455,7 +1455,7 @@ namespace ps2_switch_present
             }
             const auto ringT0 = std::chrono::steady_clock::now();
             std::memcpy(stageCpu, rgba, static_cast<size_t>(width) * height * 4u);
-            if (!g_dekoPresentRing) g_overlayRate = 0xFFFFFFFFu; // rt66: ring nao sobrescreve tex overlay; sem ring invalida
+            if (!g_dekoPresentRing) g_overlayRate = 0xFFFFFFFFu; // rt67: ring nao sobrescreve tex overlay; sem ring invalida
 
             g_cmdSlot = g_dekoPresentRing ? ringStep.slot : (g_cmdSlot + 1u) % kCmdSlots;
             dkCmdBufClear(g_cmdbuf);
@@ -1539,7 +1539,7 @@ namespace ps2_switch_present
         bool uploadOverlayIfNeeded()
         {
             // Chave combinada V+N: re-upload quando qualquer um muda.
-            const uint32_t rate10 = ur::gs::gpu_rt66_overlay_key(
+            const uint32_t rate10 = ur::gs::gpu_rt67_overlay_key(
                 g_presentedFps.load(std::memory_order_relaxed));
             if (rate10 == g_overlayRate)
                 return true;
@@ -1600,7 +1600,7 @@ namespace ps2_switch_present
         // que por sua vez cai no framebuffer). Antes não havia espera
         // nenhuma aqui e o overlay dava WaitIdle sem saída.
         {
-            (void)ur::gs::gpu_rt66_overlay_key(
+            (void)ur::gs::gpu_rt67_overlay_key(
                 g_presentedFps.load(std::memory_order_relaxed));
             const bool fenceDone = waitPresentFence(
                 "direct present fence timeout rt24", false,
@@ -1672,7 +1672,7 @@ namespace ps2_switch_present
             DkImageView texView;
             dkImageViewDefaults(&texView, &g_texImage);
             const DkImageRect ovSrc{0u, 0u, 0u, kOverlayW, kOverlayH, 1u};
-            // rt66: overlay direct na mesma posicao/escala do CPU
+            // rt67: overlay direct na mesma posicao/escala do CPU
             // (origem 2,2 no frame fonte, escalado p/ dst): sem salto
             // do contador ao alternar held direct <-> fallback CPU.
             const uint32_t ovW = srcWidth ? kOverlayW * dstWidth / srcWidth : kOverlayW;
@@ -1712,7 +1712,7 @@ namespace ps2_switch_present
             dkQueuePresentImage(g_queue, g_swapchain, slot);
         }
         ++g_artifactStats.directPresents;
-        notePresentedFrame(newFrame); // rt66 unico direct
+        notePresentedFrame(newFrame); // rt67 unico direct
         latency_hist::inputPresentTracker().notePresentNow(); // v20 frente D
         if (!g_firstDirectLogged)
         {
@@ -1911,7 +1911,7 @@ namespace ps2_switch_present
         if (!ok)
             return;
         ++g_artifactStats.softwarePresents;
-        notePresentedFrame(newFrame); // rt66 unico software
+        notePresentedFrame(newFrame); // rt67 unico software
         latency_hist::inputPresentTracker().notePresentNow(); // v20 frente D
         // v2: first blit means boot got past the EE/GS start and produced a frame.
         if (!g_firstFrameLogged)

@@ -135,6 +135,7 @@ struct Deko3dSink::Impl {
   DkMemBlock held_mem = nullptr;
   DkImage held_image{};
   bool held_valid = false;
+  bool rt67_snap_copyimage_ok = false;  // rt67 D provado init
   uint32_t held_fbp = 0, held_fbw = 0, held_psm = 0;  // rt23b
   int held_w = 0, held_h = 0;
   // rt24b: valid do epoch no instante do snapshot; valid
@@ -177,7 +178,7 @@ struct Deko3dSink::Impl {
     return discarded;
   }
   DkMemBlock tex_mem = nullptr, desc_mem = nullptr;
-  // rt66 feedback blend exato: copia GPU da regiao do RT.
+  // rt67 feedback blend exato: copia GPU da regiao do RT.
   DkMemBlock feedback_mem = nullptr;
   DkImage feedback_image{};
   bool feedback_ok = false;
@@ -207,7 +208,7 @@ struct Deko3dSink::Impl {
     GpuRect region{};                 // scissor do draw
     std::vector<GpuRect> subrects;    // bboxes tris: seed/dirty
     bool abe = false, use_z = false, zwrite = false, dual = false;
-    bool blend_exact = false;  // rt66 feedback shader
+    bool blend_exact = false;  // rt67 feedback shader
     uint32_t color_mask = 0xFu;  // FBMSK byte-mask / dual-pass
     uint64_t tex_key = 0;
     bool seed_color = true, seed_depth = false;
@@ -304,7 +305,13 @@ struct Deko3dSink::Impl {
     uint64_t rt47b_replay_ok = 0, rt47b_replay_fail = 0;
     uint64_t rt47b_drawn = 0;
     uint64_t rt63_blend_gpu = 0;
-    uint64_t rt66_exact = 0, rt66_copy_kb = 0;
+    uint64_t rt67_exact = 0, rt67_copy_kb = 0;
+    uint64_t rt67_wo = 0, rt67_wo_px = 0, rt67_wo_fb = 0;
+    uint64_t rt67_clip = 0, rt67_clip_fb = 0, rt67_clip_px = 0;
+    uint64_t rt67_seed_skip = 0, rt67_seed_dst = 0;
+    uint64_t rt67_seed_gap = 0, rt67_snap_ci = 0;
+    uint64_t rt67_snap_kb = 0;
+    uint64_t rt67_ref_class[5] = {};
     uint64_t rt48_cross = 0, rt48_flush = 0, rt48_kept = 0;
     uint64_t rt49_fixed = 0, rt49_test = 0, rt49_write = 0;
     uint64_t rt52_gequal = 0, rt52_bias = 0;
@@ -401,15 +408,21 @@ struct Deko3dSink::Impl {
   std::vector<uint32_t> scratch;  // seed/merge fora do staging uncached
   std::vector<std::pair<uint32_t, uint32_t>> touch_write, touch_read;
   std::vector<GpuWriteRect> touch_write_rects;  // rt16 exato
+  std::vector<GpuWriteRect> touch_read_rects;   // rt67 B
+  gs::GpuRt67WriteKind touch_kind =
+      gs::GpuRt67WriteKind::Unknown;            // rt67 A
+  bool touch_write_exact = false, touch_read_complete = true;
   bool touch_hint_set = false;
   bool flush_aggregate();          // submit GPU do pend (sem fence wait)
   bool materialize(bool keep_epoch);  // slot ativo
   // only_pages != nullptr: materializa SO dirty rects que
   // cruzam essas paginas (feedback parcial rt9); resto segue
   // dirty/residente. nullptr = tudo (barreira real).
-  bool materialize_slot(int slot, bool keep_epoch,
-                        const std::vector<uint32_t>* only_pages =
-                            nullptr);
+  bool materialize_slot(
+      int slot, bool keep_epoch,
+      const std::vector<uint32_t>* only_pages = nullptr,
+      const std::vector<GpuWriteRect>* read_rects = nullptr,
+      bool read_complete = false);
   bool materialize_all(bool keep_epoch);
   // write_ranges = todas as paginas escritas (memo); rects =
   // escritas exatas; page_ranges (se dado) = paginas de
@@ -429,7 +442,9 @@ struct Deko3dSink::Impl {
   // gpu_partial_cross_guard): velho full antes do parcial do
   // novo quando dirty cruza. mats_out = epochs materializados.
   bool materialize_partial_ordered(
-      const std::vector<uint32_t>& pages, int* mats_out);
+      const std::vector<uint32_t>& pages, int* mats_out,
+      const std::vector<GpuWriteRect>* read_rects = nullptr,
+      bool read_complete = false);
   void account_lost();             // fence morreu: dirty vira lost_*
   void kill(const char* why);      // dead + lost + invalida + on_dead
   GpuSinkRefusal add_plan(const GpuDrawPlan& plan, const Clut* clut);
@@ -641,13 +656,21 @@ bool Deko3dSink::init() {
   if (make_image(im.device, DkImageFormat_RGBA8_Unorm, kGpuRtMaxW,
                  kGpuRtMaxH, rt_flags, im.held_mem, im.held_image))
     im.stats.rt23_held_alloc_ok = 1;
-  // rt66 feedback blend exato (1024x512 RGBA8): falha nao
+  // rt67 D: RT cor e held mesma alocacao (RGBA8_Unorm,
+  // kGpuRtMaxW/H, rt_flags) -> CopyImage GPU->GPU provado
+  // (mesmo caminho RT->feedback). Sem alloc, sem CopyImage.
+  im.rt67_snap_copyimage_ok = gs::gpu_rt67_snapshot_copyimage_ok(
+      uint32_t(DkImageFormat_RGBA8_Unorm),
+      uint32_t(DkImageFormat_RGBA8_Unorm), kGpuRtMaxW, kGpuRtMaxH,
+      kGpuRtMaxW, kGpuRtMaxH, rt_flags, rt_flags,
+      im.stats.rt23_held_alloc_ok != 0);
+  // rt67 feedback blend exato (1024x512 RGBA8): falha nao
   // mata init; blend exato recusa contado p/ replay CPU.
   if (make_image(im.device, DkImageFormat_RGBA8_Unorm, kGpuRtMaxW,
                  kGpuRtMaxH, rt_flags, im.feedback_mem,
                  im.feedback_image)) {
     im.feedback_ok = true;
-    im.stats.rt66_exact_alloc_ok = 1;
+    im.stats.rt67_exact_alloc_ok = 1;
   }
   // Descritores: 1 imagem (textura) + 1 sampler nearest/clamp
   // (wrap repeat/clamp e manual no shader via texelFetch).
@@ -676,7 +699,7 @@ bool Deko3dSink::init() {
   dkImageViewDefaults(&tex_view, &im.tex_image);
   dkImageDescriptorInitialize(
       reinterpret_cast<DkImageDescriptor*>(desc), &tex_view, false, false);
-  // rt66: descritor 1 = feedback (uDst); sem alloc, aponta
+  // rt67: descritor 1 = feedback (uDst); sem alloc, aponta
   // p/ atlas (shader exato nunca roda: add_plan recusa).
   DkImageView fb_view;
   dkImageViewDefaults(&fb_view,
@@ -1514,8 +1537,21 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt47b_replay_fail = s.rt47b_replay_fail;
   cur.rt47b_drawn = s.rt47_blend_drawn_segs;
   cur.rt63_blend_gpu = s.rt63_blend_gpu_segs;
-  cur.rt66_exact = s.rt66_exact_segs;
-  cur.rt66_copy_kb = s.rt66_exact_copy_kb;
+  cur.rt67_exact = s.rt67_exact_segs;
+  cur.rt67_copy_kb = s.rt67_exact_copy_kb;
+  cur.rt67_wo = s.rt67_wo_barriers;
+  cur.rt67_wo_px = s.rt67_wo_sub_px;
+  cur.rt67_wo_fb = s.rt67_wo_fallback;
+  cur.rt67_clip = s.rt67_clip_exact;
+  cur.rt67_clip_fb = s.rt67_clip_page_fallback;
+  cur.rt67_clip_px = s.rt67_clip_saved_px;
+  cur.rt67_seed_skip = s.rt67_seed_skip_exact;
+  cur.rt67_seed_dst = s.rt67_seed_dst;
+  cur.rt67_seed_gap = s.rt67_seed_gap;
+  cur.rt67_snap_ci = s.rt67_snap_copyimage;
+  cur.rt67_snap_kb = s.rt67_snap_sample_kb;
+  for (int i = 0; i < 5; ++i)
+    cur.rt67_ref_class[i] = s.rt67_refusal_px_class[i];
   cur.rt48_cross = s.rt48_order_cross;
   cur.rt48_flush = s.rt48_order_flush;
   cur.rt48_kept = s.rt48_order_kept;
@@ -1597,7 +1633,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt66 id=rt66-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt67 id=rt67-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1634,17 +1670,18 @@ int Deko3dSink::format_window(char* buf, int size,
       "hudpend%llu texdec_win%llu decskip_win%llu "
       "hotblocked_win%llu hudcoal_win%llu "
       "huddrop0_win%llu huddrop1_win%llu huddrop2_win%llu "
-      "rt66snap_win=held%llu/live%llu rt66view=held%llu/live%llu "
-      "rt66_blend=refused%llu/refused_segs%llu/drawn%llu "
-      "rt66_blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
-      "rt66order_win=cross%llu/flush%llu/kept%llu "
-      "rt66z_win=fixed%llu/test%llu/write%llu "
-      "rt66_bias_win=gequal%llu/bias%llu "
+      "rt67snap_win=held%llu/live%llu rt67view=held%llu/live%llu "
+      "rt67_blend=refused%llu/refused_segs%llu/drawn%llu "
+      "rt67_blend_win=refused%llu/segs%llu/replay_ok%llu/replay_fail%llu/drawn%llu "
+      "rt67order_win=cross%llu/flush%llu/kept%llu "
+      "rt67z_win=fixed%llu/test%llu/write%llu "
+      "rt67_bias_win=gequal%llu/bias%llu "
       "rt53all_win=fill%llu/atest%llu/%llu/atlas%llu/seed%llu/refresh%llu/%llu/interp%llu/order%llu/%llu/%llu "
-      "rt66_all_win=coal_saved_px%llu/coal_calls%llu "
-      "rt66_blendgpu_win=gpu_segs%llu/exact_segs%llu/amplo_segs%llu/unsafe_drawn%llu/seed_kb%llu/rb_kb%llu/copy_kb%llu "
-      "rt66res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
-      "rt66mat=%llu/fail%llu",
+      "rt67_all_win=coal_saved_px%llu/coal_calls%llu "
+      "rt67_blendgpu_win=gpu_segs%llu/exact_segs%llu/amplo_segs%llu/unsafe_drawn%llu/seed_kb%llu/rb_kb%llu/copy_kb%llu "
+      "rt67res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
+      "rt67quad_win=wo%llu/wo_px%llu/wo_fb%llu/clip%llu/clip_fb%llu/clip_saved_px%llu/seed_skip%llu/seed_dst%llu/seed_gap%llu/snap_ci%llu/snap_sample_kb%llu/snap_nz_pct%llu/refpx%llu,%llu,%llu,%llu,%llu "
+      "rt67mat=%llu/fail%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1852,18 +1889,35 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt57_coal_saved, pr.rt57_coal_saved),
       (unsigned long long)d(cur.rt57_coal_calls, pr.rt57_coal_calls),
       (unsigned long long)(d(cur.rt63_blend_gpu, pr.rt63_blend_gpu) +
-                           d(cur.rt66_exact, pr.rt66_exact)),
-      (unsigned long long)d(cur.rt66_exact, pr.rt66_exact),
+                           d(cur.rt67_exact, pr.rt67_exact)),
+      (unsigned long long)d(cur.rt67_exact, pr.rt67_exact),
       (unsigned long long)d(cur.rt63_blend_gpu, pr.rt63_blend_gpu),
       (unsigned long long)d(cur.rt47b_drawn, pr.rt47b_drawn),
       (unsigned long long)d(cur.seed_kb, pr.seed_kb),
       (unsigned long long)d(cur.rb_kb, pr.rb_kb),
-      (unsigned long long)d(cur.rt66_copy_kb, pr.rt66_copy_kb),
+      (unsigned long long)d(cur.rt67_copy_kb, pr.rt67_copy_kb),
       (unsigned long long)d(cur.rt52_bias, pr.rt52_bias),
       (unsigned long long)d(cur.rt53_fill, pr.rt53_fill),
       (unsigned long long)d(cur.rt53_interp, pr.rt53_interp),
       (unsigned long long)d(cur.rt53_ord_flush, pr.rt53_ord_flush),
       (unsigned long long)d(cur.rt53_ord_cross, pr.rt53_ord_cross),
+      (unsigned long long)d(cur.rt67_wo, pr.rt67_wo),
+      (unsigned long long)d(cur.rt67_wo_px, pr.rt67_wo_px),
+      (unsigned long long)d(cur.rt67_wo_fb, pr.rt67_wo_fb),
+      (unsigned long long)d(cur.rt67_clip, pr.rt67_clip),
+      (unsigned long long)d(cur.rt67_clip_fb, pr.rt67_clip_fb),
+      (unsigned long long)d(cur.rt67_clip_px, pr.rt67_clip_px),
+      (unsigned long long)d(cur.rt67_seed_skip, pr.rt67_seed_skip),
+      (unsigned long long)d(cur.rt67_seed_dst, pr.rt67_seed_dst),
+      (unsigned long long)d(cur.rt67_seed_gap, pr.rt67_seed_gap),
+      (unsigned long long)d(cur.rt67_snap_ci, pr.rt67_snap_ci),
+      (unsigned long long)d(cur.rt67_snap_kb, pr.rt67_snap_kb),
+      (unsigned long long)s.rt67_snap_nz_pct,
+      (unsigned long long)d(cur.rt67_ref_class[0], pr.rt67_ref_class[0]),
+      (unsigned long long)d(cur.rt67_ref_class[1], pr.rt67_ref_class[1]),
+      (unsigned long long)d(cur.rt67_ref_class[2], pr.rt67_ref_class[2]),
+      (unsigned long long)d(cur.rt67_ref_class[3], pr.rt67_ref_class[3]),
+      (unsigned long long)d(cur.rt67_ref_class[4], pr.rt67_ref_class[4]),
       (unsigned long long)s.rt37_mat_before_direct,
       (unsigned long long)s.rt37_mat_fail);
   cur.valid = true;
@@ -1924,7 +1978,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   if (stats.dead) return GpuSinkRefusal::Dead;
   const GpuSinkRefusal valid = gpu_plan_validate(plan);
   if (valid != GpuSinkRefusal::None) return valid;
-  // rt66 residente completo (ordem Joao): blend real valido
+  // rt67 residente completo (ordem Joao): blend real valido
   // DESENHA exato no RT via feedback GPU (0x44/premul/Ad/
   // PABE/COLCLAMP inclusos, sem materialize/replay/reseed);
   // recusa so equacao invalida ou feedback sem alloc.
@@ -1932,9 +1986,9 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
   {
     uint64_t real_segs = 0;
     for (const GpuSegState& g : plan.tri_segs)
-      if (gpu_rt66_blend_refuse(g.abe, g.alpha_reg) ||
+      if (gpu_rt67_blend_refuse(g.abe, g.alpha_reg) ||
           (!feedback_ok &&
-           gpu_rt66_blend_exact_needed(g.abe, g.alpha_reg)))
+           gpu_rt67_blend_exact_needed(g.abe, g.alpha_reg)))
         ++real_segs;
     if (real_segs > 0) {
       ++stats.rt47_blend_refused;
@@ -1968,7 +2022,7 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         ++dual_prims;
     }
     if (dual_prims > 0) {
-      // rt66: dual C>128 nao recusa mais (feedback exato);
+      // rt67: dual C>128 nao recusa mais (feedback exato);
       // contador segue p/ telemetria do dominio 0x44.
       if (false) {
         ++stats.rt11_dual_refused;
@@ -2744,20 +2798,20 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     Seg seg;
     seg.region = run_region;
     seg.subrects = run_subs;
-    // rt66: blend real valido = seg exato feedback (blend
+    // rt67: blend real valido = seg exato feedback (blend
     // fixed desligado, shader calcula); amplo dual segue
     // contado como gpu_segs p/ comparacao rt63.
-    // rt66: amplo dual (rt63) sem copia; exact so nao-amplo.
+    // rt67: amplo dual (rt63) sem copia; exact so nao-amplo.
     seg.blend_exact = draw_abe &&
-        gpu_rt66_blend_exact_needed(g.abe, g.alpha_reg) &&
+        gpu_rt67_blend_exact_needed(g.abe, g.alpha_reg) &&
         feedback_ok;
     seg.abe = draw_abe && !seg.blend_exact;
     if (seg.blend_exact) {
-      ++stats.rt66_exact_segs;
+      ++stats.rt67_exact_segs;
     } else if (draw_abe &&
-               gpu_rt66_blend_amplo_dual(g.abe, g.alpha_reg)) {
+               gpu_rt67_blend_amplo_dual(g.abe, g.alpha_reg)) {
       ++stats.rt63_blend_gpu_segs;  // amplo dual desenhado
-      ++stats.rt66_amplo_segs;
+      ++stats.rt67_amplo_segs;
     } else if (draw_abe)
       ++stats.rt47_blend_drawn_segs;  // nao-exato desenhado: 0
     seg.tex_key = tkey;
@@ -2796,11 +2850,38 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     if ((full_cover || plan.sprite_quads) && !run_exact &&
         pass == 0)
       ++stats.rt21b_seed_run;
-    // rt53 causa5 seed/merge: bbox inteiro semeado/mesclado,
-    // sem gap de subrect marcado valido.
-    seg.subrects = {gs::gpu_rt54_expand_rect(run_region, fb_w, kGpuRtMaxH)};  // rt54 seed margem
-    seg.seed_color = true;
-    seg.seed_depth = seg.use_z || g.zwrite;
+    // rt67 C: seed so dst lido (blend exato/amplo, z rejeita,
+    // atest, fbmsk parcial) ou gap de merge (dirty maior que
+    // cobertura: triangulo/colapso/margem). Opaco full-cover
+    // exato (sprite/full-cover, run_exact, mascara cheia, sem
+    // rejeicao): sem seed, dirty = cobertura exata (run_subs,
+    // sem margem rt54 -- margem nao escrita mergearia lixo).
+    {
+      const bool dst_read67 = draw_abe || g.atest ||
+          plan.fbmsk != 0 || plan.pabe ||
+          (g.ztest && g.zfunc != 1u);
+      const bool exact_opaque67 = run_exact && !dst_read67 &&
+          seg.color_mask == 0xFu && pass == 0;
+      const bool seed_need67 = gs::gpu_rt67_seed_need(
+          dst_read67, !exact_opaque67,
+          g.ztest && g.zfunc != 1u, g.atest,
+          plan.fbmsk != 0, exact_opaque67);
+      if (!seed_need67) {
+        seg.subrects = run_subs;
+        seg.seed_color = false;
+        seg.seed_depth = false;
+        ++stats.rt67_seed_skip_exact;
+      } else {
+        // rt53 causa5: bbox inteiro semeado/mesclado, sem gap
+        // de subrect marcado valido.
+        seg.subrects = {gs::gpu_rt54_expand_rect(
+            run_region, fb_w, kGpuRtMaxH)};  // rt54 margem
+        seg.seed_color = true;
+        seg.seed_depth = seg.use_z || g.zwrite;
+        if (dst_read67) ++stats.rt67_seed_dst;
+        else ++stats.rt67_seed_gap;
+      }
+    }
     if (pass == 0) ++stats.rt53_seed_full;
     seg.depth_ensured =
         seg.seed_depth || (g.zwrite && run_exact);
@@ -2854,9 +2935,9 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     params.spr_org[0] = g.spr_x0; params.spr_org[1] = g.spr_y0;
     params.spr_org[2] = g.spr_exact ? 1 : 0;
     params.spr_org[3] = seg.blend_exact
-        ? int32_t(gpu_rt66_blend_pack(g.alpha_reg, g.pabe,
+        ? int32_t(gpu_rt67_blend_pack(g.alpha_reg, g.pabe,
                                       g.colclamp))
-        : 0;  // rt66 pack feedback
+        : 0;  // rt67 pack feedback
     seg.params = params;
     pend_segs.push_back(std::move(seg));
     ++segs_added;
@@ -3273,7 +3354,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
   for (size_t i = 0; i < pend_segs.size(); ++i) {
     const Seg& s = pend_segs[i];
     if (s.blend_exact) {
-      // rt66: copia GPU da regiao do RT p/ feedback na ordem
+      // rt67: copia GPU da regiao do RT p/ feedback na ordem
       // do cmdbuf (draws anteriores ja aplicados), barrier
       // dos dois lados; sem CPU/seed/readback.
       barrier_full(cb);
@@ -3284,7 +3365,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
       dkCmdBufCopyImage(cb, &color_view, &fr, &feedback_view,
                         &fr, 0);
       barrier_full(cb);
-      stats.rt66_exact_copy_kb +=
+      stats.rt67_exact_copy_kb +=
           uint64_t(s.region.area()) * 4 / 1024;
       // Render target segue ligado; rebind explicito pos-copy.
       dkCmdBufBindRenderTarget(cb, &color_view,
@@ -3446,7 +3527,9 @@ bool Deko3dSink::Impl::flush_aggregate() {
 // keep mantem epoch valido/limpo; senao invalida.
 bool Deko3dSink::Impl::materialize_slot(
     int slot_i, bool keep_epoch,
-    const std::vector<uint32_t>* only_pages) {
+    const std::vector<uint32_t>* only_pages,
+    const std::vector<GpuWriteRect>* read_rects,
+    bool read_complete) {
   if (slot_i == active_ && !flush_aggregate()) return false;
   GpuResidentState& rt = rt_[slot_i];
   if (!rt.has_dirty()) {
@@ -3492,6 +3575,43 @@ bool Deko3dSink::Impl::materialize_slot(
     // resto do dirty segue residente p/ a barreira real.
     // Particao exata clip+resto=rect (sem gap, sem overlap).
     ++stats.rt27_mat_partial_calls;
+    // rt67 B: clip pelo rect de leitura EXATO (nao celula de
+    // pagina) quando todo rect casa cor ou depth deste epoch
+    // no ciclo sem alias; resto segue dirty residente.
+    bool rt67_exact_clip = false;
+    if (read_rects && read_complete && !read_rects->empty()) {
+      std::vector<GpuRect> read_c, read_z;
+      bool all_match = true;
+      for (const GpuWriteRect& wr : *read_rects) {
+        if (gpu_write_rect_exact_for_plane(
+                wr, rt.fbp, rt.fbw, rt.frame_psm))
+          read_c.push_back(wr.rect);
+        else if (gpu_write_rect_exact_for_plane(
+                     wr, rt.zbp, rt.fbw, rt.zpsm))
+          read_z.push_back(wr.rect);
+        else
+          all_match = false;
+      }
+      if (all_match) {
+        rt67_exact_clip = true;
+        rects_c = gpu_rt67_clip_dirty_to_read(
+            rt.dirty_rects, read_c, &keep_c);
+        rects_z = gpu_rt67_clip_dirty_to_read(
+            rt.dirty_z_rects, read_z, &keep_z);
+        ++stats.rt67_clip_exact;
+        const int64_t total_px =
+            gpu_rects_area(gpu_rects_coalesce(rt.dirty_rects)) +
+            gpu_rects_area(gpu_rects_coalesce(rt.dirty_z_rects));
+        const int64_t clip_px = gpu_rects_area(rects_c) +
+                                gpu_rects_area(rects_z);
+        if (total_px > clip_px)
+          stats.rt67_clip_saved_px +=
+              uint64_t(total_px - clip_px);
+      } else {
+        ++stats.rt67_clip_page_fallback;
+      }
+    }
+    if (!rt67_exact_clip) {
     bool page_hit[512] = {};
     for (uint32_t pg : *only_pages) page_hit[pg & 511u] = true;
     auto clip_list = [&](const std::vector<GpuRect>& in,
@@ -3547,6 +3667,7 @@ bool Deko3dSink::Impl::materialize_slot(
         keep_z.clear();
       }
     }
+    }  // rt67 clip pagina (fallback)
   }
   const bool partial = !keep_c.empty() || !keep_z.empty();
   if (rects_c.empty() && rects_z.empty()) return !stats.dead;
@@ -3942,7 +4063,9 @@ std::vector<uint32_t> Deko3dSink::Impl::epoch_dirty_pages(
 }
 
 bool Deko3dSink::Impl::materialize_partial_ordered(
-    const std::vector<uint32_t>& pages, int* mats_out) {
+    const std::vector<uint32_t>& pages, int* mats_out,
+    const std::vector<GpuWriteRect>* read_rects,
+    bool read_complete) {
   if (mats_out) *mats_out = 0;
   std::vector<std::pair<uint32_t, uint32_t>> ranges;
   ranges.reserve(pages.size());
@@ -3977,7 +4100,9 @@ bool Deko3dSink::Impl::materialize_partial_ordered(
       ++stats.rt14_cross_full;
       if (mats_out) ++*mats_out;
     } else if (overlaps[n]) {
-      if (!materialize_slot(i, true, &pages)) return false;
+      if (!materialize_slot(i, true, &pages, read_rects,
+                            read_complete))
+        return false;
       if (mats_out) ++*mats_out;
     }
   }
@@ -4016,6 +4141,13 @@ bool Deko3dSink::submit_reason(const gs::GpuTriBatch& batch,
     im.touch_write.clear();
     im.touch_read.clear();
     im.touch_write_rects.clear();
+    im.touch_read_rects.clear();
+    im.touch_write_exact = false;
+    // rt67 pisca8: px do bbox recusado por classe.
+    ++im.stats.rt67_refusal_px_class[
+        gs::gpu_rt67_refusal_px_class(
+            int64_t(std::max(0, batch.bx1 - batch.bx0)) *
+            std::max(0, batch.by1 - batch.by0))];
     if (r == gs::GpuSinkRefusal::PremulClamp) {
       ++im.stats.rt12c_premul_refused;
       im.stats.rt12c_premul_alpha_reg = plan.alpha_reg;
@@ -4193,6 +4325,10 @@ void Deko3dSink::set_barrier_touch(
   impl_->touch_write = ranges;
   impl_->touch_read = ranges;
   impl_->touch_write_rects.clear();
+  impl_->touch_read_rects.clear();
+  impl_->touch_kind = gs::GpuRt67WriteKind::Unknown;
+  impl_->touch_write_exact = false;
+  impl_->touch_read_complete = false;
   impl_->touch_hint_set = true;
 }
 
@@ -4202,6 +4338,10 @@ void Deko3dSink::set_barrier_touch2(
   impl_->touch_write = write_ranges;
   impl_->touch_read = read_ranges;
   impl_->touch_write_rects.clear();
+  impl_->touch_read_rects.clear();
+  impl_->touch_kind = gs::GpuRt67WriteKind::Unknown;
+  impl_->touch_write_exact = false;
+  impl_->touch_read_complete = false;
   impl_->touch_hint_set = true;
 }
 
@@ -4212,6 +4352,27 @@ void Deko3dSink::set_barrier_touch3(
   impl_->touch_write = write_ranges;
   impl_->touch_read = read_ranges;
   impl_->touch_write_rects = write_rects;
+  impl_->touch_read_rects.clear();
+  impl_->touch_kind = gs::GpuRt67WriteKind::Unknown;
+  impl_->touch_write_exact = false;
+  impl_->touch_read_complete = false;
+  impl_->touch_hint_set = true;
+}
+
+void Deko3dSink::set_barrier_touch4(
+    const std::vector<std::pair<uint32_t, uint32_t>>& write_ranges,
+    const std::vector<std::pair<uint32_t, uint32_t>>& read_ranges,
+    const std::vector<gs::GpuWriteRect>& write_rects,
+    const std::vector<gs::GpuWriteRect>& read_rects,
+    gs::GpuRt67WriteKind kind, bool write_exact,
+    bool read_rects_complete) {
+  impl_->touch_write = write_ranges;
+  impl_->touch_read = read_ranges;
+  impl_->touch_write_rects = write_rects;
+  impl_->touch_read_rects = read_rects;
+  impl_->touch_kind = kind;
+  impl_->touch_write_exact = write_exact;
+  impl_->touch_read_complete = read_rects_complete;
   impl_->touch_hint_set = true;
 }
 
@@ -4258,10 +4419,18 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
     const auto wr = im.touch_write;
     const auto rd = im.touch_read;
     const auto wr_rects = im.touch_write_rects;
+    const auto rd_rects = im.touch_read_rects;
+    const auto kind67 = im.touch_kind;
+    const bool wo67 = im.touch_write_exact &&
+        gs::gpu_rt67_writeonly_exact(kind67, false,
+                                     !wr_rects.empty(), true);
+    const bool rd_complete67 = im.touch_read_complete;
     im.touch_hint_set = false;
     im.touch_write.clear();
     im.touch_read.clear();
     im.touch_write_rects.clear();
+    im.touch_read_rects.clear();
+    im.touch_write_exact = false;
     // Barreira fina (rt8) + parcial (rt14): epoch cujo dirty
     // cruza leitura/escrita materializa KEEP so os dirty
     // rects que cruzam as paginas do touch (mesmo argumento
@@ -4272,14 +4441,70 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
     // Materialize sem touch (present/Flush/ReadVram) segue
     // full abaixo. Escrita subtrai do valid dos dois epochs.
     bool any_mat = false;
-    std::vector<std::pair<uint32_t, uint32_t>> all = wr;
+    // rt67 A: leitura materializa (clip B); escrita write-only
+    // exata NAO materializa -- flush agregado (submit antes da
+    // escrita CPU) + subtract dirty∩rect cor/depth sem
+    // readback. Bbox triangulo nunca entra (kind prova).
+    std::vector<std::pair<uint32_t, uint32_t>> all =
+        wo67 ? std::vector<std::pair<uint32_t, uint32_t>>{} : wr;
     all.insert(all.end(), rd.begin(), rd.end());
     const std::vector<uint32_t> pages =
         gpu_page_ranges_to_pages(all);
     // Guard cross-epoch A-B-A dentro do helper (revisao rt14).
     int barrier_mats = 0;
-    if (!im.materialize_partial_ordered(pages, &barrier_mats))
+    if (!im.materialize_partial_ordered(
+            pages, &barrier_mats,
+            rd_rects.empty() ? nullptr : &rd_rects,
+            rd_complete67))
       return false;
+    if (wo67) {
+      if (!im.flush_aggregate()) return false;
+      ++im.stats.rt67_wo_barriers;
+      for (int i = 0; i < im.epochs_; ++i) {
+        GpuResidentState& rt = im.rt_[i];
+        if (!rt.key_valid) continue;
+        bool alias_fallback = false;
+        for (const GpuWriteRect& wrect : wr_rects) {
+          const bool match_c =
+              gpu_write_rect_exact_for_plane(
+                  wrect, rt.fbp, rt.fbw, rt.frame_psm);
+          const bool match_z =
+              gpu_write_rect_exact_for_plane(
+                  wrect, rt.zbp, rt.fbw, rt.zpsm);
+          if (!match_c && !match_z) {
+            // Rect nao casa plano: se paginas cruzam dirty,
+            // alias possivel -> materializa (fallback contado,
+            // antes da escrita CPU, ordem intacta).
+            std::vector<uint32_t> wp;
+            gpu_write_rect_pages(wrect, wp);
+            std::vector<std::pair<uint32_t, uint32_t>> wrg;
+            for (uint32_t pg : wp) wrg.push_back({pg, pg + 1u});
+            if (im.epoch_dirty_overlaps(i, wrg))
+              alias_fallback = true;
+            continue;
+          }
+          if (match_c)
+            im.stats.rt67_wo_sub_px += uint64_t(
+                gs::gpu_rt67_subtract_dirty_rect(
+                    rt.dirty_rects, wrect.rect));
+          if (match_z)
+            im.stats.rt67_wo_sub_px += uint64_t(
+                gs::gpu_rt67_subtract_dirty_rect(
+                    rt.dirty_z_rects, wrect.rect));
+        }
+        rt.dirty = gpu_rects_union(rt.dirty_rects);
+        rt.dirty_z = gpu_rects_union(rt.dirty_z_rects);
+        if (alias_fallback) {
+          ++im.stats.rt67_wo_fallback;
+          int fm = 0;
+          const std::vector<uint32_t> wpages =
+              gpu_page_ranges_to_pages(wr);
+          if (!im.materialize_partial_ordered(wpages, &fm))
+            return false;
+          barrier_mats += fm;
+        }
+      }
+    }
     any_mat = barrier_mats > 0;
     im.stats.barrier_keeps += uint64_t(barrier_mats);
     im.stats.rt14_barrier_partial += uint64_t(barrier_mats);
@@ -4297,6 +4522,8 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
   im.touch_write.clear();
   im.touch_read.clear();
   im.touch_write_rects.clear();
+  im.touch_read_rects.clear();
+  im.touch_write_exact = false;
   const bool keep = !gs::gpu_barrier_invalidates(reason);
   const bool ok = im.materialize_all(keep);
   // Sem hint de touch, escrita CPU/xfer/flagoff e desconhecida:
@@ -5154,20 +5381,43 @@ bool Deko3dSink::direct_present_prepare5(
                             DkInvalidateFlags_Descriptors |
                             DkInvalidateFlags_Zcull);
       };
-      // rt27b duas fases: RT->staging, fence, amostra nz na
-      // CPU, so entao staging->held. Snapshot preto/parcial
-      // (seed de VRAM preta, cenario preto que volta) e
-      // rejeitado ANTES de sobrescrever o held bom.
+      // rt67 D duas fases: amostra (linhas y%8 RT->staging,
+      // mesmos pontos nz/celula do rt27b/28b), fence, gate
+      // snapblack, so entao CopyImage GPU->GPU RT->held.
+      // Snapshot preto/parcial rejeitado ANTES de sobrescrever
+      // o held bom; sem staging do frame inteiro.
       auto submit_snap = [&](bool to_held) {
         DkCmdBuf c2 = im.cmdbuf;
         dkCmdBufClear(c2);
         dkCmdBufAddMemory(c2, im.cmd_mem, slot * kCmdSlotBytes,
                           kCmdSlotBytes);
         barrier_full(c2);
-        if (to_held)
-          dkCmdBufCopyBufferToImage(c2, &buf, &held_view, &rect, 0);
-        else
+        if (to_held) {
+          if (im.rt67_snap_copyimage_ok) {
+            dkCmdBufCopyImage(c2, &rt_view, &rect, &held_view,
+                              &rect, 0);
+            ++im.stats.rt67_snap_copyimage;
+          } else {
+            dkCmdBufCopyBufferToImage(c2, &buf, &held_view,
+                                      &rect, 0);
+          }
+        } else if (im.rt67_snap_copyimage_ok) {
+          uint32_t row = 0;
+          for (int y = 0; y < h; y += 8, ++row) {
+            const DkImageRect srect{0, uint32_t(y), 0,
+                                    uint32_t(w), 1, 1};
+            const DkCopyBuf sbuf{
+                staging_gpu + kOffColor +
+                    uint64_t(row) * uint32_t(w) * 4,
+                0, 0};
+            dkCmdBufCopyImageToBuffer(c2, &rt_view, &srect,
+                                      &sbuf, 0);
+          }
+          im.stats.rt67_snap_sample_kb +=
+              uint64_t(row) * uint32_t(w) * 4 / 1024;
+        } else {
           dkCmdBufCopyImageToBuffer(c2, &rt_view, &rect, &buf, 0);
+        }
         barrier_full(c2);
         const DkCmdList l2 = dkCmdBufFinishList(c2);
         std::unique_lock<std::mutex> lock;
@@ -5209,7 +5459,11 @@ bool Deko3dSink::direct_present_prepare5(
             const int cell = (y * 4 / h) * 4 + (x * 4 / w);
             ++snap_sampled;
             ++cell_sampled[cell];
-            if (px[size_t(y) * w + x] & 0x00FFFFFFu) {
+            const size_t row_off =
+                im.rt67_snap_copyimage_ok
+                    ? size_t(y / 8) * w
+                    : size_t(y) * w;
+            if (px[row_off + x] & 0x00FFFFFFu) {
               ++snap_nz;
               ++cell_nz[cell];
             }
@@ -5217,6 +5471,8 @@ bool Deko3dSink::direct_present_prepare5(
       }
       im.stats.rt27_snap_nz_last = snap_nz;
       im.stats.rt27_snap_sampled_last = snap_sampled;
+      im.stats.rt67_snap_nz_pct =
+          snap_sampled ? snap_nz * 100 / snap_sampled : 0;
       uint64_t cell_min_pct = 100;
       bool cell_black = false;
       for (int c = 0; c < 16; ++c) {
@@ -5639,7 +5895,7 @@ int run_isolated_gpu_bringup(DkDevice device, DkQueue queue,
     dkImageDescriptorInitialize(
         reinterpret_cast<DkImageDescriptor*>(
             desc + sizeof(DkImageDescriptor)),
-        &tex_view, false, false);  // rt66 uDst dummy bringup
+        &tex_view, false, false);  // rt67 uDst dummy bringup
     uint32_t* tex_px =
         reinterpret_cast<uint32_t*>(staging + 0x122000);
     for (int i = 0; i < 64 * 64; ++i) tex_px[i] = 0xFF00FFFFu;

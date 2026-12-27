@@ -97,7 +97,7 @@ class GsNovoBackend final : public GSRasterBackend {
  public:
   GsNovoBackend() : core_(vram_) {
     // rt56d: limite do held configuravel sem rebuild:
-    // URBAN_HELD_MAX_AGE=<presents> (clamp 12..600, def 180 rt66).
+    // URBAN_HELD_MAX_AGE=<presents> (clamp 12..600, def 180 rt67).
     if (const char* e = std::getenv("URBAN_HELD_MAX_AGE"))
       held_gate_.configure_max_age(
           uint64_t(std::strtoull(e, nullptr, 10)));
@@ -110,7 +110,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);  // invalida epoch
     vram_.clear(0);
     stats_ = GsNovoBackendStats{};
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_gate_.reset(); rt43_snap_content_valid_ = false; rt66_last_counted_valid_ = false; held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_gate_.reset(); rt43_snap_content_valid_ = false; rt67_last_counted_valid_ = false; held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     gif_capture_.clear();
     has_vsync_ = false;
     latest_dispfb1_ = 0;
@@ -127,7 +127,7 @@ class GsNovoBackend final : public GSRasterBackend {
     core_.reset_stats();
     core_.flush_gpu_batch(GpuFlushReason::FlagOff);
     vram_.clear(0);
-    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_gate_.reset(); rt43_snap_content_valid_ = false; rt66_last_counted_valid_ = false; held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
+    raw_batch_.clear(); raw_tail_size_=0; scanout_latch_.reset(); present_gate_.reset(); source_tracker_.reset(); direct_hyst_.reset(); held_gate_.reset(); rt43_snap_content_valid_ = false; rt67_last_counted_valid_ = false; held_frame_.clear(); held_age_=0; held_w_=held_h_=0;
     dirty_ = true;
   }
 
@@ -353,7 +353,7 @@ class GsNovoBackend final : public GSRasterBackend {
           ++stats_.rt23_phase_complete;
           stats_.rt29_draw_streak = 0;
         }
-        if (gpu_rt63_held_black_guard(choice.fbp, choice.fbw)) held_gate_.invalidate(); // rt66 fbp0 legitimo
+        if (gpu_rt63_held_black_guard(choice.fbp, choice.fbw)) held_gate_.invalidate(); // rt67 fbp0 legitimo
         const GpuDirectPresentMode pmode_gate39 = held_gate_.decide(
             drawing_phase, stats_.present_count, choice.fbp,
             choice.fbw, choice.psm, int(w), int(h));
@@ -428,6 +428,7 @@ class GsNovoBackend final : public GSRasterBackend {
           // antes de qualquer prepare/direct; resolve neste
           // mesmo present (ok materializado/cache/fail).
           ++rt56_blocked_partial_;
+          ++rt67_snap_inc_blocked_;  // rt67 pisca5
           ++rt56d_cpu_fallback_attempt_;
           rt56d_cpu_fallback_pending_ = true;
         }
@@ -439,26 +440,36 @@ class GsNovoBackend final : public GSRasterBackend {
                 choice.fbp, choice.fbw, choice.psm, int(w), int(h),
                 view_buf, pmode23, &snap_state27);
         if (!prepared) {
+          ++rt67_snap_inc_prepare_;  // rt67 pisca5
           ++stats_.rt11_direct_prepare_fail;
           direct_hyst_.note_prepare_fail();  // rt21
         }
-        const bool rt66_unique_candidate = prepared &&
-            gpu_rt66_unique_direct_candidate(
+        const bool rt67_unique_candidate = prepared &&
+            gpu_rt67_unique_direct_candidate(
                 drawing_phase, pmode23, rt44_decision.kind,
                 snap_state27,
-                !rt66_last_counted_valid_ ||
-                    content_seq_ != rt66_last_counted_content_);
+                !rt67_last_counted_valid_ ||
+                    content_seq_ != rt67_last_counted_content_);
         const bool cb_ok = prepared && direct_present_cb_(
-            view_buf, w, h, rt66_unique_candidate);
-        if (cb_ok && rt66_unique_candidate) {
-          rt66_last_counted_content_ = content_seq_;
-          rt66_last_counted_valid_ = true;
+            view_buf, w, h, rt67_unique_candidate);
+        if (cb_ok && rt67_unique_candidate) {
+          rt67_last_counted_content_ = content_seq_;
+          rt67_last_counted_valid_ = true;
         }
         if (cb_ok && drawing_phase &&
             pmode23 == GpuDirectPresentMode::Live)
           ++rt56_live_partial_;  // gate exige 0
         if (cb_ok) {  // rt38 transicao fonte/chave/epoch-cand
           const int cur38 = int(pmode23);
+          if (rt67_prev_source_mode_ >= 0 &&
+              rt67_prev_source_mode_ != cur38)
+            ++rt67_source_switch_;  // rt67 pisca6
+          rt67_prev_source_mode_ = cur38;
+          if ((pmode23 == GpuDirectPresentMode::Held ||
+               snap_state27 == 2) &&
+              rt43_snap_content_valid_ &&
+              content_seq_ != rt43_snap_content_)
+            ++rt67_hud_divergent_;  // rt67 pisca7
           if (gpu_rt38_source_transition(rt38_prev_mode_, cur38))
             ++rt38_mode_trans_;
           if (rt38_prev_mode_ >= 0 &&
@@ -561,9 +572,11 @@ class GsNovoBackend final : public GSRasterBackend {
               // rt27b preto rejeitado: held velho segue, idade
               // nao renova (teto 3 limita o congelamento).
               ++stats_.rt27_snap_black;
+              ++rt67_snap_inc_black_;  // rt67 pisca5
             } else {
               held_gate_.invalidate();
               ++stats_.rt23_snap_invalid;
+              ++rt67_snap_inc_invalid_;  // rt67 pisca5
             }
           } else if (pmode23 == GpuDirectPresentMode::Held) {
             ++stats_.rt23_held_shown;
@@ -612,7 +625,7 @@ class GsNovoBackend final : public GSRasterBackend {
           frame.displayFbp = fbp; frame.sourceFbp = choice.fbp;
           frame.usedPreferred = request.hasPreferredSource;
           frame.gpuPresented = true;
-          frame.newContent = rt66_unique_candidate;
+          frame.newContent = rt67_unique_candidate;
           frame.contentSeq = content_seq_;
           return frame;
         }
@@ -832,7 +845,7 @@ class GsNovoBackend final : public GSRasterBackend {
     // (present<=3); durante o desenho segura o ultimo completo. Present
     // preto (nz<=32) tambem segura o ultimo bom em vez de piscar.
     const std::vector<uint32_t>* out = &rgba;
-    bool rt66_fresh_scanout = false;
+    bool rt67_fresh_scanout = false;
     bool frame_suspect = false;  // rt21: nunca adota held/cache
     {
       // rt21: guard vale p/ QUALQUER fonte do fallback (antes
@@ -891,7 +904,7 @@ class GsNovoBackend final : public GSRasterBackend {
                      held_frame_.size() != rgba.size(),
                      held_age_)) {
         held_frame_.swap(rgba); out = &held_frame_;
-        rt66_fresh_scanout = true;  // adotado completo fresco
+        rt67_fresh_scanout = true;  // adotado completo fresco
         held_w_ = w; held_h_ = h; held_age_ = 0;
         present_gate_.note_cpu_held();
       } else if (is_frame0 && present_gate_.held_usable() &&
@@ -903,7 +916,7 @@ class GsNovoBackend final : public GSRasterBackend {
         out = &held_frame_; ++held_age_;
       } else {
         out = &rgba;
-        rt66_fresh_scanout = copy_phase;
+        rt67_fresh_scanout = copy_phase;
         if (!held_frame_.empty()) ++held_age_;  // guard envelhece
       }
       if (frame_suspect) ++stats_.rt21_suspect_not_adopted;
@@ -1306,13 +1319,13 @@ class GsNovoBackend final : public GSRasterBackend {
     frame.sourceFbp = presented_fbp;
     frame.usedPreferred = request.hasPreferredSource;
     frame.gpuPresented = false;
-    frame.newContent = gpu_rt66_unique_software_candidate(
-        rt66_fresh_scanout, frame_suspect,
-        !rt66_last_counted_valid_ ||
-            content_seq_ != rt66_last_counted_content_);
+    frame.newContent = gpu_rt67_unique_software_candidate(
+        rt67_fresh_scanout, frame_suspect,
+        !rt67_last_counted_valid_ ||
+            content_seq_ != rt67_last_counted_content_);
     if (frame.newContent) {
-      rt66_last_counted_content_ = content_seq_;
-      rt66_last_counted_valid_ = true;
+      rt67_last_counted_content_ = content_seq_;
+      rt67_last_counted_valid_ = true;
     }
     frame.contentSeq = content_seq_;
     { const uint8_t* ob = reinterpret_cast<const uint8_t*>(out->data());
@@ -1549,9 +1562,9 @@ class GsNovoBackend final : public GSRasterBackend {
         barrier_cum41 >= rt42_prev_barrier_
             ? barrier_cum41 - rt42_prev_barrier_ : barrier_cum41;
     rt42_prev_barrier_ = barrier_cum41;
-    char line[1408];
+    char line[2048];
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt66 id=rt66-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt67 id=rt67-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1564,14 +1577,15 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt23=draw%llu/complete%llu/held%llu/snap%llu/stale%llu/snapinv%llu "
       "rt24_held_age=%llu/%llu snapblack_win=%llu "
       "stale_win=%llu/%llu/%llu drawstreak_max=%llu "
-      "rt66=grace%llu/graceinv%llu/directoff%llu "
-      "rt66trans=mode%llu/key%llu/cand%llu "
-      "rt66swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
-      "rt66win=snapc%llu/snapd%llu/newc%llu "
-      "rt66=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
-      "rt66win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
-      "rt66state=false_ok%llu/true_ok%llu "
-      "rt66part_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_cache%llu/cpu_fail%llu/renew_complete%llu/max_age%llu\n",
+      "rt67=grace%llu/graceinv%llu/directoff%llu "
+      "rt67trans=mode%llu/key%llu/cand%llu "
+      "rt67swap=disp%llu/swap%llu/corr%llu/snapc%llu/snapd%llu/new%llu/newc%llu/agemax%llu "
+      "rt67win=snapc%llu/snapd%llu/newc%llu "
+      "rt67=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu/agewin%llu "
+      "rt67win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
+      "rt67state=false_ok%llu/true_ok%llu "
+      "rt67part_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_cache%llu/cpu_fail%llu/renew_complete%llu/max_age%llu "
+      "rt67pisca_win=snap_inc_blocked%llu/snap_inc_black%llu/snap_inc_invalid%llu/snap_inc_prepare%llu/source_switch%llu/hud_divergent%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1686,7 +1700,19 @@ class GsNovoBackend final : public GSRasterBackend {
                            rt56d_prev_cpu_fail_),
       (unsigned long long)(rt56d_renew_complete_ -
                            rt56d_prev_renew_),
-      (unsigned long long)held_gate_.max_age_presents);
+      (unsigned long long)held_gate_.max_age_presents,
+      (unsigned long long)(rt67_snap_inc_blocked_ -
+                           rt67_prev_snap_blocked_),
+      (unsigned long long)(rt67_snap_inc_black_ -
+                           rt67_prev_snap_black_),
+      (unsigned long long)(rt67_snap_inc_invalid_ -
+                           rt67_prev_snap_invalid_),
+      (unsigned long long)(rt67_snap_inc_prepare_ -
+                           rt67_prev_snap_prepare_),
+      (unsigned long long)(rt67_source_switch_ -
+                           rt67_prev_source_switch_),
+      (unsigned long long)(rt67_hud_divergent_ -
+                           rt67_prev_hud_divergent_));
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);
@@ -1727,6 +1753,12 @@ class GsNovoBackend final : public GSRasterBackend {
     rt56d_prev_cpu_cache_ = rt56d_cpu_fallback_cache_;
     rt56d_prev_cpu_fail_ = rt56d_cpu_fallback_fail_;
     rt56d_prev_renew_ = rt56d_renew_complete_;
+    rt67_prev_snap_blocked_ = rt67_snap_inc_blocked_;
+    rt67_prev_snap_black_ = rt67_snap_inc_black_;
+    rt67_prev_snap_invalid_ = rt67_snap_inc_invalid_;
+    rt67_prev_snap_prepare_ = rt67_snap_inc_prepare_;
+    rt67_prev_source_switch_ = rt67_source_switch_;
+    rt67_prev_hud_divergent_ = rt67_hud_divergent_;
     rt43_age_win_max_ = 0;
     rt22_prev_direct_ = stats_.direct_frame;
     rt22_prev_prepare_fail_ = stats_.rt11_direct_prepare_fail;
@@ -1782,8 +1814,8 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t latest_display2_ = 0;
   uint64_t latest_pmode_ = 0;
   uint64_t content_seq_ = 0;
-  uint64_t rt66_last_counted_content_ = 0;
-  bool rt66_last_counted_valid_ = false;
+  uint64_t rt67_last_counted_content_ = 0;
+  bool rt67_last_counted_valid_ = false;
   bool dirty_ = true;
   uint64_t last_scanout_key_ = ~0ull;
   std::vector<uint32_t> held_frame_;
@@ -1812,6 +1844,16 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt56_held_shown_ = 0, rt56_blocked_partial_ = 0;
   uint64_t rt56_live_partial_ = 0;
   uint64_t rt56_prev_held_ = 0, rt56_prev_blocked_ = 0;
+  // rt67 pisca5-7: motivo snapshot incompleto, troca de
+  // fonte present, HUD/conteudo divergente held x snapshot.
+  uint64_t rt67_snap_inc_blocked_ = 0, rt67_snap_inc_black_ = 0;
+  uint64_t rt67_snap_inc_invalid_ = 0, rt67_snap_inc_prepare_ = 0;
+  uint64_t rt67_source_switch_ = 0, rt67_hud_divergent_ = 0;
+  uint64_t rt67_prev_snap_blocked_ = 0, rt67_prev_snap_black_ = 0;
+  uint64_t rt67_prev_snap_invalid_ = 0, rt67_prev_snap_prepare_ = 0;
+  uint64_t rt67_prev_source_switch_ = 0;
+  uint64_t rt67_prev_hud_divergent_ = 0;
+  int rt67_prev_source_mode_ = -1;
   uint64_t rt56_prev_live_ = 0;
   uint64_t rt56d_cpu_fallback_attempt_ = 0;
   uint64_t rt56d_cpu_fallback_ok_ = 0;

@@ -3215,3 +3215,26 @@ exigiu overload compat card legado newFrame=false).
 NRO entrega-jogo/urban-gpu-rt66.nro sha256
 c55974ccfbda05a186f542e6fb374dd85097c6a5e21d62c852f9db1a8321b47e
 90964024 B. NAO entregue, correcao NAO declarada, pai/GPT.
+
+## rt67 (26/12/2026, tudo combinada; NAO entregue)
+Joao rt66 log iv95 gate OK pacing med72/max136 unique
+combate4-9 seed97988 rb80639 copy8001 exact414, quit
+hang ABA0 GIF congelado SIGNAL ackado wake9 sem efeito,
+pisca residual. rt67 id=rt67-tudo-combinada: quadro novo
+A barrier leitura/escrita write-only exato subtract
+dirty sem readback (tri bbox nunca), B clip leitura
+exato A-B-A intacta, C seed so dst/gap opaco full-cover
+sem seed truth64, D snapshot CopyImage provado
+RGBA8/dims/flags iguais snapblack amostrado mesmo gate;
+quit1-6 trace ring/EOP/handler/ack0-4/IMR/vsint
+desmascarado/CD stream/CHCR/wake so com fonte, sem
+ABA/fabricar; pisca1-8 held180 grace3 Live parcial
+bloqueado black fbw HUD inteiro amplo dual exact
+nao-amplo + contadores snap_inc/source_switch/
+hud_divergent/nz%/refpx. Host OK exact2016 amplo197
+golden D1195719, gate check_rt67 rejeita iv95 passa
+sintetico. Build Switch PENDENTE: /opt/devkitpro ausente
+e arvore de build sinalizada nao executada sem
+aprovacao; NRO rt67 nao gerado. NAO entregue, correcao
+quit/pisca NAO declarada, pai/GPT. Rollback rt60 visual
+rt63 desempenho rt66 f26369e.

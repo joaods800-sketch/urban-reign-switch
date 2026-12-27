@@ -2342,7 +2342,7 @@ void ps2xGsStallDiag(char *out, size_t outSize)
     size_t bytes = 0;
     for (const auto &packet : g_stall.queue)
         bytes += packet.size();
-    std::snprintf(out, outSize, "stall(active=%d queue=%zu bytes=%zu replaying=%d gifCont=%d) rt66stall(selfheal=%llu queued=%llu cont_loops=%u cont_reg=%u)",
+    std::snprintf(out, outSize, "stall(active=%d queue=%zu bytes=%zu replaying=%d gifCont=%d) rt67stall(selfheal=%llu queued=%llu cont_loops=%u cont_reg=%u)",
                   g_stall.active ? 1 : 0, g_stall.queue.size(), bytes, t_stallReplaying ? 1 : 0,
                   g_gifCont.active ? 1 : 0,
                   static_cast<unsigned long long>(g_rt57StallSelfHeal.load(std::memory_order_relaxed)),

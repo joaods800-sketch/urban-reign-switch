@@ -194,12 +194,12 @@ static void test_fog_and_validate() {
   CHECK(gpu_plan_validate(q) == GpuSinkRefusal::Fbmsk);
   q = p; q.abe = true; q.pabe = true;
   q.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
-  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt66 PABE exato
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt67 PABE exato
   q = p; q.abe = true; q.colclamp = false;
   q.alpha_reg = alpha_reg(0, 1, 0, 1, 0);
-  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt66 COLCLAMP exato
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt67 COLCLAMP exato
   q = p; q.abe = true; q.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // C=Ad
-  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt66 C=Ad exato
+  CHECK(gpu_plan_validate(q) == GpuSinkRefusal::None);  // rt67 C=Ad exato
   // Log z1hu: atlas combate T4 512x1024 recusava TexTooBig.
   q = p; q.texture.present = true; q.texture.tex0.tw = 9;   // 512
   q.texture.tex0.th = 10; q.texture.tex0.psm = sw::PSMT4;   // 1024
@@ -281,7 +281,7 @@ static void test_tier_gate() {
   b.st.alpha_reg = alpha_reg(0, 1, 0, 1, 0);  // blend real dual
   CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
   CHECK(p.abe);
-  b.st.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // rt66 C=Ad exato
+  b.st.alpha_reg = alpha_reg(0, 1, 1, 1, 0);  // rt67 C=Ad exato
   CHECK(gpu_plan_from_batch_gated(b, p) == GpuSinkRefusal::None);
   b.st.alpha_reg = 0xa;
   // WMS=3 REGION_REPEAT mascara MINU=15 origem MAXU=16;
@@ -877,7 +877,7 @@ static void test_rt11_pure() {
     g0.ztest = g1.ztest = true; g0.zfunc = g1.zfunc = 2;
     b.tri_segs = {g0, g1};
     GpuDrawPlan p;
-    // rt66: pabe no 2o segmento desenha exato feedback.
+    // rt67: pabe no 2o segmento desenha exato feedback.
     CHECK(gpu_plan_from_batch_gated(b, p) ==
           GpuSinkRefusal::None);
     b.tri_segs[1].pabe = false;
@@ -3614,7 +3614,7 @@ static void test_rt28_pure() {
   CHECK(!gpu_rt63_window_ok(7,7,7,0,0,0,240));  // rt63 240 bloqueado GPT
   CHECK(gpu_rt63_overlay_key(124,9)==gpu_rt63_overlay_key(129,5));
   CHECK(gpu_rt63_overlay_key(124,9)!=gpu_rt63_overlay_key(134,9));
-  // rt66 FPS unico: 16 presents/500ms, novo a cada 4o =
+  // rt67 FPS unico: 16 presents/500ms, novo a cada 4o =
   // presented32 unique8; janela so repetidos unique0.
   { GpuPresentedFpsMeter m;
     CHECK(!m.note_present(1000000,true));
@@ -3628,26 +3628,26 @@ static void test_rt28_pure() {
     CHECK(m.fps==4); CHECK(m.unique_fps==0);
     CHECK(m.total==18); CHECK(m.unique_total==4); }
   // Candidato unico: held/recaptura/preto/live/cache nao.
-  CHECK(gpu_rt66_unique_direct_candidate(
+  CHECK(gpu_rt67_unique_direct_candidate(
       false,GpuDirectPresentMode::SnapshotLive,
       GpuRt43fCaptureKind::NormalSnapshot,1,true));
-  CHECK(!gpu_rt66_unique_direct_candidate(
+  CHECK(!gpu_rt67_unique_direct_candidate(
       true,GpuDirectPresentMode::Held,
       GpuRt43fCaptureKind::None,1,true));
-  CHECK(!gpu_rt66_unique_direct_candidate(
+  CHECK(!gpu_rt67_unique_direct_candidate(
       true,GpuDirectPresentMode::SnapshotLive,
       GpuRt43fCaptureKind::Recapture,1,true));
-  CHECK(!gpu_rt66_unique_direct_candidate(
+  CHECK(!gpu_rt67_unique_direct_candidate(
       false,GpuDirectPresentMode::SnapshotLive,
       GpuRt43fCaptureKind::NormalSnapshot,2,true));
-  CHECK(!gpu_rt66_unique_direct_candidate(
+  CHECK(!gpu_rt67_unique_direct_candidate(
       false,GpuDirectPresentMode::SnapshotLive,
       GpuRt43fCaptureKind::NormalSnapshot,1,false));
-  CHECK(gpu_rt66_unique_software_candidate(true,false,true));
-  CHECK(!gpu_rt66_unique_software_candidate(false,false,true));
-  CHECK(!gpu_rt66_unique_software_candidate(true,true,true));
-  CHECK(gpu_rt66_overlay_key(0)==1);
-  CHECK(gpu_rt66_overlay_key(30)!=gpu_rt66_overlay_key(31));
+  CHECK(gpu_rt67_unique_software_candidate(true,false,true));
+  CHECK(!gpu_rt67_unique_software_candidate(false,false,true));
+  CHECK(!gpu_rt67_unique_software_candidate(true,true,true));
+  CHECK(gpu_rt67_overlay_key(0)==1);
+  CHECK(gpu_rt67_overlay_key(30)!=gpu_rt67_overlay_key(31));
   CHECK(!gpu_rt63_window_ok(7,7,7,0,0,0,90));
   CHECK(!gpu_rt63_window_ok(7,7,0,7,0,0,180));
   CHECK(gpu_rt63_draw_window_eligible(107,155078));
@@ -3712,12 +3712,12 @@ static void test_rt28_pure() {
       }
     CHECK(safe_n > 0);
     std::printf("rt63 blend gpu safe combos=%d\n", safe_n); }
-  // rt66 residente completo: feedback exato TODA equacao
+  // rt67 residente completo: feedback exato TODA equacao
   // valida (0x44 As>128, premul, C=Ad, beta=1+C/128, PABE,
   // COLCLAMP=0) bit-identico a gs_alpha_blend_eq.
-  CHECK(gpu_rt66_blend_exact(true, 0x44));
-  CHECK(!gpu_rt66_blend_refuse(true, 0x44));
-  CHECK(gpu_rt66_blend_refuse(true, 0xFF));  // invalida
+  CHECK(gpu_rt67_blend_exact(true, 0x44));
+  CHECK(!gpu_rt67_blend_refuse(true, 0x44));
+  CHECK(gpu_rt67_blend_refuse(true, 0xFF));  // invalida
   { int exact_n = 0;
     const uint32_t srcs[] = {0u, 0xFFFFFFFFu, 0x80102030u,
                              0xC8FF00FFu, 0xFF010203u,
@@ -3730,53 +3730,106 @@ static void test_rt28_pure() {
        for (int pabe=0;pabe<2;++pabe)
         for (int cc=0;cc<2;++cc) {
           const uint64_t reg = alpha_reg(a,b,c,d,fix);
-          if (!gpu_rt66_blend_exact(true, reg)) continue;
+          if (!gpu_rt67_blend_exact(true, reg)) continue;
           ++exact_n;
-          const uint32_t pack = gpu_rt66_blend_pack(
+          const uint32_t pack = gpu_rt67_blend_pack(
               reg, pabe != 0, cc != 0);
           for (uint32_t src: srcs) for (uint32_t dst: dsts) {
             const uint32_t exact = gs_alpha_blend_eq(
                 src, dst, decode_alpha(reg), cc != 0,
                 pabe != 0);
-            CHECK(gpu_rt66_blend_exact_model(src, dst, pack)
+            CHECK(gpu_rt67_blend_exact_model(src, dst, pack)
                   == exact);
           }
         }
     CHECK(exact_n > 0);
-    std::printf("rt66 blend exact combos=%d\n", exact_n); }
-  // rt66 combinada: amplo dual sem copia (HUD/pacing rt63),
+    std::printf("rt67 blend exact combos=%d\n", exact_n); }
+  // rt67 combinada: amplo dual sem copia (HUD/pacing rt63),
   // exact so nao-amplo (0x44); shadow SERVE proibido/cap/
   // diff amostrado; quit watchdog devido.
-  CHECK(gpu_rt66_blend_exact_needed(true, 0x44));
-  CHECK(!gpu_rt66_blend_amplo_dual(true, 0x44));
+  CHECK(gpu_rt67_blend_exact_needed(true, 0x44));
+  CHECK(!gpu_rt67_blend_amplo_dual(true, 0x44));
   { int amplo_dual_n = 0, exact_needed_n = 0;
     for (int a=0;a<3;++a) for (int b=0;b<3;++b)
      for (int d=0;d<3;++d) for (int c=0;c<3;++c)
       for (int fix : {0, 32, 64, 96, 128, 192, 255}) {
         const uint64_t reg = alpha_reg(a,b,c,d,fix);
-        const bool amplo = gpu_rt66_blend_amplo_dual(true, reg);
-        const bool needed = gpu_rt66_blend_exact_needed(true, reg);
+        const bool amplo = gpu_rt67_blend_amplo_dual(true, reg);
+        const bool needed = gpu_rt67_blend_exact_needed(true, reg);
         CHECK(!(amplo && needed));  // nunca copia no amplo
         if (amplo) ++amplo_dual_n;
         if (needed) ++exact_needed_n;
       }
     CHECK(amplo_dual_n > 0); CHECK(exact_needed_n > 0);
-    std::printf("rt66 amplo_dual=%d exact_needed=%d\n",
+    std::printf("rt67 amplo_dual=%d exact_needed=%d\n",
                 amplo_dual_n, exact_needed_n); }
-  CHECK(!gpu_rt66_shadow_serve_allowed());
-  CHECK(gpu_rt66_shadow_feed_ok(true,false,0,1024));
-  CHECK(!gpu_rt66_shadow_feed_ok(false,false,0,1024));
-  CHECK(!gpu_rt66_shadow_feed_ok(true,true,0,1024));
-  CHECK(!gpu_rt66_shadow_feed_ok(true,false,
+  CHECK(!gpu_rt67_shadow_serve_allowed());
+  CHECK(gpu_rt67_shadow_feed_ok(true,false,0,1024));
+  CHECK(!gpu_rt67_shadow_feed_ok(false,false,0,1024));
+  CHECK(!gpu_rt67_shadow_feed_ok(true,true,0,1024));
+  CHECK(!gpu_rt67_shadow_feed_ok(true,false,
         kRt65ShadowQueueCapBytes,1));
-  CHECK(gpu_rt66_shadow_diff_sample(0));
-  CHECK(gpu_rt66_shadow_diff_sample(64));
-  CHECK(!gpu_rt66_shadow_diff_sample(63));
-  CHECK(gpu_rt66_quit_watchdog_due(65,1));
-  CHECK(!gpu_rt66_quit_watchdog_due(0,1));
-  CHECK(gpu_rt66_blend_window_ok(10,0,0,0));
-  CHECK(!gpu_rt66_blend_window_ok(0,0,0,0));
-  CHECK(!gpu_rt66_blend_window_ok(10,1,0,0));
+  CHECK(gpu_rt67_shadow_diff_sample(0));
+  CHECK(gpu_rt67_shadow_diff_sample(64));
+  CHECK(!gpu_rt67_shadow_diff_sample(63));
+  CHECK(gpu_rt67_quit_watchdog_due(65,1));
+  CHECK(!gpu_rt67_quit_watchdog_due(0,1));
+  CHECK(gpu_rt67_blend_window_ok(10,0,0,0));
+  CHECK(!gpu_rt67_blend_window_ok(0,0,0,0));
+  CHECK(!gpu_rt67_blend_window_ok(10,1,0,0));
+  // rt67 quadro novo A: write-only truth (tri bbox nunca).
+  CHECK(gpu_rt67_writeonly_exact(GpuRt67WriteKind::XferDir0,false,true,true));
+  CHECK(gpu_rt67_writeonly_exact(GpuRt67WriteKind::SpriteRect,false,true,true));
+  CHECK(gpu_rt67_writeonly_exact(GpuRt67WriteKind::ConstFillRect,false,true,true));
+  CHECK(gpu_rt67_writeonly_exact(GpuRt67WriteKind::ClearRect,false,true,true));
+  CHECK(!gpu_rt67_writeonly_exact(GpuRt67WriteKind::TriangleBbox,false,true,true));
+  CHECK(!gpu_rt67_writeonly_exact(GpuRt67WriteKind::SpriteRect,true,true,true));
+  CHECK(!gpu_rt67_writeonly_exact(GpuRt67WriteKind::XferDir0,false,false,true));
+  CHECK(!gpu_rt67_writeonly_exact(GpuRt67WriteKind::XferDir0,false,true,false));
+  CHECK(!gpu_rt67_writeonly_exact(GpuRt67WriteKind::Unknown,false,true,true));
+  { // A subtract dirty∩rect + B clip leitura exato
+    std::vector<GpuRect> dirty{{0,0,100,100}};
+    CHECK(gpu_rt67_subtract_dirty_rect(dirty,{10,10,60,60})==2500);
+    CHECK(gpu_rects_area(dirty)==7500);
+    std::vector<GpuRect> keep;
+    auto clip=gpu_rt67_clip_dirty_to_read(
+        {{0,0,128,64}},{{10,5,70,40}},&keep);
+    CHECK(gpu_rects_area(clip)==60*35);
+    CHECK(gpu_rects_area(keep)==128*64-60*35);
+    // clip menor que celula pagina 64x32 expandida
+    CHECK(gpu_rects_area(clip) < 128*64);
+    auto clip2=gpu_rt67_clip_dirty_to_read(
+        {{0,0,10,10}},{{20,20,30,30}},&keep);
+    CHECK(clip2.empty() && gpu_rects_area(keep)==100);
+  }
+  // C seed-need truth table completa (64 combos)
+  for (int m=0;m<64;++m) {
+    const bool dst=m&1,gap=m&2,zr=m&4,ak=m&8,fb=m&16,ex=m&32;
+    const bool expect = dst||gap||zr||ak||fb||!ex;
+    CHECK(gpu_rt67_seed_need(dst,gap,zr,ak,fb,ex)==expect);
+  }
+  CHECK(!gpu_rt67_seed_need(false,false,false,false,false,true));
+  // D snapshot CopyImage so formato/dims/flags iguais
+  CHECK(gpu_rt67_snapshot_copyimage_ok(1,1,1024,512,1024,512,3,3,true));
+  CHECK(!gpu_rt67_snapshot_copyimage_ok(1,2,1024,512,1024,512,3,3,true));
+  CHECK(!gpu_rt67_snapshot_copyimage_ok(1,1,1024,512,640,448,3,3,true));
+  CHECK(!gpu_rt67_snapshot_copyimage_ok(1,1,1024,512,1024,512,3,3,false));
+  // pisca8 refusal px class + quit ring/vsint/wake
+  CHECK(gpu_rt67_refusal_px_class(0)==0);
+  CHECK(gpu_rt67_refusal_px_class(100)==1);
+  CHECK(gpu_rt67_refusal_px_class(10000)==2);
+  CHECK(gpu_rt67_refusal_px_class(100000)==3);
+  CHECK(gpu_rt67_refusal_px_class(640*448)==4);
+  { GpuRt67TraceRing ring;
+    for (uint32_t i=0;i<40;++i) ring.push(1,i,i*2,0,0,0);
+    CHECK(ring.size()==32 && ring.total==40);
+    CHECK(ring.at(0).seq==8 && ring.at(31).seq==39);
+    CHECK(ring.at(31).arg==39); }
+  CHECK(gpu_rt67_vsint_unmasked(0x8,0x7c00));
+  CHECK(!gpu_rt67_vsint_unmasked(0x8,0x7c08));
+  CHECK(!gpu_rt67_vsint_unmasked(0x0,0x0));
+  CHECK(gpu_rt67_quit_wake_allowed(true));
+  CHECK(!gpu_rt67_quit_wake_allowed(false));
   CHECK(gpu_rt57_coalesce_saved_px(1000,700)==300);
   CHECK(gpu_rt57_coalesce_saved_px(700,1000)==0);
   CHECK(gpu_rt57_window_ok(7,7,7,0,0,0,180));
