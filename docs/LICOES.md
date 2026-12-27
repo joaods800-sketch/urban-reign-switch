@@ -3263,3 +3263,53 @@ c294e68a393fec4d099aba5ea5839addfdfd03d18eb91286ae88f368dc044251
 90988600 B. NAO entregue, correcao NAO declarada sem
 tela/log mesmo clock/cena, pai/GPT. Rollback rt66 f26369e
 unique4-9, rt63 desempenho, rt60 visual.
+
+## rt68 quit/pisca (27/12/2026, branch rt68-quit-pisca; NAO entregue)
+Joao rt67 log z40v: gate rt67 falhou so blocked/cpu_ok=0
+(mecanismo nao exercitado, live=0), pacing med108/max128,
+unique combate4-6, held max23 renew15 source_switch30
+hud_divergent23, quit nao exercitado (sem hang rt32-load,
+GIF ate 158s, IMR0x7c00, CD stream_init0). rt68 sem
+relabel p/ nao conflitar quadro novo: quit1-6 IMR mascara
+CSR bits8-12 (rt67 testava bit baixo no vsint/fonte e
+reassert ignorava IMR), watchdog por idade do GIF (DMA
+nao mascara), CD wake por estado com skip contado, sem
+ABA/fabricar; pisca1-8 preservado + rt68pisca2_win e gate
+check_rt68 (rejeita z40v real, passa sintetico; blocked/
+cpu_ok=0 com live=0 nao falha). Host test_gpu_sink_plan
+OK exact2016 amplo197 golden D1195719 (build_host -j OOM,
+alvo unico -j1 OK), 3 TUs recomp syntax -Wformat OK com
+toolchain do backup. Producao conferida sync --check OK
+e nao tocada; relabel/build/NRO da integracao. Correcao
+quit/pisca NAO declarada sem tela do Joao.
+
+## rt68 FINAL integracao (27/12/2026, branch rt68-tudo-combinada; NAO entregue)
+Merge quadro novo cb5966c (NRO c294e68a, snapshot
+884d766) + quit/pisca ad57dbf (worktree
+urban-rt68-quit-pisca-wt), base comum rt67 6613f42.
+Overlap resolvido: manifest regenerado (44 entradas,
+sha256sum -c OK), CD ps2xCdQuitWakeState com
+g_rt68CdWake, ps2_memory reassert mascarado IMR
+bits8-12 + rt68sig estendido reassert_masked_skip,
+ps2_runtime watchdog idade GIF + CD estado skip +
+vsint bit11 + rt68quit3(gif/dma idade, cd skip; nome
+novo p/ nao colidir rt68quit2 EOP), gpu_sink_plan
+pending_unmasked/reassert/watchdog_gif_due (nome novo,
+colidia quadro)/cd_wake_state/pisca_window_ok,
+gs_novo_backend rt68pisca2_win (nome novo, colidia
+rt68pisca_win snap_inc do quadro) buffer2560, test
+IMR bits8-12. id=rt68-tudo-combinada mantido.
+Sync producao OK (5 arquivos divergiam, sync+check).
+Host test_gpu_sink_plan OK exact2016 amplo197 golden
+D1195719. Gate check_rt68 rejeita log rt67 real z40v,
+passa sintetico transformado (unique med8 wo_skip500
+pisca2; hang sintetico quit3/sig passa, sem quit3
+falha) -- prova gate, nao correcao. Build Switch
+8TUs -Wformat archive74 relink libdeko3d elf2nro
+strings id rt68=5 rt67=0 pisca2/quit3/masked=1.
+NRO entrega-jogo/urban-gpu-rt68.nro sha256
+0462e3b50153d71ce57165acedc9ea9c7d217ee438577cbd1479e48ca655c8c7
+90988600 B. NAO entregue ao Joao, correcao quadro/
+quit/pisca NAO declarada sem tela/log/gravacao mesmo
+clock/cena. Rollback rt67 6613f42, rt66 f26369e,
+rt63 desempenho, rt60 visual.

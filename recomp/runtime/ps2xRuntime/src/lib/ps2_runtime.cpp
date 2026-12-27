@@ -60,6 +60,7 @@ void ps2xGsReleaseStall();                         // gs/gs_frontend.cpp rt68
 void ps2xSifDmaHangDiag(char *out, size_t outSize); // Kernel/Stubs/SIF.cpp
 void ps2xCdHangDiag(char *out, size_t outSize);     // Kernel/Stubs/CD.cpp
 uint64_t ps2xCdQuitWake();                          // Kernel/Stubs/CD.cpp rt68 quit/title
+uint64_t ps2xCdQuitWakeState();                     // Kernel/Stubs/CD.cpp rt68 quit5 CD
 void ps2xSyncHangDiag(char *out, size_t outSize);   // Kernel/Syscalls/Sync.cpp
 void ps2xThreadHangDiag(char *out, size_t outSize); // Kernel/Syscalls/Thread.cpp
 namespace ps2_stubs { void audioHangDiag(char *out, size_t outSize); } // Kernel/Stubs/Audio.cpp rt31
@@ -3825,6 +3826,16 @@ void PS2Runtime::run()
             const auto rt32Now = PresentClock::now();
             const uint64_t rt32Gif = m_memory.gifCopyCount();
             const uint64_t rt32Dma = m_memory.dmaStartCount();
+            // rt68 quit2: idade do GIF separada; DMA de outro
+            // canal avancando nao mascara GIF congelado (a
+            // rt67 resetava a idade com gif OU dma e o
+            // watchdog/hang-diag podia nunca disparar).
+            static auto rt68LastGifAdvance = presentStart;
+            static auto rt68LastDmaAdvance = presentStart;
+            if (rt32Gif != rt32LastGif)
+                rt68LastGifAdvance = rt32Now;
+            if (rt32Dma != rt32LastDma)
+                rt68LastDmaAdvance = rt32Now;
             if (rt32Gif != rt32LastGif || rt32Dma != rt32LastDma)
             {
                 rt32LastGif = rt32Gif;
@@ -3844,8 +3855,12 @@ void PS2Runtime::run()
                 }
             }
             const int64_t rt32AgeS = std::chrono::duration_cast<std::chrono::seconds>(
-                                         rt32Now - rt32LastAdvance)
+                                         rt32Now - rt68LastGifAdvance)
                                          .count();
+            const int64_t rt68DmaAgeS =
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    rt32Now - rt68LastDmaAdvance)
+                    .count();
             // rt68 quit/missao2 watchdog de release SEPARADO do
             // hang-diag: gif/dma congelados >=1 s, no maximo
             // 1x/s (antes so dentro do hang-diag, >=5 s e a
@@ -3873,6 +3888,8 @@ void PS2Runtime::run()
             static uint64_t rt68WatchdogCdWake = 0u;  // rt68 culpado7 CD stream
             static uint64_t rt68VsintMaskedSkip = 0u;
             static uint64_t rt68WakeNoSourceSkip = 0u;
+            static uint64_t rt68CdNoStreamSkip = 0u;
+            static uint64_t rt68CdNotPausedSkip = 0u;
             static auto rt68LastWatchdog = presentStart;
             if (rt32AgeS >= 1 &&
                 rt32Now - rt68LastWatchdog >= std::chrono::seconds(1))
@@ -3881,7 +3898,10 @@ void PS2Runtime::run()
                 const uint64_t sigReleased =
                     ps2xGsReleaseQueuedIfUnblocked(m_memory.gs());
                 rt68WatchdogSig += sigReleased;
-                const uint64_t cdWoke = ps2xCdQuitWake();
+                const uint64_t cdState = ps2xCdQuitWakeState();
+                const uint64_t cdWoke = cdState == 1u ? 1u : 0u;
+                if (cdState == 0u) ++rt68CdNoStreamSkip;
+                if (cdState == 2u) ++rt68CdNotPausedSkip;
                 rt68WatchdogCdWake += cdWoke;  // rt68 titulo/CRI
                 if (cdWoke)
                     ps2xRt68TracePush(12u, uint32_t(cdWoke), 0, 0,
@@ -3899,8 +3919,9 @@ void PS2Runtime::run()
                 const uint64_t csrNow = m_memory.gs().csr.load(
                     std::memory_order_acquire);
                 const uint64_t imrNow = m_memory.gs().imr;
+                // rt68 quit1/4: IMR mascara CSR nos bits8-12.
                 const bool sourceExists =
-                    ((csrNow & 0xFu) & ~(imrNow & 0xFu)) != 0u ||
+                    (csrNow & ~((imrNow >> 8u) & 0x1Fu) & 0x1Fu) != 0u ||
                     ps2xGsSignalQueuePending2() || stallRel ||
                     sigReleased != 0u || cdWoke != 0u ||
                     reasserted != 0u;
@@ -3921,8 +3942,10 @@ void PS2Runtime::run()
                 // VSINT e nivel no hardware; pendente no CSR =
                 // re-disparo/wake EE extra nomeado, sem fabricar
                 // vsync/SIGNAL/FINISH e sem escrever ABA.
-                // rt68 quit5: vsint so desmascarado (IMR bit3).
-                if ((csrNow & 0x8u) != 0u && (imrNow & 0x8u) == 0u)
+                // rt68 quit4: vsint so desmascarado (IMR bit11;
+                // imr=0x7c00 do z40v mascara VSINT).
+                if ((csrNow & 0x8u) != 0u &&
+                    (imrNow & 0x800u) == 0u)
                 {
                     ++rt68WatchdogVsint;
                     eeScheduler().postEvent(EeEvent{
@@ -4045,7 +4068,7 @@ void PS2Runtime::run()
                         std::memcpy(&v, rdram + addr, sizeof(v));
                     return v;
                 };
-                char line[12288];
+                char line[16384];  // rt68: ring no fim nao trunca
                 std::snprintf(
                     line, sizeof(line),
                     "hang-diag rt32-load: wait_candidate=%s gif=%llu dma=%llu gif_age_s=%lld "
@@ -4059,7 +4082,7 @@ void PS2Runtime::run()
                     "submit_gif=%llu submit_dma=%llu handler_sig=%u handler_fin=%u "
                     "aba_sets=%llu aba_clears=%llu "
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
-                    "threads[%s]) rt68quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu vsint=%llu cdwake=%llu vsint_masked_skip=%llu wake_no_source_skip=%llu) "
+                    "threads[%s]) rt68quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu vsint=%llu cdwake=%llu vsint_masked_skip=%llu wake_no_source_skip=%llu) rt68quit3(gif_age_s=%lld dma_age_s=%lld cd_no_stream_skip=%llu cd_not_paused_skip=%llu) "
                     "rt68wait(imr=0x%llx siglblid=0x%llx same_pc_lines=%llu) rt68diag(sem[%s] evf[%s]) %s %s %s %s %s %s",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
@@ -4105,6 +4128,10 @@ void PS2Runtime::run()
                     static_cast<unsigned long long>(rt68WatchdogCdWake),
                     static_cast<unsigned long long>(rt68VsintMaskedSkip),
                     static_cast<unsigned long long>(rt68WakeNoSourceSkip),
+                    static_cast<long long>(rt32AgeS),
+                    static_cast<long long>(rt68DmaAgeS),
+                    static_cast<unsigned long long>(rt68CdNoStreamSkip),
+                    static_cast<unsigned long long>(rt68CdNotPausedSkip),
                     static_cast<unsigned long long>(m_memory.gs().imr),
                     static_cast<unsigned long long>(
                         m_memory.gs().siglblid),

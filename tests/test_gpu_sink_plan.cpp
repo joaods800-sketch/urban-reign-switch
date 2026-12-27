@@ -3835,11 +3835,33 @@ static void test_rt28_pure() {
     CHECK(ring.size()==32 && ring.total==40);
     CHECK(ring.at(0).seq==8 && ring.at(31).seq==39);
     CHECK(ring.at(31).arg==39); }
-  CHECK(gpu_rt68_vsint_unmasked(0x8,0x7c00));
-  CHECK(!gpu_rt68_vsint_unmasked(0x8,0x7c08));
+  // rt68: IMR mascara CSR nos bits8-12 (imr>>8). imr=0x7c00
+  // do log z40v mascara HSINT/VSINT/EDWINT, SIGNAL/FINISH livres.
+  CHECK(!gpu_rt68_vsint_unmasked(0x8,0x7c00));
+  CHECK(gpu_rt68_vsint_unmasked(0x8,0x7000));
   CHECK(!gpu_rt68_vsint_unmasked(0x0,0x0));
   CHECK(gpu_rt68_quit_wake_allowed(true));
   CHECK(!gpu_rt68_quit_wake_allowed(false));
+  CHECK(gpu_rt68_gs_pending_unmasked(0x1f,0x7c00)==0x3u);
+  CHECK(gpu_rt68_gs_pending_unmasked(0x1f,0x1f00)==0u);
+  CHECK(gpu_rt68_reassert_bits(0x3,0x7c00,true,false)==0x3u);
+  CHECK(gpu_rt68_reassert_bits(0x3,0x300,true,false)==0u);
+  CHECK(gpu_rt68_reassert_bits(0x1,0x100,true,false)==0u);
+  CHECK(gpu_rt68_reassert_bits(0x2,0x100,true,false)==0x2u);
+  CHECK(gpu_rt68_reassert_bits(0x3,0x0,false,false)==0u);
+  CHECK(gpu_rt68_reassert_bits(0x3,0x0,true,true)==0u);
+  CHECK(gpu_rt68_quit_watchdog_gif_due(1,0));
+  CHECK(gpu_rt68_quit_watchdog_gif_due(65,0));
+  CHECK(!gpu_rt68_quit_watchdog_gif_due(0,65));
+  CHECK(gpu_rt68_cd_wake_state(false,true)==0u);
+  CHECK(gpu_rt68_cd_wake_state(true,true)==1u);
+  CHECK(gpu_rt68_cd_wake_state(true,false)==2u);
+  CHECK(gpu_rt68_pisca_window_ok(0,0,180,20,10));
+  CHECK(gpu_rt68_pisca_window_ok(0,0,180,0,0));
+  CHECK(!gpu_rt68_pisca_window_ok(1,0,180,20,10));
+  CHECK(!gpu_rt68_pisca_window_ok(0,1,180,20,10));
+  CHECK(!gpu_rt68_pisca_window_ok(0,0,240,20,10));
+  CHECK(!gpu_rt68_pisca_window_ok(0,0,180,20,0));
   CHECK(gpu_rt57_coalesce_saved_px(1000,700)==300);
   CHECK(gpu_rt57_coalesce_saved_px(700,1000)==0);
   CHECK(gpu_rt57_window_ok(7,7,7,0,0,0,180));

@@ -1562,7 +1562,7 @@ class GsNovoBackend final : public GSRasterBackend {
         barrier_cum41 >= rt42_prev_barrier_
             ? barrier_cum41 - rt42_prev_barrier_ : barrier_cum41;
     rt42_prev_barrier_ = barrier_cum41;
-    char line[2048];
+    char line[2560];  // rt68: token pisca no fim nao trunca
     std::snprintf(line, sizeof(line),
       "GS-PRESENT rt68 id=rt68-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
@@ -1585,7 +1585,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt68win2=recap_attempt%llu/recap_ok%llu/menu_recap_attempt%llu/menu_recap_ok%llu/liveexp%llu "
       "rt68state=false_ok%llu/true_ok%llu "
       "rt68part_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_cache%llu/cpu_fail%llu/renew_complete%llu/max_age%llu "
-      "rt68pisca_win=snap_inc_blocked%llu/snap_inc_black%llu/snap_inc_invalid%llu/snap_inc_prepare%llu/source_switch%llu/hud_divergent%llu\n",
+      "rt68pisca_win=snap_inc_blocked%llu/snap_inc_black%llu/snap_inc_invalid%llu/snap_inc_prepare%llu/source_switch%llu/hud_divergent%llu "
+      "rt68pisca2_win=live%llu/held%llu/renew%llu/source_switch%llu/hud_divergent%llu/max_age%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1712,7 +1713,18 @@ class GsNovoBackend final : public GSRasterBackend {
       (unsigned long long)(rt68_source_switch_ -
                            rt68_prev_source_switch_),
       (unsigned long long)(rt68_hud_divergent_ -
-                           rt68_prev_hud_divergent_));
+                           rt68_prev_hud_divergent_),
+      (unsigned long long)(rt56_live_partial_ -
+                           rt56_prev_live_),
+      (unsigned long long)(rt56_held_shown_ -
+                           rt56_prev_held_),
+      (unsigned long long)(rt56d_renew_complete_ -
+                           rt56d_prev_renew_),
+      (unsigned long long)(rt68_source_switch_ -
+                           rt68_prev_source_switch_),
+      (unsigned long long)(rt68_hud_divergent_ -
+                           rt68_prev_hud_divergent_),
+      (unsigned long long)held_gate_.max_age_presents);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);

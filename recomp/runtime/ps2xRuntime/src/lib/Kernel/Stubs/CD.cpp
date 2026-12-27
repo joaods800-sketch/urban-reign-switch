@@ -1291,3 +1291,20 @@ uint64_t ps2xCdQuitWake()
     }
     return 0u;
 }
+
+// rt68 quit5 CD: estado do wake p/ o watchdog contar skip
+// nomeado (0=sem stream, z40v stream_init=0 sempre;
+// 1=despausou; 2=stream nao pausado). Sem fabricar
+// callback/setores quando nao ha stream.
+uint64_t ps2xCdQuitWakeState()
+{
+    using namespace ps2_stubs;
+    if (!g_cdStreamTiming.initialized)
+        return 0u;
+    if (g_cdStreamTiming.paused) {
+        g_cdStreamTiming.paused = false;
+        ++g_rt68CdWake;
+        return 1u;
+    }
+    return 2u;
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate rt68 tudo combinada quadro novo producao real (id=rt68-tudo-combinada): base rt67 log urban__24__0_z40v unique combate2-6 med4 pior rt66 4-9, wo med698/janela wo_px=0 sempre flush incondicional fragmentando submit, clip exato sem clip-worth. Exige wo_skip>0, unique_fps mediano combate (presented_total>=900) >=7, contadores rt68quad_win wo_skip/wo_flush/clip_full, live=0, max_age=180, unsafe=0, exact/amplo>0, copy>0, hang ring se hang. Rejeita log rt67 e anteriores. Pacing reportado, 33ms nao exigido. Correcao NAO declarada sem tela/log mesmo clock/cena."""
+"""Gate rt68 tudo combinada FINAL (id=rt68-tudo-combinada) quadro novo producao real + quit1-6 + pisca1-8: base rt67 log urban__24__0_z40v unique combate2-6 med4 pior rt66 4-9, wo med698/janela wo_px=0 flush incondicional, clip exato sem clip-worth; quit IMR mascara CSR bits8-12, watchdog idade GIF, CD wake estado skip contado, sem ABA/fabricar; pisca live=0 unsafe=0 max_age=180 held com renew, rt68pisca2_win. Exige wo_skip>0, unique_fps mediano combate (presented_total>=900) >=7, rt68quad_win wo_skip/wo_flush/clip_full, exact/amplo>0, copy>0, hang rt68quit3/rt68sig masked se hang. Rejeita log rt67 e anteriores. Pacing reportado, 33ms nao exigido. Correcao NAO declarada sem tela/log mesmo clock/cena."""
 import re,sys
 def main():
  if len(sys.argv)<2: print(__doc__); return 2
@@ -54,6 +54,12 @@ def main():
    if not m: fails.append(f"janela {pres} sem rt68pisca_win")
    else:
     pisca_src=max(pisca_src,int(m.group(5))); pisca_hud=max(pisca_hud,int(m.group(6)))
+   m=re.search(r"rt68pisca2_win=live(\d+)/held(\d+)/renew(\d+)/source_switch(\d+)/hud_divergent(\d+)/max_age(\d+)",l)
+   if not m: fails.append(f"janela {pres} sem rt68pisca2_win")
+   else:
+    if int(m.group(1)): fails.append(f"janela {pres} rt68pisca2 live parcial={m.group(1)}")
+    if int(m.group(6))!=180: fails.append(f"janela {pres} rt68pisca2 max_age={m.group(6)}")
+    if int(m.group(2)) and not int(m.group(3)): fails.append(f"janela {pres} rt68pisca2 held sem renew_complete")
   if "GS-LOGFULL rt68" in l:
    m=re.search(r"presents=\d+/(\d+)",l); pres=int(m.group(1)) if m else 0
    if pres<900: continue
@@ -166,6 +172,7 @@ def main():
  for l in hang:
   if "rt68quit(watchdog_sig=" not in l: fails.append("hang-diag sem rt68quit watchdog")
   if not re.search(r"rt68quit\(watchdog_sig=\d+ watchdog_stall=\d+ reassert=\d+ wake=\d+ vsint=\d+ cdwake=\d+ vsint_masked_skip=\d+ wake_no_source_skip=\d+\)",l): fails.append("hang-diag sem rt68quit reassert/wake")
+  if not re.search(r"rt68quit3\(gif_age_s=-?\d+ dma_age_s=-?\d+ cd_no_stream_skip=\d+ cd_not_paused_skip=\d+\)",l): fails.append("hang-diag sem rt68quit3 gif/dma idade CD skip")
   if "rt68diag(sem[" not in l: fails.append("hang-diag sem rt68diag sem/evf")
   if "cont_loops=" not in l: fails.append("hang-diag sem rt68stall cont_loops")
   if "/wk" not in l: fails.append("hang-diag threads sem wk")
@@ -174,7 +181,7 @@ def main():
   if not re.search(r"rt68quit2\(eop=\d+ flg=\d+ nloop=\d+ cont=\d+ handler_in=\d+ handler_out=\d+ imr_last=0x[0-9a-f]+ imr_writes=\d+ imr_age_ms=\d+ chcr=0x[0-9a-f]+ chcr_writes=\d+ chcr_age_ms=\d+ ack_bits=0x[0-9a-f]+\)",l): fails.append("hang-diag sem rt68quit2 EOP/handler/IMR/CHCR/ack")
   if not re.search(r"stream_init=\d+ stream_active=\d+ stream_paused=\d+ produced=\d+ consumed=\d+ lbn=\d+ end=\d+",l): fails.append("hang-diag sem CD stream state")
   if "/wait" not in l: fails.append("hang-diag threads sem wait")
-  if not re.search(r"rt68sig\(watchdog_release=\d+ reassert=\d+\)",l): fails.append("hang-diag sem rt68sig reassert (culpados 3/4)")
+  if not re.search(r"rt68sig\(watchdog_release=\d+ reassert=\d+ reassert_masked_skip=\d+\)",l): fails.append("hang-diag sem rt68sig reassert/masked_skip (culpados 3/4)")
   if "rt68stall(selfheal=" not in l: fails.append("hang-diag sem rt68stall (culpado 5)")
   if not re.search(r"rt68wait\(imr=0x[0-9a-f]+ siglblid=0x[0-9a-f]+ same_pc_lines=\d+\)",l): fails.append("hang-diag sem rt68wait imr/siglblid/same_pc")
   if not re.search(r"rt68lastsig\(kind=\d+ id=0x[0-9a-f]+ mask=0x[0-9a-f]+ queued=\d+ csr_before=0x[0-9a-f]+ age_ms=\d+\)",l): fails.append("hang-diag sem rt68lastsig")

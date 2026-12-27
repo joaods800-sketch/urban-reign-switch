@@ -4667,16 +4667,66 @@ struct GpuRt68TraceRing {
     return ev[(first + i) % kCap];
   }
 };
-// Quit5: vsint so re-dispara desmascarado (IMR bit3=0;
-// iv95 imr=0x7c00 bit3=0, wake9 sem efeito = trace, nao
-// correcao). Quit6: sem signal/wait se fonte existir.
+// Quit5: vsint so re-dispara desmascarado. rt68 corrige a
+// mascara: IMR mascara CSR bits0-4 nos bits8-12 do IMR
+// (EeScheduler::pendingGsInterruptEvents usa imr>>8); a rt67
+// testava imr bit3 direto e com imr=0x7c00 (VSINT mascarado
+// no bit11) acordava a EE a toa no watchdog. Quit6: sem
+// signal/wait se fonte existir.
+inline constexpr uint32_t gpu_rt68_gs_pending_unmasked(
+    uint64_t csr, uint64_t imr) {
+  return uint32_t(csr & ~(imr >> 8u) & 0x1Fu);
+}
 inline constexpr bool gpu_rt68_vsint_unmasked(
     uint64_t csr, uint64_t imr) {
-  return (csr & 0x8u) != 0u && (imr & 0x8u) == 0u;
+  return (gpu_rt68_gs_pending_unmasked(csr, imr) & 0x8u) != 0u;
 }
 inline constexpr bool gpu_rt68_quit_wake_allowed(
     bool source_exists) {
   return source_exists;
+}
+
+// --- rt68 quit1-6 + pisca1-8 (base rt67 log z40v) ---
+// Quit1 sinal perdido: re-disparo por nivel so dos bits
+// SIGNAL/FINISH pendentes E desmascarados, fila vazia e
+// handler livre; bit mascarado nunca bumpa serial (a rt67
+// ignorava IMR no reassert). Retorna bits 0..3.
+inline constexpr uint32_t gpu_rt68_reassert_bits(
+    uint64_t csr, uint64_t imr, bool queue_empty,
+    bool handler_busy) {
+  if (!queue_empty || handler_busy) return 0u;
+  return gpu_rt68_gs_pending_unmasked(csr, imr) & 0x3u;
+}
+// Quit2 produtor/flag: watchdog decide pela idade do GIF;
+// DMA de outro canal (CD/SIF/VIF) avancando NAO mascara GIF
+// congelado (a rt67 resetava a idade com gif OU dma).
+inline constexpr bool gpu_rt68_quit_watchdog_gif_due(
+    int64_t gif_age_s, int64_t dma_age_s) {
+  (void)dma_age_s;
+  return gif_age_s >= 1;
+}
+// Quit5 CD: wake so despausa stream inicializado+pausado;
+// sem stream (z40v stream_init=0 sempre) e skip contado,
+// nunca callback fabricado. 0=skip sem stream,
+// 1=despausou, 2=skip nao pausado.
+inline constexpr uint32_t gpu_rt68_cd_wake_state(
+    bool stream_init, bool stream_paused) {
+  if (!stream_init) return 0u;
+  return stream_paused ? 1u : 2u;
+}
+// Pisca1-8 janela: parcial nunca exibido (live=0), alpha
+// inseguro nunca desenhado (unsafe=0), held teto 180 e
+// renovacao completa presente quando houve held; blocked/
+// cpu_ok=0 com live=0 e mecanismo nao exercitado, nao
+// falha (gate rt67 reprovava z40v so por isso).
+inline constexpr bool gpu_rt68_pisca_window_ok(
+    uint64_t live_partial, uint64_t unsafe_drawn,
+    uint64_t max_age, uint64_t held_shown,
+    uint64_t renew_complete) {
+  if (live_partial != 0u || unsafe_drawn != 0u) return false;
+  if (max_age != 180u) return false;
+  if (held_shown != 0u && renew_complete == 0u) return false;
+  return true;
 }
 
 }  // namespace ur::gs

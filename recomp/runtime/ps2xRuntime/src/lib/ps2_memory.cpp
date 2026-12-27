@@ -50,6 +50,7 @@ namespace
     std::atomic<uint64_t> g_rt57DmaCallOverflow{0};  // rt57 missao2
     std::atomic<uint64_t> g_rt68SigWatchdogRelease{0};  // rt68 quit
     std::atomic<uint64_t> g_rt68SigReassert{0};         // rt68 quit re-disparo nivel
+    std::atomic<uint64_t> g_rt68ReassertMaskedSkip{0};  // rt68 quit1 bit mascarado IMR
     std::atomic<uint32_t> g_emptyDmaChannel{0};
     std::atomic<uint32_t> g_emptyDmaTadr{0};
     std::atomic<uint32_t> g_emptyDmaTagLo{0};
@@ -4191,9 +4192,19 @@ uint64_t ps2xGsReleaseQueuedIfUnblocked(GSRegisters &gs)
 // bit pendente (mesma entrega, nao fabrica SIGNAL/FINISH
 // novo: o bit ja esta setado pelo guest/GS) + wake EE.
 // NUNCA escreve ABA. Retorna bits re-disparados (0..3).
+// rt68 quit1: IMR mascara CSR bits0-4 nos bits8-12
+// (imr>>8, igual EeScheduler::pendingGsInterruptEvents);
+// bit mascarado nao bumpa serial -- a rt67 ignorava o IMR
+// e re-disparava interrupcao que o guest mascarou.
 uint64_t ps2xGsReassertPendingInterrupt(GSRegisters &gs)
 {
-    const uint64_t pending = gs.csr.load(std::memory_order_acquire) & 0x3u;
+    const uint64_t rawPending =
+        gs.csr.load(std::memory_order_acquire) & 0x3u;
+    const uint64_t pending =
+        rawPending & ~((gs.imr >> 8u) & 0x3u);
+    if (rawPending != 0u && pending == 0u)
+        g_rt68ReassertMaskedSkip.fetch_add(
+            1u, std::memory_order_relaxed);
     if (pending == 0u || g_gsHandlerBusy.load(std::memory_order_acquire))
         return 0u;
     {
@@ -4272,7 +4283,7 @@ void ps2xGsHangDiag(char *out, size_t outSize)
         return t && nowMs >= t ? nowMs - t : 0ull;
     };
     std::snprintf(out, outSize,
-                  "handlerBusy=%d sigQueue=%zu front(id=0x%x mask=0x%x finish=%d) sigSerial=%u finSerial=%u rt68sig(watchdog_release=%llu reassert=%llu) "
+                  "handlerBusy=%d sigQueue=%zu front(id=0x%x mask=0x%x finish=%d) sigSerial=%u finSerial=%u rt68sig(watchdog_release=%llu reassert=%llu reassert_masked_skip=%llu) "
                   "rt68lastsig(kind=%u id=0x%x mask=0x%x queued=%u csr_before=0x%llx age_ms=%llu) "
                   "rt68lastack(value=0x%x csr_before=0x%llx csr_after=0x%llx count=%llu age_ms=%llu) "
                   "rt68lastgif(path=%u src=0x%x size=%u tag=0x%x_%x age_ms=%llu) "
@@ -4282,6 +4293,7 @@ void ps2xGsHangDiag(char *out, size_t outSize)
                   g_gsFinishSerial.load(std::memory_order_acquire),
                   static_cast<unsigned long long>(g_rt68SigWatchdogRelease.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_rt68SigReassert.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_rt68ReassertMaskedSkip.load(std::memory_order_relaxed)),
                   g_rt68LastSigKind.load(std::memory_order_relaxed),
                   g_rt68LastSigId.load(std::memory_order_relaxed),
                   g_rt68LastSigMask.load(std::memory_order_relaxed),
