@@ -199,14 +199,18 @@ int main() {
     CHECK(!gate.serve_on());  // sem flag serve, nunca serve
     gate.serve_flag = true;
     CHECK(gate.serve_on());
-    // serr latcha fallback; so proximo filme rearma (shadow de novo).
+    // rt70 serr isolado (feed fantasma): pausa serve sem latchar;
+    // re-prova com 90 limpos. Latch so em serr repetido (abaixo).
     gate.observe_frame(kCutsceneGateFrames, 640, 448, 0x2001, 1);
-    CHECK(!gate.serve_on());
-    CHECK(gate.latched == CutsceneFallback::Serr);
-    gate.observe_frame(kCutsceneGateFrames + 1, 640, 448, 0x2002, 0);
-    CHECK(!gate.serve_on());
+    CHECK(!gate.serve_on() && !gate.proven);
+    CHECK(gate.latched == CutsceneFallback::None);
+    CHECK(gate.serr_events == 1 && gate.clean_streak == 0);
+    for (uint64_t i = 1; i <= kCutsceneGateFrames; ++i)
+      gate.observe_frame(kCutsceneGateFrames + i, 640, 448, 0x2002 + i, 0);
+    CHECK(gate.proven && gate.serve_on());  // re-provado, serve volta
     gate.new_movie();
     CHECK(gate.latched == CutsceneFallback::None && !gate.proven);
+    CHECK(gate.serr_events == 0);
     // Kill-switch vence tudo.
     gate.kill = true;
     CHECK(!gate.shadow_on() && !gate.serve_on());
@@ -254,6 +258,52 @@ int main() {
     y[7000] = 101;  // multiplo do passo amostrado
     CHECK(h1 != cutscene_frame_hash(y.data(), u.data(), v.data(), 640, 448));
     CHECK(h1 != 0);
+  }
+  // --- rt70: feed wanted (bug pushed=0) + serr repetido + shadow
+  // sem consumidor fecha o gate (drop contado, nao trava) ---
+  {
+    // Supply OFF + ring auto: feed TEM que rodar (era o bug rt69).
+    CHECK(cutscene_feed_wanted(false, false, true, false));
+    CHECK(cutscene_feed_wanted(false, true, false, false));
+    CHECK(cutscene_feed_wanted(true, false, false, true));
+    CHECK(!cutscene_feed_wanted(false, false, false, false));
+    CHECK(!cutscene_feed_wanted(false, false, true, true));  // morto
+    // Serr 3 seguidos latcha; 8 eventos espalhados tambem.
+    CutsceneGate gs; gs.auto_default = true;
+    gs.observe_frame(0, 640, 448, 9, 1);
+    gs.observe_frame(1, 640, 448, 9, 1);
+    CHECK(gs.latched == CutsceneFallback::None);
+    gs.observe_frame(2, 640, 448, 9, 1);
+    CHECK(gs.latched == CutsceneFallback::Serr && !gs.serve_on());
+    CutsceneGate ge; ge.auto_default = true;
+    uint64_t idx = 0;
+    for (int ev = 0; ev < 8; ++ev) {
+      ge.observe_frame(idx++, 640, 448, 9, 1);
+      ge.observe_frame(idx++, 640, 448, 9, 0);  // limpo quebra consec
+    }
+    CHECK(ge.latched == CutsceneFallback::Serr);
+    // Shadow sem consumidor: ring enche (3), resto dropa contado
+    // mas o gate observa todos e prova nos 90 (padrao do
+    // movie_on_frame rt70). Antes: worker segurava o 4o frame e
+    // o streak parava em ~3 p/ sempre.
+    CutsceneRing ring; CutsceneGate g6; g6.auto_default = true;
+    ring.set_frame_rate(30000.0 / 1001.0);
+    uint64_t shadow_drop = 0;
+    for (uint64_t i = 0; i < 200; ++i) {
+      int64_t media = int64_t(i) * ring.frame_dur_us;
+      int slot = -1;
+      auto pr = ring.push(ring.gen, i, media, 640, 448, 0x9000 + i,
+                          media, &slot);
+      if ((pr == CutscenePush::Full ||
+           pr == CutscenePush::TooFarAhead) && !g6.serve_on())
+        ++shadow_drop;  // descarta contado, segue
+      g6.observe_frame(i, 640, 448, 0x9000 + i, 0);
+      if (i == kCutsceneGateFrames - 1) CHECK(g6.serve_on());
+    }
+    CHECK(g6.proven && shadow_drop > 0);
+    std::printf("rt70 shadow_drop=%llu pushed=%llu\n",
+                (unsigned long long)shadow_drop,
+                (unsigned long long)ring.cnt.pushed);
   }
   if (!urtest::fails()) std::printf("test_cutscene_ring OK\n");
   return TEST_RESULT();

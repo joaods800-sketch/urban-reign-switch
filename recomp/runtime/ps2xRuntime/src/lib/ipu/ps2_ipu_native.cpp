@@ -123,6 +123,19 @@ uint64_t g_movie_last_push_mono_us = 0;
 uint64_t g_movie_present_fails = 0;
 bool g_movie_anchored = false;
 bool g_movie_clock_audio = false;
+/* rt70: frames decodificados em shadow que o ring nao aceitou
+ * (Full/janela sem consumidor -- present so consome servindo).
+ * Contados e descartados p/ o decoder acompanhar o guest e o
+ * gate fechar os 90; guest apresenta (L2). Servindo, o
+ * comportamento segue backpressure (segura e retenta). */
+uint64_t g_movie_shadow_drop = 0;
+/* rt70: fila de entrada estourou sem supply nativo -> feed morto
+ * ate o proximo reset/filme, fallback nomeado queue_overflow. */
+bool g_movie_feed_dead = false;
+uint64_t g_movie_feed_dead_events = 0;
+/* rt70: records MB nao enfileirados (supply OFF: ninguem consome;
+ * enfileirar o filme inteiro custaria ~164 MB). */
+uint64_t g_rec_skip_supply_off = 0;
 
 uint64_t movie_now_us() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -174,8 +187,21 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
                                 (uint32_t)f.width, (uint32_t)f.height, hash,
                                 media, &slot);
     if (pr == ur::present::CutscenePush::Full ||
-        pr == ur::present::CutscenePush::TooFarAhead)
-        return false;  /* segura e retenta (gate ainda nao observou) */
+        pr == ur::present::CutscenePush::TooFarAhead) {
+        if (g_movie_gate.serve_on())
+            return false;  /* servindo: backpressure, retenta */
+        /* rt70 shadow (ainda nao provado/latched/shadow-only): o
+         * present nao consome o ring, entao segurar o frame aqui
+         * travava o decoder no 4o frame e o gate de 90 NUNCA
+         * fechava. Observa o gate, descarta contado e segue no
+         * ritmo do guest; quando provar, o ring volta a encher. */
+        g_movie_last_serr = serr_total;
+        g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
+                                   (uint32_t)f.height, hash, serr_delta);
+        ++g_movie_shadow_drop;
+        ++g_movie_frame_index;
+        return true;
+    }
     g_movie_last_serr = serr_total;
     g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
                                (uint32_t)f.height, hash, serr_delta);
@@ -191,6 +217,7 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
     return true;
 }
 void movie_reset_locked() {
+    g_movie_feed_dead = false;  /* rt70: filme novo rearma o feed */
     g_movie_ring.bump_generation();
     g_movie_gate.new_movie();
     g_movie_clock.reset();
@@ -279,6 +306,14 @@ uint64_t g_q_updates = 0;           /* set_quant calls (diagnostic) */
  * (mbi=1), not IDEC (the census shows IDEC:0 for this movie), so I
  * records are BDEC records too and the sequence must include them. */
 void on_mb_record(const Mpeg2Decoder::MbRecord &r, void * /*ctx*/) {
+    /* rt70: sem supply nativo ninguem consome records (peek/BDEC
+     * gateados por enabled; shadow/ring so querem frames). Nao
+     * enfileirar: o filme inteiro seriam 213623 records (~164 MB)
+     * crescendo sem teto agora que o feed roda com supply OFF. */
+    if (!ps2_ipu_native_enabled()) {
+        ++g_rec_skip_supply_off;
+        return;
+    }
     /* TEMP-DIAG gate4: log picture transitions (seq of the first record
      * of each picture) to locate the phantom record (online stream has
      * one extra record before seq 10382 vs the offline tap decode). */
@@ -536,12 +571,23 @@ extern "C" void ps2_ipu_native_feed_bits(const uint8_t *base, uint64_t from_bit,
         if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0) &&
             !shadow_enabled() && !movie_shadow_on())
             return;
-        /* rt68 cap fila shadow: estouro desliga shadow contado,
+        /* rt68 cap fila shadow + rt70 idem p/ o ring do filme:
+         * estouro desliga o feed contado com fallback nomeado,
          * nunca bloqueia o guest nem cresce sem teto. */
-        if (shadow_enabled() && !ps2_ipu_native_enabled() &&
+        if (!ps2_ipu_native_enabled() &&
+            (shadow_enabled() || movie_shadow_on()) &&
             g_input.size() > kShadowQueueCapBytes) {
-            g_shadow_killed = true;
-            ++g_shadow_dropped;
+            if (shadow_enabled()) {
+                g_shadow_killed = true;
+                ++g_shadow_dropped;
+            }
+            if (movie_shadow_on() && !g_movie_feed_dead) {
+                g_movie_feed_dead = true;
+                ++g_movie_feed_dead_events;
+                std::lock_guard<std::mutex> mlk(g_movie_mu);
+                g_movie_gate.latch(
+                    ur::present::CutsceneFallback::QueueOverflow);
+            }
             g_input.clear();
             return;
         }
@@ -679,7 +725,9 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             "streak=%u gen=%u occ=%u/%u pushed=%llu pres=%llu rep=%llu "
             "starved=%llu drop_old=%llu drop_late=%llu drop_gen=%llu "
             "push_full=%llu push_ahead=%llu late_ms=%lld/%lld clock=%s "
-            "drift_stale=%llu fallback=%llu reason=%s closes=%d",
+            "drift_stale=%llu fallback=%llu reason=%s closes=%d "
+            "feed=%d fed_kb=%llu pics=%llu rec_skip=%llu "
+            "shadow_drop=%llu serr_ev=%llu feed_dead=%llu why=%s",
             g_movie_gate.shadow_on() ? 1 : 0,
             g_movie_gate.serve_flag ? 1 : 0,
             g_movie_gate.auto_default ? 1 : 0,
@@ -701,7 +749,25 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             (unsigned long long)g_movie_clock.stale_fallbacks,
             (unsigned long long)g_movie_gate.fallbacks,
             ur::present::cutscene_fallback_name(g_movie_gate.latched),
-            c.closes(g_movie_ring.ready_occupancy()) ? 1 : 0);
+            c.closes(g_movie_ring.ready_occupancy()) ? 1 : 0,
+            ps2_movie_direct_feed_wanted(),
+            (unsigned long long)(g_worker_bytes / 1024),
+            (unsigned long long)g_dec_pictures,
+            (unsigned long long)g_rec_skip_supply_off,
+            (unsigned long long)g_movie_shadow_drop,
+            (unsigned long long)g_movie_gate.serr_events,
+            (unsigned long long)g_movie_feed_dead_events,
+            /* rt70 why: motivo nomeado de (nao) servir no census.
+             * serving = pres tem que crescer; gate_streak = shadow
+             * alimentado provando; no_feed = stream nao chegou ao
+             * worker (bug rt69); no_frames = fed mas sem picture. */
+            g_movie_gate.kill ? "killswitch"
+            : g_movie_gate.latched != ur::present::CutsceneFallback::None
+                ? ur::present::cutscene_fallback_name(g_movie_gate.latched)
+            : g_movie_gate.serve_on() ? "serving"
+            : !g_movie_anchored && g_worker_bytes == 0 ? "no_feed"
+            : !g_movie_anchored ? "no_frames"
+                                : "gate_streak");
         if (w4 > 0) w += w4;
     }
     if (g_mm.kind && w > 0 && (size_t)w < n) {
@@ -727,6 +793,19 @@ extern "C" int ps2_ipu_native_enabled(void) {
         if (file_exists("movienative.off")) g_enabled = false;
     }
     return g_enabled ? 1 : 0;
+}
+
+/* rt70: ps2_ipu.c pergunta isto antes de alimentar o worker com o
+ * stream DMA. rt69 gateava so por ps2_ipu_native_enabled() (supply
+ * de MB, OFF padrao desde rt54) e o ring nunca recebia frame:
+ * pushed=0/streak=0/pics=0/dma fed=0 no log real, com shadow=1
+ * auto=1. Supply de MB segue OFF; so o feed do decoder religa. */
+extern "C" int ps2_movie_direct_feed_wanted(void) {
+    return ur::present::cutscene_feed_wanted(
+               ps2_ipu_native_enabled() != 0, shadow_enabled(),
+               movie_shadow_on(), g_movie_feed_dead)
+               ? 1
+               : 0;
 }
 
 extern "C" int ps2_ipu_native_mode(void) {

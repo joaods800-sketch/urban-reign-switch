@@ -1814,7 +1814,12 @@ static void sc_scan(const u8 *b, u32 n) {
 static void native_dma_feed_new(u32 old_len, u32 n) {
     const u8 *base = in_buf + old_len;
     u64 c0, c1, p;
-    if (!ps2_ipu_native_enabled()) return;
+    /* rt70: feed do worker != supply de MB. O supply segue OFF
+     * padrao (rt54), mas shadow do decoder e o ring do filme
+     * (cutscene serve) precisam do stream; gatear so por
+     * ps2_ipu_native_enabled() deixava pushed=0/streak=0 no rt69
+     * (gate de 90 nunca fechava, guest CSC ~8,35ms/frame). */
+    if (!ps2_movie_direct_feed_wanted()) return;
     if (!n || !in_buf) return;
     c0 = nf_log_base + (u64)old_len * 8u;
     c1 = c0 + (u64)n * 128u;
@@ -1997,7 +2002,7 @@ void ps2_ipu_census(char *buf, size_t n) {
     /* v15 M2: native supply status (mode, BDEC index, compared/served/
      * fallback/mismatch counts, record queue depth). */
     if (w < n) {
-        char nb[1024]; /* rt11: era 512; PS2X_IPU_STATS nao cabe */
+        char nb[1536]; /* rt70: MOVIE-DIRECT why/feed nao cabia em 1024 */
         ps2_ipu_native_census(nb, sizeof nb);
         w += (size_t)snprintf(buf + w, n - w, " | %s mp1=%d", nb,
                               CTRL_MP1(ipu_ctrl) ? 1 : 0);

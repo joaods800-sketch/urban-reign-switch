@@ -4554,6 +4554,7 @@ inline constexpr bool gpu_rt68_writeonly_exact(
     bool full_mask) {
   if (dst_read || !exact_rect || !full_mask) return false;
   return kind == GpuRt68WriteKind::XferDir0 ||
+         kind == GpuRt68WriteKind::XferLocalLocal ||
          kind == GpuRt68WriteKind::SpriteRect ||
          kind == GpuRt68WriteKind::ConstFillRect ||
          kind == GpuRt68WriteKind::ClearRect;

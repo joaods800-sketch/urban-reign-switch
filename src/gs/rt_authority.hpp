@@ -106,4 +106,69 @@ inline constexpr bool rt69_window_ok(
   return source_switch * 100u < presents;
 }
 
+// --- rt70 (log fl7e rt69, ordem do Joao: gate matpartial=0) ---
+// Diagnostico fl7e: matpartial med1086/janela pesada =
+// rt14_barrier_partial (18066 cum ~ matpartial 18086; diff 20
+// feedback), rt15 CpuPrim 15038 + Xfer 3007 + Materialize 21,
+// epoch_seed med15, epoch delta 0, matclip948+matfull60,
+// seed med48,7MB + rb med49,5MB/janela, mat_us med320ms.
+// Causa: barreira CpuPrim/Xfer materializa clip dirty que
+// cruza touch (leitura dst/textura/src OU escrita nao-exata);
+// merge p/ VRAM, prim CPU escreve, valid subtraido, proximo
+// batch GPU semeia de volta e suja: ciclo seed<->readback por
+// prim CPU intercalada, nao por epoch/present (hudrefresh=0,
+// live=0 na rt69). Autoridade unica so fecha quando prim CPU
+// nao precisa da VRAM: escrita exata subtrai dirty sem
+// readback (rt68 wo + rt70 xfer local-local dst), leitura que
+// cruza dirty e o unico hazard real restante e tem que ser
+// nomeado por kind/razao (rt70haz) ate zerar -- gate exige
+// matpartial=0, nao aceita "quase".
+enum class Rt70Hazard : int {
+  NoOverlap = 0,       // touch disjunto do dirty: nada
+  WriteExactSub = 1,   // escrita retangular exata: subtrai
+                       // dirty/valid, zero readback/seed
+  ReadOverlap = 2,     // leitura cruza dirty: hazard real
+  WriteInexact = 3,    // escrita bbox/alias cruza dirty sem
+                       // leitura: mat hoje, alvo nomeado
+};
+inline constexpr Rt70Hazard rt70_hazard_decide(
+    bool read_overlaps_dirty, bool write_overlaps_dirty,
+    bool write_exact_rect) {
+  if (read_overlaps_dirty) return Rt70Hazard::ReadOverlap;
+  if (!write_overlaps_dirty) return Rt70Hazard::NoOverlap;
+  return write_exact_rect ? Rt70Hazard::WriteExactSub
+                          : Rt70Hazard::WriteInexact;
+}
+// Gate rt70 janela combate: matpartial=0 E seed+rb <5% da
+// base rt68 mesma cena/clock E write-only mat=0 (escrita
+// exata nunca materializa) E hud/live zero. Sem base reprova.
+// rt70 ataque CpuPrim (log fl7e: rt14_dual_cpu=428113 prims
+// blend_class1 dual C>128 jogadas p/ CPU pelo gate rt14 --
+// sonda Tegra clampa Src1Alpha, dual_c128_ok=0 -- intercaladas
+// com batch GPU: cada uma barreira CpuPrim que materializa o
+// dirty que le (dst blend) = ciclo seed<->readback). Desde a
+// rt68 o sink desenha essa familia EXATA via feedback GPU
+// (gpu_rt68_blend_exact_needed: nao-amplo por definicao,
+// shader calcula a equacao inteira, dual clampado nao
+// participa; modelo host == gs_alpha_blend_eq). Gate rt14
+// ficou obsoleto: so bloqueia desvio se NEM dual NEM exact
+// disponiveis (exact=-1 desconhecido: sink decide/recusa
+// contado, comportamento antigo). Pixel identico nos tres
+// caminhos (CPU exata / exact feedback / dual sondado).
+inline constexpr bool rt70_dual_divert_ok(int blend_class,
+                                          int dual_probe,
+                                          int exact_ok) {
+  if (blend_class != 1) return true;
+  return exact_ok != 0 || dual_probe != 0;
+}
+inline constexpr bool rt70_window_ok(
+    uint64_t seed_kb, uint64_t rb_kb, uint64_t baseline_kb,
+    uint64_t matpartial, uint64_t writeonly_mat,
+    uint64_t hud_refresh, uint64_t live_partial) {
+  if (baseline_kb == 0) return false;
+  if ((seed_kb + rb_kb) * 20u >= baseline_kb) return false;
+  return matpartial == 0 && writeonly_mat == 0 &&
+         hud_refresh == 0 && live_partial == 0;
+}
+
 }  // namespace ur::gs

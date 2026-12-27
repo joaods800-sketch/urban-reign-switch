@@ -216,21 +216,24 @@ void ps2_ipu_native_note_served(void);
 /* Called when a BDEC falls back to emulated (no record available). */
 void ps2_ipu_native_note_fallback(void);
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif
-
 /* rt69 frente C (cutscene ring, default ATIVO gated): API present.
  * Sem flag: shadow+ring e serve so apos gate provado (90 frames
  * integros). moviedirect.shadow=shadow-only, moviedirect.serve=
  * explicito, moviedirect.off/movienative.off=kill-switch vence. Ver docs/RT69-CUTSCENE-RING.md.
  * poll: 1 = frame YUV420 do ring p/ apresentar (planos validos ate
- * present_done), 0 = nao servindo/starved (guest apresenta, L2). */
-extern "C" int ps2_movie_direct_poll(const uint8_t **y, const uint8_t **u,
+ * present_done), 0 = nao servindo/starved (guest apresenta, L2).
+ * rt70: feed_wanted separa o feed do decoder do supply de MB
+ * (OFF padrao); sem ele o ring nunca era alimentado (pushed=0). */
+int ps2_movie_direct_feed_wanted(void);
+int ps2_movie_direct_poll(const uint8_t **y, const uint8_t **u,
                           const uint8_t **v, uint32_t *w, uint32_t *h,
                           int *is_new);
-extern "C" void ps2_movie_direct_present_done(int ok);
+void ps2_movie_direct_present_done(int ok);
 /* Relogio de audio mestre: amostras efetivamente tocadas. */
-extern "C" void ps2_movie_direct_note_audio_samples(uint64_t played, uint32_t rate_hz);
+void ps2_movie_direct_note_audio_samples(uint64_t played, uint32_t rate_hz);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

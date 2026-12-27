@@ -22,6 +22,7 @@
 #include "gs/gpu_classifier.hpp"
 #include "gs/gpu_draw.hpp"
 #include "gs/pixel_pipe.hpp"
+#include "gs/rt_authority.hpp"
 #include "gs/psm_sink.hpp"
 #include "gs/raster.hpp"
 #include "gs/sinks.hpp"
@@ -209,6 +210,7 @@ struct GsStats {
   // (prim CPU direto); CLUT so materializa com overlap exato
   // cbp x bbox/dirty (skip = TEX0 indexado sem flush).
   uint64_t gpu_dual_cpu_prims=0;
+  uint64_t gpu_dual_exact_prims=0;  // rt70 dual C>128 desviado p/ exact
   uint64_t gpu_clut_mat_flush=0, gpu_clut_mat_skip=0;
 };
 
@@ -1142,11 +1144,19 @@ class GsCore {
       }
       // rt68 A: xfer dst retangular exato (dir0 sem leitura;
       // dir2 leitura src separada, dst nao e lido).
+      // rt70: dir2 dst exato entra no write-only (subtrai
+      // dirty do dst sem materializar; antes wr do dst
+      // entrava nas paginas do matpartial e materializava
+      // dirty sob o dst mesmo com src disjunto -- log fl7e
+      // rt15_barrier Xfer=3007 mats). Src em rd intacto:
+      // src cruzando dirty segue matpartial clipado (hazard
+      // de leitura real, contado rt70haz).
       flush_gpu_batch_touch4(
           GpuFlushReason::Xfer, wr, rd, rects, read_rects,
           dir == 0 ? GpuRt68WriteKind::XferDir0
+          : dir == 2 ? GpuRt68WriteKind::XferLocalLocal
                    : GpuRt68WriteKind::Unknown,
-          dir == 0 && !rects.empty(),
+          (dir == 0 || dir == 2) && !rects.empty(),
           read_complete);
     }
     st_.survey.barrier();
@@ -1762,14 +1772,20 @@ class GsCore {
       return false;
     }
     // rt14: dual C>128 com sonda provando clamp nunca aceita
-    // no sink (ssnl: 189 batches/present montavam plano +
-    // refuse_fine p/ recusar). Nao desvia: chamador cai no
-    // flush_gpu_batch_cpu_prim com touch exato e desenha CPU
-    // (pixel identico). Sem sonda/ok, comportamento antigo.
-    if (dec.blend_class == 1 && gpu_sink_->dual_c128_ok() == 0) {
+    // no sink via dual. rt70: desde a rt68 o sink desenha a
+    // familia exata via feedback GPU (dual clampado nao
+    // participa) -- gate rt14 jogava 428113 prims/janela fl7e
+    // p/ CPU intercalada (barreira CpuPrim = matpartial).
+    // So nao desvia sem dual E sem exact; pixel identico.
+    if (dec.blend_class == 1 &&
+        !rt70_dual_divert_ok(dec.blend_class,
+                             gpu_sink_->dual_c128_ok(),
+                             gpu_sink_->blend_exact_ok())) {
       ++st_.gpu_dual_cpu_prims;
       return false;
     }
+    if (dec.blend_class == 1 && gpu_sink_->dual_c128_ok() == 0)
+      ++st_.gpu_dual_exact_prims;
     if (!gpu_batch_.empty() &&
         (gpu_batch_.state_key != dec.state_key ||
          gpu_batch_.feedback != dec.feedback))

@@ -58,6 +58,9 @@ class GpuModelSink final : public GpuDrawSink {
   // rt14: sonda dual C>128 simulada (-1/0/1, ver GpuDrawSink).
   void set_dual_c128_ok(int v) { dual_c128_ok_ = v; }
   int dual_c128_ok() const override { return dual_c128_ok_; }
+  // rt70: modelo desenha blend pela pipe CPU exata = exact.
+  void set_blend_exact_ok(int v) { blend_exact_ok_ = v; }
+  int blend_exact_ok() const override { return blend_exact_ok_; }
   uint64_t submits = 0, submit_tris = 0, merged_px = 0, refused = 0;
   uint64_t submit_prims_by_tier[4] = {};
 
@@ -422,6 +425,7 @@ class GpuModelSink final : public GpuDrawSink {
   Vram& vram_;
   bool fail_next_ = false;
   int dual_c128_ok_ = -1;
+  int blend_exact_ok_ = 1;
 };
 
 }  // namespace ur::gs

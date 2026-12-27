@@ -1042,6 +1042,7 @@ static void test_rt14_dual_clut() {
     GsCore g(vb); g.set_strict_golden_compat(false);
     GpuModelSink model(vb);
     model.set_dual_c128_ok(probe);
+    model.set_blend_exact_ok(0);  // rt70: sem exact, gate rt14 vale
     g.set_gpu_draw_sink(&model);
     g.set_gpu_texblend_tri_enabled(true);
     g.feed(w.q.data(), w.qwords());
@@ -1054,6 +1055,24 @@ static void test_rt14_dual_clut() {
       CHECK(g.stats().gpu_dual_cpu_prims == 0);
       CHECK(g.stats().gpu_diverted_tris == 1);
     }
+    CHECK(same_vram(va, vb));
+  }
+  // rt70: sonda clamp (0) + exact feedback (1) desvia dual
+  // C>128 p/ GPU exata em vez de CPU intercalada (fl7e
+  // rt14_dual_cpu=428113); pixel identico ao CPU.
+  {
+    Vram vb; seed_vram(vb);
+    GsCore g(vb); g.set_strict_golden_compat(false);
+    GpuModelSink model(vb);
+    model.set_dual_c128_ok(0);
+    model.set_blend_exact_ok(1);
+    g.set_gpu_draw_sink(&model);
+    g.set_gpu_texblend_tri_enabled(true);
+    g.feed(w.q.data(), w.qwords());
+    g.flush_gpu_batch(GpuFlushReason::Materialize);
+    CHECK(g.stats().gpu_dual_cpu_prims == 0);
+    CHECK(g.stats().gpu_dual_exact_prims == 1);
+    CHECK(g.stats().gpu_diverted_tris == 1);
     CHECK(same_vram(va, vb));
   }
   // CLUT exato: cbp dentro da faixa do FB mas disjunto do

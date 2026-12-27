@@ -80,6 +80,10 @@ u64 ps2_ipu_native_tap_bits(void);
 void ps2_ipu_native_reset(void);
 void ps2_ipu_native_census(char *buf, size_t n);
 int ps2_ipu_native_enabled(void);
+/* rt70: 1 = alimentar o worker decoder com o stream DMA (supply
+ * de MB OU shadow do decoder OU ring do filme, sem feed morto).
+ * ps2_ipu_native_enabled() sozinho gateia o supply de MB. */
+int ps2_movie_direct_feed_wanted(void);
 int ps2_ipu_native_mode(void);
 const ps2_ipu_native_mb *ps2_ipu_native_peek_mb(void);
 void ps2_ipu_native_note_bdec(void);

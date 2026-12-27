@@ -369,7 +369,7 @@ struct CutsceneRing {
 // ------------------------------------------------------------------
 enum class CutsceneFallback : uint8_t {
   None, KillSwitch, Serr, BadDims, HashDegenerate, IndexJump,
-  FenceTimeout, QueueDead, GuestLeftMovie, GateNotProven,
+  FenceTimeout, QueueDead, GuestLeftMovie, GateNotProven, QueueOverflow,
 };
 inline const char* cutscene_fallback_name(CutsceneFallback f) {
   switch (f) {
@@ -383,6 +383,7 @@ inline const char* cutscene_fallback_name(CutsceneFallback f) {
     case CutsceneFallback::QueueDead: return "queue_dead";
     case CutsceneFallback::GuestLeftMovie: return "guest_left_movie";
     case CutsceneFallback::GateNotProven: return "gate_not_proven";
+  case CutsceneFallback::QueueOverflow: return "queue_overflow";
   }
   return "?";
 }
@@ -396,6 +397,12 @@ struct CutsceneGate {
   bool proven = false;
   CutsceneFallback latched = CutsceneFallback::None;
   uint64_t fallbacks = 0;
+  // rt70: serr isolado (feed fantasma conhecido do DMA online) NAO
+  // latcha o filme inteiro: zera streak/proven (guest apresenta,
+  // L2) e exige re-prova de 90 limpos. Latch so em serr repetido:
+  // 3 frames seguidos ou 8 eventos no filme = decoder divergindo.
+  uint64_t serr_events = 0;
+  uint32_t serr_consec = 0;
   uint32_t expect_w = 0, expect_h = 0;
   uint64_t expect_index = 0;
   bool have_expect = false;
@@ -411,6 +418,8 @@ struct CutsceneGate {
     clean_streak = 0;
     proven = false;
     latched = CutsceneFallback::None;
+    serr_events = 0;
+    serr_consec = 0;
     have_expect = false;
     expect_w = expect_h = 0;
   }
@@ -427,7 +436,18 @@ struct CutsceneGate {
   void observe_frame(uint64_t index, uint32_t w, uint32_t h,
                      uint64_t hash, uint64_t serr_delta) {
     if (kill) { latch(CutsceneFallback::KillSwitch); return; }
-    if (serr_delta > 0) { latch(CutsceneFallback::Serr); return; }
+    if (serr_delta > 0) {
+      ++serr_events;
+      ++serr_consec;
+      clean_streak = 0;
+      proven = false;  // pausa serve; guest apresenta ate re-provar
+      expect_w = w; expect_h = h; expect_index = index + 1;
+      have_expect = true;
+      if (serr_consec >= 3 || serr_events >= 8)
+        latch(CutsceneFallback::Serr);
+      return;
+    }
+    serr_consec = 0;
     if (!w || !h || w > kCutsceneMaxWidth || h > kCutsceneMaxHeight) {
       latch(CutsceneFallback::BadDims);
       return;
@@ -449,5 +469,18 @@ struct CutsceneGate {
     if (++clean_streak >= kCutsceneGateFrames) proven = true;
   }
 };
+
+// rt70: quem quer o feed DMA do stream PSS p/ o worker decoder.
+// O supply nativo de MB (BDEC) segue gate proprio (OFF padrao desde
+// rt54); shadow do decoder e o ring do filme precisam do feed mesmo
+// com o supply desligado. feed_dead = fila estourou (fallback
+// nomeado): para de alimentar ate o proximo filme/reset, sem
+// bloquear o guest. Bug rt69: ps2_ipu.c so alimentava com o supply
+// ligado -> pushed=0/streak=0 no log real, gate nunca fechava.
+inline bool cutscene_feed_wanted(bool native_supply, bool decoder_shadow,
+                                 bool movie_shadow, bool feed_dead) {
+  if (native_supply) return true;
+  return !feed_dead && (decoder_shadow || movie_shadow);
+}
 
 }  // namespace ur::present

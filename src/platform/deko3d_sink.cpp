@@ -1170,7 +1170,9 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       "rt32x=decskip%llu/hotblocked%llu/hudcoal%llu/"
       "huddrop0%llu/huddrop1%llu/huddrop2%llu "
       "rt44snap=held%llu/live%llu rt44view=held%llu/live%llu "
-      "rt44mat=%llu/fail%llu",
+      "rt44mat=%llu/fail%llu "
+      "rt70haz=read%llu,%llu,%llu/writeonly%llu,%llu,%llu/"
+      "wexact%llu,%llu,%llu/kind%llu,%llu,%llu,%llu,%llu,%llu,%llu",
       s.ready ? 1 : 0, s.dead ? 1 : 0,
       impl_->own_queue_created ? 1 : 0, s.bringup,
       (unsigned long long)s.submits, (unsigned long long)s.submit_tris,
@@ -1459,7 +1461,23 @@ int Deko3dSink::format_stats(char* buf, int size) const {
       (unsigned long long)s.rt36_snap_held_view,
       (unsigned long long)s.rt36_snap_live_view,
       (unsigned long long)s.rt37_mat_before_direct,
-      (unsigned long long)s.rt37_mat_fail);
+      (unsigned long long)s.rt37_mat_fail,
+      (unsigned long long)s.rt70_read_mat[0],
+      (unsigned long long)s.rt70_read_mat[1],
+      (unsigned long long)s.rt70_read_mat[2],
+      (unsigned long long)s.rt70_writeonly_mat[0],
+      (unsigned long long)s.rt70_writeonly_mat[1],
+      (unsigned long long)s.rt70_writeonly_mat[2],
+      (unsigned long long)s.rt70_write_exact_sub[0],
+      (unsigned long long)s.rt70_write_exact_sub[1],
+      (unsigned long long)s.rt70_write_exact_sub[2],
+      (unsigned long long)s.rt70_mat_kind[0],
+      (unsigned long long)s.rt70_mat_kind[1],
+      (unsigned long long)s.rt70_mat_kind[2],
+      (unsigned long long)s.rt70_mat_kind[3],
+      (unsigned long long)s.rt70_mat_kind[4],
+      (unsigned long long)s.rt70_mat_kind[5],
+      (unsigned long long)s.rt70_mat_kind[6]);
 }
 
 
@@ -1639,7 +1657,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt69 id=rt69-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt70 id=rt70-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1688,7 +1706,7 @@ int Deko3dSink::format_window(char* buf, int size,
       "rt68res_win=depth%llu/fill%llu/uv%llu/order%llu/%llu/heldageBounded180/crop4 "
       "rt68quad_win=wo%llu/wo_px%llu/wo_fb%llu/wo_skip%llu/wo_flush%llu/clip%llu/clip_fb%llu/clip_full%llu/clip_saved_px%llu/seed_skip%llu/seed_dst%llu/seed_gap%llu/snap_ci%llu/snap_sample_kb%llu/snap_nz_pct%llu/refpx%llu,%llu,%llu,%llu,%llu "
       "rt68mat=%llu/fail%llu "
-      "rt69auth=hudblocked%llu/held%llu/fullmat%llu,%llu,%llu,%llu/hudrefresh%llu/hudgpu%llu",
+      "rt70auth=hudblocked%llu/held%llu/fullmat%llu,%llu,%llu,%llu/hudrefresh%llu/hudgpu%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -4440,6 +4458,10 @@ int Deko3dSink::dual_c128_ok() const {
   return impl_->stats.rt11_blend_c128_ok;
 }
 
+int Deko3dSink::blend_exact_ok() const {
+  return impl_->feedback_ok ? 1 : 0;
+}
+
 bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
   Impl& im = *impl_;
   Rt17Timer t17_barrier(&im.stats.rt17_barrier_us);
@@ -4629,6 +4651,28 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
       }  // rt68 wo com overlap: flush+subtract/fallback
     }
     any_mat = barrier_mats > 0;
+    {  // rt70: nomeia o hazard que pagou matpartial.
+      const int ri = reason == gs::GpuFlushReason::CpuPrim ? 0
+          : reason == gs::GpuFlushReason::Xfer ? 1 : 2;
+      if (wo68) ++im.stats.rt70_write_exact_sub[ri];
+      if (barrier_mats > 0) {
+        bool rd_ov = false;
+        for (int i = 0; i < im.epochs_; ++i)
+          rd_ov = rd_ov || im.epoch_dirty_overlaps(i, rd);
+        // Pend agregado flushado dentro do mat nao aparece no
+        // dirty pre-barreira: rd nao-vazio = leitura nomeada.
+        const gs::Rt70Hazard hz = gs::rt70_hazard_decide(
+            rd_ov || !rd.empty(), true, wo68);
+        if (hz == gs::Rt70Hazard::ReadOverlap)
+          im.stats.rt70_read_mat[ri] += uint64_t(barrier_mats);
+        else
+          im.stats.rt70_writeonly_mat[ri] +=
+              uint64_t(barrier_mats);
+        const int ki = int(kind68);
+        if (ki >= 0 && ki < 7)
+          im.stats.rt70_mat_kind[ki] += uint64_t(barrier_mats);
+      }
+    }
     im.stats.barrier_keeps += uint64_t(barrier_mats);
     im.stats.rt14_barrier_partial += uint64_t(barrier_mats);
     im.stats.rt15_barrier_reason[

@@ -561,6 +561,11 @@ struct GpuWriteRect {
 enum class GpuRt68WriteKind : uint8_t {
   Unknown = 0, XferDir0, SpriteRect, ConstFillRect, ClearRect,
   TriangleBbox,
+  // rt70: xfer local->local (dir2): dst retangular exato nao
+  // e lido (leitura e o src, em read_ranges separado). Dst
+  // subtrai dirty exato como write-only; src que cruza dirty
+  // segue hazard de leitura real (materializa clip do src).
+  XferLocalLocal,
 };
 inline bool gpu_write_rect_matches_plane(const GpuWriteRect& wr,
                                          uint32_t base, uint32_t fbw,
@@ -1081,6 +1086,11 @@ struct GpuDrawSink {
       bool /*read_rects_complete*/) {
     set_barrier_touch3(write_ranges, read_ranges, write_rects);
   }
+  // rt70 (append-only, fim da vtable): feedback exato de blend
+  // disponivel no sink (rt68). 1 sim, 0 nao (sem alloc), -1
+  // desconhecido (core desvia e o sink decide/recusa contado).
+  // Com exact, dual C>128 desvia mesmo com sonda clamp=0.
+  virtual int blend_exact_ok() const { return -1; }
 };
 
 }  // namespace ur::gs

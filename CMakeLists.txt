@@ -54,3 +54,5 @@ ur_test(test_gpu_sink_plan)
 ur_test(test_rt_authority)
 ur_test(test_produtor_rt69)
 ur_test(test_cutscene_ring)
+
+ur_test(test_produtor_rt70)

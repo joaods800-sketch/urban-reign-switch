@@ -279,6 +279,37 @@ namespace ps2x::iop
             static const bool enabled = [] { const char *v = std::getenv("PS2X_IOP_THREAD"); return !v || *v != '0'; }();
             return enabled;
         }
+
+        // rt70 frente B (quit produtor SIF/IOP/ADX): tela do
+        // Joao -- no quit travado o AUDIO fica mudo e o SAVE
+        // funciona. Audio ADX/SPU2 vive no IOP e so avanca com
+        // ciclos EE (runEeCycles) ou flush de interacao
+        // (RPC/SIF/save); save vivo prova IOP basico vivo.
+        // Contadores atomicos com idade separam: EE parou de
+        // alimentar ciclos (run_age cresce), batch IOP travado
+        // (batch_age/busy), bloco SIF perdido (sif_age cresce
+        // com rpc vivo). So leitura: diag NAO faz flush (flush
+        // avancaria o IOP e mascararia a espera).
+        std::atomic<uint64_t> g_rt70IopRunCalls{0},
+            g_rt70IopRunCycles{0}, g_rt70IopRunMs{0},
+            g_rt70IopFlush{0}, g_rt70IopFlushCycles{0},
+            g_rt70IopFlushMs{0}, g_rt70IopBatches{0},
+            g_rt70IopBatchCycles{0}, g_rt70IopBatchMs{0},
+            g_rt70IopRpc{0}, g_rt70IopRpcMs{0},
+            g_rt70IopRpcEmulated{0}, g_rt70IopRpcHle{0},
+            g_rt70IopSif{0}, g_rt70IopSifMs{0},
+            g_rt70IopPendingEe{0};
+        std::atomic<uint32_t> g_rt70IopLastSid{0},
+            g_rt70IopLastFn{0}, g_rt70IopLastMode{0},
+            g_rt70IopBusy{0};
+        uint64_t rt70IopNowMs()
+        {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now()
+                        .time_since_epoch())
+                    .count());
+        }
     }
 
     class IopSubsystem::Impl
@@ -372,10 +403,17 @@ namespace ps2x::iop
         void flushEeCycles() noexcept
         {
             join();
+            g_rt70IopFlush.fetch_add(1u, std::memory_order_relaxed);
+            g_rt70IopFlushMs.store(rt70IopNowMs(),
+                                   std::memory_order_relaxed);
             if (pendingEeCycles != 0u)
             {
                 const uint64_t cycles = pendingEeCycles;
                 pendingEeCycles = 0u;
+                g_rt70IopFlushCycles.fetch_add(
+                    cycles, std::memory_order_relaxed);
+                g_rt70IopPendingEe.store(0u,
+                                         std::memory_order_relaxed);
                 emulator.runEeCycles(cycles);
             }
             eeCycleBudget = emulator.eeCyclesUntilBatch();
@@ -386,6 +424,8 @@ namespace ps2x::iop
         void runEeCyclesAsync(uint64_t eeCycles) noexcept
         {
             pendingEeCycles += eeCycles;
+            g_rt70IopPendingEe.store(pendingEeCycles,
+                                     std::memory_order_relaxed);
             if (pendingEeCycles < kAsyncBatchEeCycles)
                 return;
             // While the worker is still on the previous batch, keep running and let cycles pile up (the EE skipping
@@ -497,7 +537,14 @@ namespace ps2x::iop
         void runPostedBatch()
         {
             const auto batchStart = std::chrono::steady_clock::now();
+            g_rt70IopBusy.store(1u, std::memory_order_relaxed);
             emulator.runEeCycles(postedEeCycles);
+            g_rt70IopBusy.store(0u, std::memory_order_relaxed);
+            g_rt70IopBatches.fetch_add(1u, std::memory_order_relaxed);
+            g_rt70IopBatchCycles.fetch_add(postedEeCycles,
+                                           std::memory_order_relaxed);
+            g_rt70IopBatchMs.store(rt70IopNowMs(),
+                                   std::memory_order_relaxed);
             const auto batchEnd = std::chrono::steady_clock::now();
             // PS2X_IOP_THREAD_STATS=1: batches per second, worker busy time and EE join wait, every 5 s.
             static const bool stats = [] { const char *v = std::getenv("PS2X_IOP_THREAD_STATS"); return v && *v == '1'; }();
@@ -680,12 +727,19 @@ namespace ps2x::iop
 
     void IopSubsystem::runEeCycles(uint64_t eeCycles) noexcept
     {
+        g_rt70IopRunCalls.fetch_add(1u, std::memory_order_relaxed);
+        g_rt70IopRunCycles.fetch_add(eeCycles,
+                                     std::memory_order_relaxed);
+        g_rt70IopRunMs.store(rt70IopNowMs(),
+                             std::memory_order_relaxed);
         if (iopThreadEnabled())
         {
             m_impl->runEeCyclesAsync(eeCycles);
             return;
         }
         m_impl->pendingEeCycles += eeCycles;
+        g_rt70IopPendingEe.store(m_impl->pendingEeCycles,
+                                 std::memory_order_relaxed);
         if (m_impl->pendingEeCycles >= m_impl->eeCycleBudget)
             m_impl->flushEeCycles();
     }
@@ -723,6 +777,15 @@ namespace ps2x::iop
         // in the call (catching the IOP up + running the server), every 5 s.
         static const bool rpcStats = [] { const char *v = std::getenv("PS2X_IOP_RPC_STATS"); return v && *v == '1'; }();
         const auto statsStart = rpcStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        g_rt70IopRpc.fetch_add(1u, std::memory_order_relaxed);
+        g_rt70IopRpcMs.store(rt70IopNowMs(),
+                             std::memory_order_relaxed);
+        g_rt70IopLastSid.store(request.sid,
+                               std::memory_order_relaxed);
+        g_rt70IopLastFn.store(request.function,
+                              std::memory_order_relaxed);
+        g_rt70IopLastMode.store(request.mode,
+                                std::memory_order_relaxed);
         m_impl->flushEeCycles();
         const auto flushed = rpcStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto route = m_impl->routes.find(request.sid);
@@ -758,13 +821,20 @@ namespace ps2x::iop
         }
         if (emulated.handled || !hle)
         {
+            if (emulated.handled)
+                g_rt70IopRpcEmulated.fetch_add(
+                    1u, std::memory_order_relaxed);
             return emulated;
         }
+        g_rt70IopRpcHle.fetch_add(1u, std::memory_order_relaxed);
         return hle->handleRpc(request);
     }
 
     void IopSubsystem::onSifTransfer(const SifTransfer &transfer)
     {
+        g_rt70IopSif.fetch_add(1u, std::memory_order_relaxed);
+        g_rt70IopSifMs.store(rt70IopNowMs(),
+                             std::memory_order_relaxed);
         m_impl->flushEeCycles();
         for (auto &service : m_impl->coreServices)
         {
@@ -858,6 +928,69 @@ namespace ps2x::iop
         out.section(ps2x::state::fourcc("IOPS"));
         m_impl->moduleManager.serialize(out);
         m_impl->emulator.saveState(out);
+    }
+
+    // rt70: idade da ultima alimentacao de ciclos EE (p/
+    // classify_wait do runtime) e diag sem flush.
+    uint64_t rt70IopRunAgeMs()
+    {
+        const uint64_t t =
+            g_rt70IopRunMs.load(std::memory_order_relaxed);
+        const uint64_t now = rt70IopNowMs();
+        return t && now >= t ? now - t : 999999ull;
+    }
+    void rt70IopDiag(char *out, size_t outSize)
+    {
+        const uint64_t now = rt70IopNowMs();
+        auto age = [now](uint64_t t) {
+            return t && now >= t ? now - t : 999999ull;
+        };
+        std::snprintf(
+            out, outSize,
+            "rt70iop(thread=%d busy=%u run_calls=%llu "
+            "run_cycles=%llu run_age_ms=%llu flush=%llu "
+            "flush_cycles=%llu flush_age_ms=%llu batches=%llu "
+            "batch_cycles=%llu batch_age_ms=%llu pending_ee=%llu "
+            "rpc=%llu rpc_age_ms=%llu last_rpc=sid0x%x/fn%u/mode%u "
+            "rpc_emulated=%llu rpc_hle=%llu sif=%llu "
+            "sif_age_ms=%llu)",
+            iopThreadEnabled() ? 1 : 0,
+            g_rt70IopBusy.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(
+                g_rt70IopRunCalls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt70IopRunCycles.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                age(g_rt70IopRunMs.load(std::memory_order_relaxed))),
+            static_cast<unsigned long long>(
+                g_rt70IopFlush.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt70IopFlushCycles.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(age(
+                g_rt70IopFlushMs.load(std::memory_order_relaxed))),
+            static_cast<unsigned long long>(
+                g_rt70IopBatches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt70IopBatchCycles.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(age(
+                g_rt70IopBatchMs.load(std::memory_order_relaxed))),
+            static_cast<unsigned long long>(
+                g_rt70IopPendingEe.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt70IopRpc.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                age(g_rt70IopRpcMs.load(std::memory_order_relaxed))),
+            g_rt70IopLastSid.load(std::memory_order_relaxed),
+            g_rt70IopLastFn.load(std::memory_order_relaxed),
+            g_rt70IopLastMode.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(
+                g_rt70IopRpcEmulated.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt70IopRpcHle.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt70IopSif.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                age(g_rt70IopSifMs.load(std::memory_order_relaxed))));
     }
 
     void IopSubsystem::loadState(ps2x::state::Reader &in)

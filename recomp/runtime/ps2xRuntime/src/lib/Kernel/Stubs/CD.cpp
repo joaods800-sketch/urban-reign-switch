@@ -1246,7 +1246,7 @@ void ps2xCdHangDiag(char *out, size_t outSize)
 {
     using namespace ps2_stubs;
     int used = std::snprintf(out, outSize,
-                             "cdReq(total=%llu fail=%llu cb=0x%x cbRa=0x%x cbRegs=%llu cbCalls=%llu rt69cdcb(last=%u r1=%llu r7=%llu r8=%llu) cbOn=%d stCalls=%llu stPause=%d syncCalls=%llu syncRa=0x%x rt68cd(status_pause=%llu status_read=%llu cdwake=%llu stream_init=%d stream_active=%d stream_paused=%d produced=%llu consumed=%llu lbn=%u end=%u) last16:",
+                             "cdReq(total=%llu fail=%llu cb=0x%x cbRa=0x%x cbRegs=%llu cbCalls=%llu rt70cdcb(last=%u r1=%llu r7=%llu r8=%llu) cbOn=%d stCalls=%llu stPause=%d syncCalls=%llu syncRa=0x%x rt68cd(status_pause=%llu status_read=%llu cdwake=%llu stream_init=%d stream_active=%d stream_paused=%d produced=%llu consumed=%llu lbn=%u end=%u) last16:",
                              static_cast<unsigned long long>(g_cdReqTotal),
                              static_cast<unsigned long long>(g_cdReqFail),
                              g_cdCallbackAddr, g_cdCallbackRa,

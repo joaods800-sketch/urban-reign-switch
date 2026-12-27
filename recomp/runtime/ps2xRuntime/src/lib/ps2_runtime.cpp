@@ -6,6 +6,7 @@
 #include "runtime/ps2_game_menu.h"
 #include "runtime/ps2_display_options.h"
 #include "ps2_log.h"
+#include "ur_novo/gs/produtor_rt70.hpp" // rt70 frente B rastreio produtor
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "game_overrides.h"
@@ -49,6 +50,13 @@ void ps2xRt69FlushDeferredDmac(PS2Memory &memory); // rt69 produtor
 void ps2xRt68TracePush(uint32_t, uint32_t, uint32_t, uint32_t,
                        uint32_t, uint32_t);  // rt68 quit ring
 void ps2xRt68TraceDiag(char *out, size_t outSize);
+void ps2xRt70TracePush(uint32_t, uint32_t, uint32_t, uint32_t,
+                       uint32_t); // rt70 dual ring transicao
+void ps2xRt70Diag(char *out, size_t outSize); // rt70 produtor
+namespace ps2x::iop { // rt70 SIF/IOP/ADX sem flush
+uint64_t rt70IopRunAgeMs();
+void rt70IopDiag(char *out, size_t outSize);
+}
 bool ps2xGsSignalQueuePending2();
 uint32_t ps2xGsSignalSerial() noexcept;            // ps2_memory.cpp rt40b
 uint32_t ps2xGsFinishSerial() noexcept;            // ps2_memory.cpp rt40b
@@ -991,6 +999,10 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
         g_rt69RpcNowait.fetch_add(1u, std::memory_order_relaxed);
     g_rt69Rpc.fetch_add(1u, std::memory_order_relaxed);
     g_rt69RpcMs.store(rt69NowMs(), std::memory_order_relaxed);
+    ps2xRt70TracePush(ur::gs::rt70::kRpc, request.callToken,
+                      static_cast<uint32_t>(
+                          g_rt69Rpc.load(std::memory_order_relaxed)),
+                      0, 0); // rt70 bloco IOP
     return m_iopSubsystem->handleRpc(request);
 }
 
@@ -998,6 +1010,10 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
 {
     g_rt69SifNotify.fetch_add(1u, std::memory_order_relaxed);
     g_rt69SifNotifyMs.store(rt69NowMs(), std::memory_order_relaxed);
+    ps2xRt70TracePush(ur::gs::rt70::kSifNotify,
+                      static_cast<uint32_t>(g_rt69SifNotify.load(
+                          std::memory_order_relaxed)),
+                      0, 0, 0); // rt70 bloco SIF/ADX
     auto scope = m_iopHost->enterCall(nullptr, rdram);
     m_iopSubsystem->onSifTransfer(transfer);
 }
@@ -3834,6 +3850,16 @@ void PS2Runtime::run()
                             rt37Aba != 0 ? 5u : 6u,
                             uint32_t(rt37Aba), rt37Pc, gs6a,
                             semWait, 0);
+                        // rt70: escritor ABA amostrado com
+                        // pc/ra/thread/gs6a/siglblid no ring de
+                        // transicao (sobrevive ao submit spam).
+                        ps2xRt70TracePush(
+                            rt37Aba != 0 ? ur::gs::rt70::kAbaSet
+                                         : ur::gs::rt70::kAbaClear,
+                            uint32_t(rt37Aba), rt37Pc, rt37Ra,
+                            (gs6a << 16) |
+                                uint32_t(rt37Snap.runningThreadId &
+                                         0xFFFF));
                     }
                     if (rt37AbaPrev == 0 && rt37Aba != 0)
                     { ++rt37AbaSets; rt37SetPc = rt37Pc; rt37SetRa = rt37Ra; rt37SetThread = rt37Snap.runningThreadId; }
@@ -3881,6 +3907,74 @@ void PS2Runtime::run()
                 std::chrono::duration_cast<std::chrono::seconds>(
                     rt32Now - rt68LastDmaAdvance)
                     .count();
+            // rt70 frente B: amostrador de freeze (so leitura).
+            // GIF parado >=2 s: a cada 50 ms amostra pc/ra da
+            // thread rodando + id1 (histograma: onde o EE passa
+            // o tempo esperando) e variaveis guest vigiadas
+            // (flags ABA, gsStruct, CRI, entradas SIF: mudou ou
+            // parou, e quando). Episodio zera quando o GIF volta
+            // a avancar. Nao toca estado guest nem watchdog.
+            static ur::gs::rt70::PcHistogram<> rt70Hist;
+            static ur::gs::rt70::WatchTable<> rt70Watch;
+            static bool rt70Episode = false;
+            static uint64_t rt70PrevGif = 0u;
+            static auto rt70LastSample = presentStart;
+            if (rt32Gif != rt70PrevGif)
+            {
+                rt70PrevGif = rt32Gif;
+                if (rt70Episode)
+                {
+                    rt70Episode = false;
+                    rt70Hist.reset();
+                    rt70Watch.reset();
+                }
+            }
+            if (rt32AgeS >= 2 &&
+                rt32Now - rt70LastSample >=
+                    std::chrono::milliseconds(50))
+            {
+                rt70LastSample = rt32Now;
+                if (!rt70Episode)
+                {
+                    rt70Episode = true;
+                    ps2xRt70TracePush(ur::gs::rt70::kFreezeMark,
+                                      uint32_t(rt32AgeS), (m_memory.getRDRAM() ? m_memory.getRDRAM()[0x35A27Au] : 0u),
+                                      0, 0);
+                }
+                const auto rt70Snap = eeScheduler().snapshot();
+                for (const auto &th : rt70Snap.threads)
+                    if (th.id == rt70Snap.runningThreadId || th.id == 1)
+                        rt70Hist.sample(th.id, th.pc, th.ra);
+                const uint8_t *rt70Rd = m_memory.getRDRAM();
+                auto rt70U32 = [rt70Rd](uint32_t addr) {
+                    uint32_t v = 0;
+                    if (rt70Rd && addr <= PS2_RAM_SIZE - sizeof(v))
+                        std::memcpy(&v, rt70Rd + addr, sizeof(v));
+                    return v;
+                };
+                const uint64_t rt70Ms = rt69NowMs();
+                static const uint32_t kRt70Watch[] = {
+                    0x35A278u,  // AB9/ABA/AC8/AC9 bytes
+                    0x35A28Au,  // ACA..
+                    0x35A2A0u, 0x35A2A4u,
+                    0x930F6Au,  // gs6a..
+                    0x930F74u, 0x930F7Cu,
+                    0x682DC8u, 0x682DD0u, 0x682D14u, 0x682E2Cu,
+                };
+                for (uint32_t addr : kRt70Watch)
+                    rt70Watch.observe(addr, rt70U32(addr), rt70Ms);
+                for (uint32_t i = 0; i < 8u; ++i)
+                    rt70Watch.observe(0x6AAD0u + i * 0x40u + 0x10u,
+                                      rt70U32(0x6AAD0u + i * 0x40u +
+                                              0x10u),
+                                      rt70Ms); // SIF pend
+                for (uint32_t i = 0; i < 4u; ++i)
+                    rt70Watch.observe(0x6AAD0u + i * 0x40u + 0x38u,
+                                      rt70U32(0x6AAD0u + i * 0x40u +
+                                              0x38u),
+                                      rt70Ms); // SIF tot
+            }
+
             // rt68 quit/missao2 watchdog de release SEPARADO do
             // hang-diag: gif/dma congelados >=1 s, no maximo
             // 1x/s (antes so dentro do hang-diag, >=5 s e a
@@ -3924,8 +4018,13 @@ void PS2Runtime::run()
                 if (cdState == 2u) ++rt68CdNotPausedSkip;
                 rt68WatchdogCdWake += cdWoke;  // rt68 titulo/CRI
                 if (cdWoke)
+                {
                     ps2xRt68TracePush(12u, uint32_t(cdWoke), 0, 0,
                                       0, uint32_t(rt68WatchdogWake));
+                    ps2xRt70TracePush(ur::gs::rt70::kCdWake,
+                                      uint32_t(cdWoke), 0, 0,
+                                      uint32_t(rt68WatchdogWake));
+                }
                 const bool stallRel = ps2xGsStallNeedsRelease();
                 if (stallRel) { ++rt68WatchdogStall; ps2xGsReleaseStall(); }
                 const uint64_t reasserted =
@@ -3952,6 +4051,9 @@ void PS2Runtime::run()
                     ps2xRt68TracePush(
                         7u, uint32_t(csrNow & 0xFu), 0, 0, 0,
                         uint32_t(rt68WatchdogWake));
+                    ps2xRt70TracePush(ur::gs::rt70::kWake,
+                                      uint32_t(csrNow & 0xFu), 0, 0,
+                                      uint32_t(rt68WatchdogWake));
                 } else {
                     ++rt68WakeNoSourceSkip;
                 }
@@ -3975,6 +4077,9 @@ void PS2Runtime::run()
                     ps2xRt68TracePush(
                         11u, uint32_t(imrNow), 0, 0, 0,
                         uint32_t(rt68WatchdogVsint));
+                    ps2xRt70TracePush(ur::gs::rt70::kVsint,
+                                      uint32_t(imrNow), 0, 0,
+                                      uint32_t(rt68WatchdogVsint));
                 } else if ((csrNow & 0x8u) != 0u) {
                     ++rt68VsintMaskedSkip;
                 }
@@ -4012,12 +4117,119 @@ void PS2Runtime::run()
                         runRa = th.ra;
                     }
                 }
-                char gsDiag[4096], audioDiag[512]; // rt69 rt69prod
+                char gsDiag[4096], audioDiag[1024]; // rt70 audio idades
                 char stallDiag[256], cdDiag[1024], schedDiag[512];
                 char ioDiag[512], ringDiag[2048];
+                char sifDiag70[1024], rt70Diag[8192], iopDiag70[1024];
+                char freezeDiag[4096] = "";
                 ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
                 ps2xRt68TraceDiag(ringDiag, sizeof(ringDiag));
                 ps2xHangDiagIo(m_memory, ioDiag, sizeof(ioDiag));
+                // rt70: SIF/IOP no hang de 5 s (antes so no census
+                // de 30 s) + dual ring/cadeias + freeze amostrado.
+                ps2xSifDmaHangDiag(sifDiag70, sizeof(sifDiag70));
+                ps2xRt70Diag(rt70Diag, sizeof(rt70Diag));
+                ps2x::iop::rt70IopDiag(iopDiag70, sizeof(iopDiag70));
+                {
+                    const uint64_t now70 = rt69NowMs();
+                    int used70 = std::snprintf(
+                        freezeDiag, sizeof(freezeDiag),
+                        "hist_total=%llu hist_ovf=%llu top[",
+                        static_cast<unsigned long long>(rt70Hist.total),
+                        static_cast<unsigned long long>(
+                            rt70Hist.overflow));
+                    ur::gs::rt70::PcHistogram<>::Slot top70[8];
+                    const size_t nTop70 = rt70Hist.top(top70, 8);
+                    for (size_t i = 0; i < nTop70 && used70 > 0 &&
+                         static_cast<size_t>(used70) <
+                             sizeof(freezeDiag) - 128u; ++i)
+                        used70 += std::snprintf(
+                            freezeDiag + used70,
+                            sizeof(freezeDiag) -
+                                static_cast<size_t>(used70),
+                            "th%d:pc0x%x/ra0x%x/n%u/insn0x%x/prev0x%x ",
+                            top70[i].thread, top70[i].pc, top70[i].ra,
+                            top70[i].count,
+                            guestU32(top70[i].pc & ~3u),
+                            guestU32((top70[i].pc & ~3u) - 4u));
+                    if (used70 > 0 &&
+                        static_cast<size_t>(used70) <
+                            sizeof(freezeDiag) - 64u)
+                        used70 += std::snprintf(
+                            freezeDiag + used70,
+                            sizeof(freezeDiag) -
+                                static_cast<size_t>(used70),
+                            "] run_insn0x%x run_prev0x%x ra_call0x%x "
+                            "id1_insn0x%x watch[",
+                            guestU32(runPc & ~3u),
+                            guestU32((runPc & ~3u) - 4u),
+                            guestU32((runRa & ~3u) - 8u),
+                            guestU32(id1Pc & ~3u));
+                    for (const auto &e : rt70Watch.entries)
+                    {
+                        if (!e.seen || used70 <= 0 ||
+                            static_cast<size_t>(used70) >=
+                                sizeof(freezeDiag) - 96u)
+                            continue;
+                        used70 += std::snprintf(
+                            freezeDiag + used70,
+                            sizeof(freezeDiag) -
+                                static_cast<size_t>(used70),
+                            "0x%x=0x%x/chg%llu/age%llums ",
+                            e.addr, e.value,
+                            static_cast<unsigned long long>(e.changes),
+                            static_cast<unsigned long long>(
+                                now70 >= e.last_change_ms
+                                    ? now70 - e.last_change_ms
+                                    : 0u));
+                    }
+                    uint32_t runSp70 = 0, id1Sp70 = 0;
+                    for (const auto &th : snap.threads)
+                    {
+                        if (th.id == snap.runningThreadId)
+                            runSp70 = th.sp;
+                        if (th.id == 1) id1Sp70 = th.sp;
+                    }
+                    if (used70 > 0 &&
+                        static_cast<size_t>(used70) <
+                            sizeof(freezeDiag) - 64u)
+                        used70 += std::snprintf(
+                            freezeDiag + used70,
+                            sizeof(freezeDiag) -
+                                static_cast<size_t>(used70),
+                            "] stack_run0x%x[", runSp70);
+                    for (uint32_t i = 0; i < 8u && used70 > 0 &&
+                         static_cast<size_t>(used70) <
+                             sizeof(freezeDiag) - 32u; ++i)
+                        used70 += std::snprintf(
+                            freezeDiag + used70,
+                            sizeof(freezeDiag) -
+                                static_cast<size_t>(used70),
+                            "0x%x ", guestU32(runSp70 + i * 4u));
+                    if (used70 > 0 &&
+                        static_cast<size_t>(used70) <
+                            sizeof(freezeDiag) - 64u)
+                        used70 += std::snprintf(
+                            freezeDiag + used70,
+                            sizeof(freezeDiag) -
+                                static_cast<size_t>(used70),
+                            "] stack_id1_0x%x[", id1Sp70);
+                    for (uint32_t i = 0; i < 8u && used70 > 0 &&
+                         static_cast<size_t>(used70) <
+                             sizeof(freezeDiag) - 32u; ++i)
+                        used70 += std::snprintf(
+                            freezeDiag + used70,
+                            sizeof(freezeDiag) -
+                                static_cast<size_t>(used70),
+                            "0x%x ", guestU32(id1Sp70 + i * 4u));
+                    if (used70 > 0 &&
+                        static_cast<size_t>(used70) <
+                            sizeof(freezeDiag) - 4u)
+                        std::snprintf(freezeDiag + used70,
+                                      sizeof(freezeDiag) -
+                                          static_cast<size_t>(used70),
+                                      "]");
+                }
                 // rt68: spin vs progresso entre linhas de 5s.
                 static uint32_t rt68PrevRunPc = 0u, rt68PrevId1Pc = 0u;
                 static uint64_t rt68SamePcLines = 0u;
@@ -4088,7 +4300,23 @@ void PS2Runtime::run()
                         std::memcpy(&v, rdram + addr, sizeof(v));
                     return v;
                 };
-                char line[16384];  // rt68: ring no fim nao trunca
+                const uint64_t rt70SifAgeMs =
+                    g_rt69SifNotify.load(std::memory_order_relaxed)
+                        ? rt69NowMs() - g_rt69SifNotifyMs.load(
+                                            std::memory_order_relaxed)
+                        : 999999ull;
+                const char *rt70Wait = ur::gs::rt70::wait_name(
+                    ur::gs::rt70::classify_wait(
+                        true, flagB,
+                        ps2xGsSignalQueuePending2() ? 1u : 0u, false,
+                        static_cast<uint32_t>(
+                            m_memory.gs().csr.load(
+                                std::memory_order_acquire) &
+                            ~((m_memory.gs().imr >> 8u) & 0x1Fu) &
+                            0x3u),
+                        rt70SifAgeMs,
+                        ps2x::iop::rt70IopRunAgeMs()));
+                char line[32768];  // rt70: dual ring + freeze
                 std::snprintf(
                     line, sizeof(line),
                     "hang-diag rt32-load: wait_candidate=%s gif=%llu dma=%llu gif_age_s=%lld "
@@ -4104,7 +4332,7 @@ void PS2Runtime::run()
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
                     "threads[%s]) rt68quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu vsint=%llu cdwake=%llu vsint_masked_skip=%llu wake_no_source_skip=%llu) rt68quit3(gif_age_s=%lld dma_age_s=%lld cd_no_stream_skip=%llu cd_not_paused_skip=%llu) "
                     "rt68wait(imr=0x%llx siglblid=0x%llx same_pc_lines=%llu) rt68diag(sem[%s] evf[%s]) "
-                    "rt69sif(notify=%llu rpc=%llu rpc_nowait=%llu notify_age_ms=%llu rpc_age_ms=%llu) %s %s %s %s %s %s",
+                    "rt70sif(notify=%llu rpc=%llu rpc_nowait=%llu notify_age_ms=%llu rpc_age_ms=%llu) rt70wait=%s %s %s %s %s %s %s %s %s %s rt70freeze(%s)",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
@@ -4163,8 +4391,9 @@ void PS2Runtime::run()
                     static_cast<unsigned long long>(g_rt69RpcNowait.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(rt69NowMs() - g_rt69SifNotifyMs.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(rt69NowMs() - g_rt69RpcMs.load(std::memory_order_relaxed)),
-                    stallDiag, cdDiag, schedDiag, audioDiag, ioDiag,
-                    ringDiag);
+                    rt70Wait, stallDiag, cdDiag, schedDiag, audioDiag,
+                    ioDiag, ringDiag, sifDiag70, rt70Diag, iopDiag70,
+                    freezeDiag);
 #if defined(PLATFORM_SWITCH)
                 urban::log::write(urban::log::Category::Run, urban::log::Level::Info, line);
 #else
@@ -4194,7 +4423,7 @@ void PS2Runtime::run()
                 const uint64_t curGsw = m_memory.gsWriteCount();
                 const uint64_t curVif = m_memory.vifWriteCount();
                 const uint64_t curVsync = eeScheduler().currentVSyncTick();
-                char line[2560]; /* rt11 fatia0: ipuLine cresceu */
+                char line[3072]; /* rt70: census MOVIE-DIRECT cresceu (why/feed) */
                 std::snprintf(line, sizeof(line),
                               "movie-census: vsync=%llu (+%llu) wait-stream=%llu csc-frame=%llu ipu-reset=%llu feed-stream=%llu fdec-skip32=%llu ipu-cmd-helper=%llu | %s | dma +%llu gif +%llu gsw +%llu vif +%llu",
                               static_cast<unsigned long long>(curVsync),
@@ -4230,7 +4459,11 @@ void PS2Runtime::run()
                 // AB9/ABA/ACA, thread snapshot, SIF DMA ok/fail.
                 {
                     char gsDiag[3072], stallDiag[192], schedDiag[384], sifDiag[768], ioDiag[384]; // rt69
-                    char cdDiag[896], syncDiag[256], thrDiag[256], audioDiag[512];
+                    char rt70DiagC[8192]; // rt70 dual ring/cadeias
+                    char iopDiagC[1024];
+                    ps2xRt70Diag(rt70DiagC, sizeof(rt70DiagC));
+                    ps2x::iop::rt70IopDiag(iopDiagC, sizeof(iopDiagC));
+                    char cdDiag[896], syncDiag[256], thrDiag[256], audioDiag[1024]; // rt70
                     ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
                     ps2xGsStallDiag(stallDiag, sizeof(stallDiag));
                     eeScheduler().hangDiag(schedDiag, sizeof(schedDiag));
@@ -4248,12 +4481,12 @@ void PS2Runtime::run()
                             std::memcpy(&v, rdram + addr, sizeof(v));
                         return v;
                     };
-                    char hangLine[8192];
+                    char hangLine[16384]; // rt70
                     int used = std::snprintf(
                         hangLine, sizeof(hangLine),
                         "hang-diag: csr=0x%llx imr=0x%llx siglblid=0x%llx flags(AC8=%u AC9=%u AB9=%u ABA=%u ACA=%u) "
                         "gsStruct(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) cri(2dc8=0x%llx 2dd0=0x%llx 2d14=%d 2e2c=%d) "
-                        "%s %s %s %s %s %s %s %s rt32 %s threads:",
+                        "%s %s %s %s %s %s %s %s rt32 %s %s %s threads:",
                         static_cast<unsigned long long>(gsRegs.csr.load(std::memory_order_acquire)),
                         static_cast<unsigned long long>(gsRegs.imr),
                         static_cast<unsigned long long>(gsRegs.siglblid),
@@ -4269,7 +4502,7 @@ void PS2Runtime::run()
                         static_cast<unsigned long long>(guestU32(0x682DD0u)) |
                             (static_cast<unsigned long long>(guestU32(0x682DD4u)) << 32),
                         static_cast<int>(guestU32(0x682D14u)), static_cast<int>(guestU32(0x682E2Cu)), gsDiag,
-                        stallDiag, schedDiag, sifDiag, ioDiag, cdDiag, syncDiag, thrDiag, audioDiag);
+                        stallDiag, schedDiag, sifDiag, ioDiag, cdDiag, syncDiag, thrDiag, audioDiag, rt70DiagC, iopDiagC);
                     const auto snap = eeScheduler().snapshot();
                     for (const auto &th : snap.threads)
                     {

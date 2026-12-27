@@ -1,5 +1,8 @@
 #include "Common.h"
 #include "Audio.h"
+#include <chrono> // rt70 idades audio/ADX
+void ps2xRt70TracePush(uint32_t, uint32_t, uint32_t, uint32_t,
+                       uint32_t); // rt70 dual ring (ps2_memory)
 
 namespace ps2_stubs
 {
@@ -55,7 +58,24 @@ namespace ps2_stubs
                      remoteOther = 0;
             std::array<VoiceTransferState, kLibSdCoreCount> voiceTransfers{};
             std::array<BlockTransferState, kLibSdCoreCount> blockTransfers{};
+            // rt70 frente B (audio mudo no quit, save vivo):
+            // idade por comando sceSdRemote separa stream
+            // ADX/SPU2 parado de stub nunca usado (log rt69:
+            // remote=0, audio real vai pelo IOP/LIBSD).
+            uint64_t lastRemoteMs = 0, lastBlockTransMs = 0,
+                     lastBlockStatusMs = 0, lastVoiceTransMs = 0,
+                     lastSdCbMs = 0;
+            uint32_t lastCmd = 0, lastCore = 0, lastCmdArg1 = 0;
+            uint64_t blockStarts = 0, blockStops = 0;
         };
+        uint64_t rt70AudioNowMs()
+        {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now()
+                        .time_since_epoch())
+                    .count());
+        }
 
         std::mutex g_audio_stub_mutex;
         AudioStubState g_audio_stub_state;
@@ -85,6 +105,7 @@ namespace ps2_stubs
         {
             std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
             ++g_audio_stub_state.sdCbCalls;
+            g_audio_stub_state.lastSdCbMs = rt70AudioNowMs();
             g_audio_stub_state.sdCbA0 = getRegU32(ctx, 4);
             g_audio_stub_state.sdCbA1 = getRegU32(ctx, 5);
             g_audio_stub_state.sdCbA2 = getRegU32(ctx, 6);
@@ -111,9 +132,28 @@ namespace ps2_stubs
         const uint32_t arg5 = (arg5Reg != 0u) ? arg5Reg : arg5Stk;
         const uint32_t arg6 = (arg6Reg != 0u) ? arg6Reg : arg6Stk;
 
+        {
+            // rt70: evento no ring de transicao (fora do mutex
+            // de audio p/ nao inverter ordem com o ring).
+            ps2xRt70TracePush(22u, cmd, cmdArg0 & 1u, cmdArg1,
+                              getRegU32(ctx, 31));
+        }
         std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
         g_audio_stub_state.initialized = true;
         ++g_audio_stub_state.remoteCalls;
+        g_audio_stub_state.lastRemoteMs = rt70AudioNowMs();
+        g_audio_stub_state.lastCmd = cmd;
+        g_audio_stub_state.lastCore = cmdArg0 & 1u;
+        g_audio_stub_state.lastCmdArg1 = cmdArg1;
+        if (cmd == kLibSdCmdBlockTrans)
+            g_audio_stub_state.lastBlockTransMs =
+                g_audio_stub_state.lastRemoteMs;
+        if (cmd == kLibSdCmdBlockTransStatus)
+            g_audio_stub_state.lastBlockStatusMs =
+                g_audio_stub_state.lastRemoteMs;
+        if (cmd == kLibSdCmdVoiceTrans)
+            g_audio_stub_state.lastVoiceTransMs =
+                g_audio_stub_state.lastRemoteMs;
         if (cmd == kLibSdCmdSetParam) ++g_audio_stub_state.remoteSetParam;
         else if (cmd == kLibSdCmdVoiceTrans) ++g_audio_stub_state.remoteVoiceTrans;
         else if (cmd == kLibSdCmdBlockTrans) ++g_audio_stub_state.remoteBlockTrans;
@@ -153,6 +193,7 @@ namespace ps2_stubs
             const uint32_t direction = cmdArg1 & kLibSdTransDirectionMask;
             if (direction == kLibSdTransStop)
             {
+                ++g_audio_stub_state.blockStops; // rt70
                 returnValue = currentBlockStatus(blockTransfer);
                 blockTransfer = {};
             }
@@ -170,6 +211,7 @@ namespace ps2_stubs
                 blockTransfer.offset = (pauseOffset < blockTransfer.size) ? pauseOffset : 0u;
                 blockTransfer.statusTraceCount = 0u;
                 blockTransfer.active = true;
+                ++g_audio_stub_state.blockStarts; // rt70
                 returnValue = 0u;
             }
             else
@@ -692,7 +734,12 @@ namespace ps2_stubs
                       "audio(sdCb=%llu sdCbFired=0 sdCbArgs=0x%x/0x%x/0x%x sdCbRa=0x%x "
                       "remote=%llu setParam=%llu voiceTrans=%llu blockTrans=%llu "
                       "voiceStatus=%llu blockStatus=%llu other=%llu "
-                      "blockActive=%d/%d blockOff=0x%x/0x%x voiceDone=%d/%d)",
+                      "blockActive=%d/%d blockOff=0x%x/0x%x voiceDone=%d/%d) "
+                      "rt70audio(remote_age_ms=%llu block_age_ms=%llu "
+                      "block_status_age_ms=%llu voice_age_ms=%llu "
+                      "sdcb_age_ms=%llu last_cmd=0x%x core=%u arg1=0x%x "
+                      "block_starts=%llu block_stops=%llu "
+                      "block_base=0x%x/0x%x block_size=0x%x/0x%x)",
                       static_cast<unsigned long long>(st.sdCbCalls),
                       st.sdCbA0, st.sdCbA1, st.sdCbA2, st.sdCbRa,
                       static_cast<unsigned long long>(st.remoteCalls),
@@ -706,6 +753,34 @@ namespace ps2_stubs
                       st.blockTransfers[1].active ? 1 : 0,
                       st.blockTransfers[0].offset, st.blockTransfers[1].offset,
                       st.voiceTransfers[0].completed ? 1 : 0,
-                      st.voiceTransfers[1].completed ? 1 : 0);
+                      st.voiceTransfers[1].completed ? 1 : 0,
+                      static_cast<unsigned long long>(
+                          st.lastRemoteMs
+                              ? rt70AudioNowMs() - st.lastRemoteMs
+                              : 999999ull),
+                      static_cast<unsigned long long>(
+                          st.lastBlockTransMs
+                              ? rt70AudioNowMs() - st.lastBlockTransMs
+                              : 999999ull),
+                      static_cast<unsigned long long>(
+                          st.lastBlockStatusMs
+                              ? rt70AudioNowMs() -
+                                    st.lastBlockStatusMs
+                              : 999999ull),
+                      static_cast<unsigned long long>(
+                          st.lastVoiceTransMs
+                              ? rt70AudioNowMs() - st.lastVoiceTransMs
+                              : 999999ull),
+                      static_cast<unsigned long long>(
+                          st.lastSdCbMs
+                              ? rt70AudioNowMs() - st.lastSdCbMs
+                              : 999999ull),
+                      st.lastCmd, st.lastCore, st.lastCmdArg1,
+                      static_cast<unsigned long long>(st.blockStarts),
+                      static_cast<unsigned long long>(st.blockStops),
+                      st.blockTransfers[0].base,
+                      st.blockTransfers[1].base,
+                      st.blockTransfers[0].size,
+                      st.blockTransfers[1].size);
     }
 }

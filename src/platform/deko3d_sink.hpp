@@ -372,6 +372,15 @@ struct Deko3dSinkStats {
   uint64_t rt69_hud_refresh_blocked = 0;
   uint64_t rt69_full_mat_ceiling[4] = {};
   uint64_t rt69_held_presents = 0;
+  // rt70 hazard da barreira (log fl7e matpartial med1086/
+  // janela): mats por leitura que cruza dirty (hazard real)
+  // x escrita sem leitura (alvo zero) x escrita exata que
+  // subtraiu sem readback, por razao cpuprim/xfer/materialize;
+  // kind do touch que materializou (enum GpuRt68WriteKind).
+  uint64_t rt70_read_mat[3] = {};
+  uint64_t rt70_writeonly_mat[3] = {};
+  uint64_t rt70_write_exact_sub[3] = {};
+  uint64_t rt70_mat_kind[7] = {};
   bool ready = false, dead = false;
   int bringup = 0;  // 1 fence 2 clear 3 draw+textura (upload/fence/bind/quad)
 };
@@ -472,6 +481,7 @@ class Deko3dSink final : public gs::GpuDrawSink {
   bool resident_valid() const override;
   bool resident_overlaps(uint32_t lo, uint32_t hi) const override;
   int dual_c128_ok() const override;
+  int blend_exact_ok() const override;
   bool direct_present_prepare(uint32_t fbp, uint32_t fbw, int w, int h,
                               void* view_out) override;
   // Plano estendido legado sincrono (texturizado/blend/fog/

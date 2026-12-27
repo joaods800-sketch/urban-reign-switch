@@ -11,6 +11,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include "ur_novo/gs/produtor_rt69.hpp" // rt69 frente B logica pura produtor
+#include "ur_novo/gs/produtor_rt70.hpp" // rt70 frente B rastreio produtor
 
 // Defined in gs/gs_frontend.cpp: replays GIF data deferred at a stalled GS SIGNAL.
 void ps2xGsReleaseStall();
@@ -407,6 +408,13 @@ namespace
                  wake = 0;
         uint64_t seq = 0;
     };
+    // rt70 frente B: dual ring (quente/transicao) + latch de
+    // cadeia por canal; definidos apos rt68NowMs. So leitura.
+    void rt70Push(uint32_t kind, uint32_t a, uint32_t b,
+                  uint32_t c, uint32_t d);
+    void rt70LatchChain(uint32_t channel, uint32_t chcr,
+                        uint32_t madr, uint32_t tadr, uint32_t qwc,
+                        uint32_t tagLo, uint32_t tagHi);
     std::mutex g_rt68TraceMutex;
     Rt68TraceEvent g_rt68Trace[32]{};
     uint64_t g_rt68TraceTotal = 0;
@@ -455,7 +463,7 @@ namespace
     bool rt69DeferOn()
     {
         static const bool on = [] {
-            const char *v = std::getenv("PS2X_RT69_DEFER_DMAC");
+            const char *v = std::getenv("PS2X_RT70_DEFER_DMAC");
             return !(v && *v == '0');
         }();
         return on;
@@ -469,7 +477,7 @@ namespace
     void rt69EeSigWriteLocked(uint64_t *reg, uint64_t written)
     {
         static const bool mergeOn = [] {
-            const char *v = std::getenv("PS2X_RT69_SIG_MERGE");
+            const char *v = std::getenv("PS2X_RT70_SIG_MERGE");
             return !(v && *v == '0');
         }();
         std::lock_guard<std::mutex> lock(g_gsSignalMutex);
@@ -492,6 +500,12 @@ namespace
         g_rt69EeSigWriteBusy.store(
             g_gsHandlerBusy.load(std::memory_order_acquire) ? 1u : 0u,
             std::memory_order_relaxed);
+        rt70Push(ur::gs::rt70::kEeSigWrite,
+                 static_cast<uint32_t>(before),
+                 static_cast<uint32_t>(merged),
+                 g_gsHandlerBusy.load(std::memory_order_acquire)
+                     ? 1u : 0u,
+                 lost); // rt70 escritor SIGLBLID
         if (lost != 0u)
         {
             g_rt69EeSigClobber.fetch_add(1u, std::memory_order_relaxed);
@@ -513,6 +527,23 @@ namespace
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
+    }
+    std::mutex g_rt70Mutex;
+    ur::gs::rt70::DualRing<> g_rt70Ring;
+    ur::gs::rt70::ChainTable g_rt70Chains;
+    void rt70Push(uint32_t kind, uint32_t a, uint32_t b,
+                  uint32_t c, uint32_t d)
+    {
+        std::lock_guard<std::mutex> lock(g_rt70Mutex);
+        g_rt70Ring.push(rt68NowMs(), kind, a, b, c, d);
+    }
+    void rt70LatchChain(uint32_t channel, uint32_t chcr,
+                        uint32_t madr, uint32_t tadr, uint32_t qwc,
+                        uint32_t tagLo, uint32_t tagHi)
+    {
+        std::lock_guard<std::mutex> lock(g_rt70Mutex);
+        g_rt70Chains.latch(channel, chcr, madr, tadr, qwc, tagLo,
+                           tagHi, rt68NowMs());
     }
     void rt68LatchSig(uint32_t kind, uint32_t id, uint32_t mask,
                       bool queued, uint64_t csrBefore)
@@ -539,6 +570,8 @@ namespace
 
     void setGsFinish(GSRegisters &gs)
     {
+        rt70Push(ur::gs::rt70::kFinish, 0, 0, 0,
+                 static_cast<uint32_t>(gs.siglblid)); // rt70
         rt68LatchSig(2u, 0u, 0u, false, gs.csr.load());
         gs.csr.fetch_or(0x2u);
         g_gsFinishSerial.fetch_add(1u, std::memory_order_acq_rel);
@@ -568,6 +601,9 @@ namespace
         g_rt69SigBefore.store(static_cast<uint32_t>(sigBefore),
                               std::memory_order_relaxed);
         g_rt69SigAfter.store(lo, std::memory_order_relaxed);
+        rt70Push(ur::gs::rt70::kSignal, id, mask, path,
+                 (static_cast<uint32_t>(sigBefore) << 16) |
+                     (lo & 0xFFFFu)); // rt70 id/mask/path/antes->depois
         if (gsSignalTraceAll())
             std::fprintf(stderr, "[gs-sig2] apply id=%x mask=%x -> SIGID=%x csr=0x%llx\n", id, mask, lo,
                          static_cast<unsigned long long>(gs.csr.load()));
@@ -640,6 +676,9 @@ namespace
         if (off == 0u && (value & 0x1Fu) != 0u)
         {
             rt68TracePush(4u, value & 0x1Fu, 0, 0, 0, 0);
+            rt70Push(ur::gs::rt70::kAckCsr, value & 0x1Fu,
+                     static_cast<uint32_t>(expected),
+                     static_cast<uint32_t>(desired), 0); // rt70
             g_rt68LastAckValue.store(value, std::memory_order_relaxed);
             g_rt68LastAckCsrBefore.store(expected,
                                          std::memory_order_relaxed);
@@ -669,6 +708,10 @@ namespace
         if ((value & 0x1Fu) != 0u)
         {
             rt68TracePush(4u, uint32_t(value) & 0x1Fu, 0, 0, 0, 0);
+            rt70Push(ur::gs::rt70::kAckCsr,
+                     uint32_t(value) & 0x1Fu,
+                     static_cast<uint32_t>(expected),
+                     static_cast<uint32_t>(desired), 0); // rt70
             g_rt68LastAckValue.store(
                 static_cast<uint32_t>(value),
                 std::memory_order_relaxed);
@@ -1963,6 +2006,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
                 g_rt68ImrWrites.fetch_add(1u, std::memory_order_relaxed);
                 g_rt68ImrMs.store(rt68NowMs(), std::memory_order_relaxed);
                 rt68TracePush(10u, uint32_t(newVal), 0, 0, 0, 0);
+                rt70Push(ur::gs::rt70::kImr, uint32_t(newVal), 0,
+                         0, 0); // rt70
             }
             if ((regOff == 0x70u || regOff == 0x90u) && off == 0u)
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | (value & 0x1FFu)); // display flip
@@ -2056,6 +2101,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
                 g_rt68ImrWrites.fetch_add(1u, std::memory_order_relaxed);
                 g_rt68ImrMs.store(rt68NowMs(), std::memory_order_relaxed);
                 rt68TracePush(10u, uint32_t(value), 0, 0, 0, 0);
+                rt70Push(ur::gs::rt70::kImr, uint32_t(value), 0, 0,
+                         0); // rt70
             }
             if (regOff == 0x70u || regOff == 0x90u)
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | static_cast<uint32_t>(value & 0x1FFu)); // display flip
@@ -2199,6 +2246,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         g_rt68ChcrWrites.fetch_add(1u, std::memory_order_relaxed);
         g_rt68ChcrMs.store(rt68NowMs(), std::memory_order_relaxed);
         rt68TracePush(13u, value, 0, 0, 0, 0);
+        rt70Push(ur::gs::rt70::kGifChcr, value, 0, 0, 0); // rt70
     }
     ps2xEeFlushDeferredCycles(); // the exact EE cycle for timers, DMA and the scheduler (EeScheduler::checkpointDue)
     if (address == kIntcStatAddress)
@@ -2481,6 +2529,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             const uint32_t madr = m_ioRegisters[channelBase + 0x10];
             const uint32_t qwc = m_ioRegisters[channelBase + 0x20];
             m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+            { // rt70 ultima cadeia por canal (so leitura)
+                const uint32_t tadr70 =
+                    m_ioRegisters[channelBase + 0x30];
+                uint32_t tagLo70 = 0, tagHi70 = 0;
+                const uint32_t physTag70 = tadr70 & 0x7FFFFFF0u;
+                if (m_rdram && physTag70 <= PS2_RAM_SIZE - 8u)
+                {
+                    uint64_t tag70 = 0;
+                    std::memcpy(&tag70, m_rdram + physTag70, 8);
+                    tagLo70 = static_cast<uint32_t>(tag70);
+                    tagHi70 = static_cast<uint32_t>(tag70 >> 32);
+                }
+                rt70LatchChain(channelBase, value, madr, tadr70,
+                               qwc, tagLo70, tagHi70);
+                rt70Push(ur::gs::rt70::kDmaStart, channelBase,
+                         value, tadr70, madr);
+            }
 
             // VIF1 with CHCR.DIR = 0 runs the other way: GS -> VIF1 FIFO -> memory (libgraph's store-image reads a
             // VRAM download this way, after TRXDIR = 1). The runtime used to treat the destination buffer as VIF
@@ -3701,6 +3766,9 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         else
             g_rt68GifCont.fetch_add(1u, std::memory_order_relaxed);
         rt68TracePush(1u, sizeBytes, g_gsTraceSrc, 0, 0, 0);
+        rt70Push(ur::gs::rt70::kSubmit, sizeBytes, g_gsTraceSrc,
+                 static_cast<uint32_t>(pathId),
+                 (tagHi << 16) ^ tagLo); // rt70 quente
     }
     // PS2X_GIF_SUBMIT_LOG=<n>: log the first n scratchpad-sourced GIF packets (size + whole packet, up to 512 bytes).
     static uint32_t submitLogLeft = []
@@ -4447,6 +4515,8 @@ void ps2xGsSignal(GSRegisters &gs, uint32_t id, uint32_t mask,
     if (gsSignalBlocked(gs) || !g_gsSignalQueue.empty())
     {
         g_gsSignalQueue.push_back({id, mask, false, path});
+        rt70Push(ur::gs::rt70::kSigQueue, id, mask, path,
+                 static_cast<uint32_t>(g_gsSignalQueue.size())); // rt70
         g_rt69SigQueue.fetch_add(1u, std::memory_order_relaxed);
         if (id == 1u) g_rt69SigQueueId1.fetch_add(1u, std::memory_order_relaxed);
         else if (id == 2u) g_rt69SigQueueId2.fetch_add(1u, std::memory_order_relaxed);
@@ -4476,6 +4546,7 @@ void ps2xRt69LabelWrite(GSRegisters &gs, uint32_t id, uint32_t mask)
     gs.siglblid = (static_cast<uint64_t>(hi) << 32) |
                   (gs.siglblid & 0xFFFFFFFFull);
     g_rt69LabelWrite.fetch_add(1u, std::memory_order_relaxed);
+    rt70Push(ur::gs::rt70::kLabel, id, mask, hi, 0); // rt70
 }
 
 // Called by the GS frontend for FINISH: delivered after any SIGNALs still queued ahead of it, and after a SIGNAL that
@@ -4489,6 +4560,8 @@ void ps2xGsFinish(GSRegisters &gs)
     if (!g_gsSignalQueue.empty() || gsSignalBlocked(gs))
     {
         g_gsSignalQueue.push_back({0u, 0u, true});
+        rt70Push(ur::gs::rt70::kSigQueue, 0x10000u, 0, 0,
+                 static_cast<uint32_t>(g_gsSignalQueue.size())); // rt70 finish
         rt68LatchSig(2u, 0u, 0u, true, gs.csr.load());
         if (gsSignalTraceAll())
             std::fprintf(stderr, "[gs-sig2] queue finish depth=%zu\n", g_gsSignalQueue.size());
@@ -4597,6 +4670,12 @@ void ps2xGsSetHandlerBusy(GSRegisters &gs, bool busy)
     if (busy) g_rt68HandlerIn.fetch_add(1u, std::memory_order_relaxed);
     else g_rt68HandlerOut.fetch_add(1u, std::memory_order_relaxed);
     rt68TracePush(busy ? 8u : 9u, busy ? 1u : 0u, 0, 0, 0, 0);
+    rt70Push(busy ? ur::gs::rt70::kHandlerIn
+                  : ur::gs::rt70::kHandlerOut,
+             static_cast<uint32_t>(gs.siglblid),
+             static_cast<uint32_t>(gs.csr.load(
+                 std::memory_order_acquire)),
+             static_cast<uint32_t>(gs.imr), 0); // rt70
     g_gsHandlerBusy.store(busy, std::memory_order_release);
     if (!busy)
         releaseQueuedGsSignal(gs);
@@ -4657,7 +4736,7 @@ void ps2xGsHangDiag(char *out, size_t outSize)
                   "rt68lastack(value=0x%x csr_before=0x%llx csr_after=0x%llx count=%llu age_ms=%llu) "
                   "rt68lastgif(path=%u src=0x%x size=%u tag=0x%x_%x age_ms=%llu) "
                   "rt68quit2(eop=%u flg=%u nloop=%u cont=%u handler_in=%llu handler_out=%llu imr_last=0x%x imr_writes=%llu imr_age_ms=%llu chcr=0x%x chcr_writes=%llu chcr_age_ms=%llu ack_bits=0x%x) "
-                  "rt69prod(sig_apply=%llu sig_id=%u sig_mask=0x%x sig_path=%u sig_before=0x%x sig_after=0x%x sig_queue=%llu q_id1=%llu q_id2=%llu q_other=%llu q_max=%u ee_read=%llu ee_last_read=0x%x ee_write=%llu ee_w_before=0x%x ee_w_after=0x%x ee_w_busy=%u clobber=%llu clobber_mask=0x%x label=%llu str_busy=%llu str_idle=%llu str_gaveup=%llu str_legacy_clear=%llu tadr_read=%llu tadr_last=0x%x tadr_ch=0x%x tadr_age_ms=%llu dl_normal=%llu dl_chain_guard=%llu dl_chain_done=%llu dl_short=%llu merge=%llu defer_set=%llu defer_flush=%llu defer_pending=%u fdr_set=%llu fdr_clear=%llu fdr_dropped=%llu)",
+                  "rt70prod(sig_apply=%llu sig_id=%u sig_mask=0x%x sig_path=%u sig_before=0x%x sig_after=0x%x sig_queue=%llu q_id1=%llu q_id2=%llu q_other=%llu q_max=%u ee_read=%llu ee_last_read=0x%x ee_write=%llu ee_w_before=0x%x ee_w_after=0x%x ee_w_busy=%u clobber=%llu clobber_mask=0x%x label=%llu str_busy=%llu str_idle=%llu str_gaveup=%llu str_legacy_clear=%llu tadr_read=%llu tadr_last=0x%x tadr_ch=0x%x tadr_age_ms=%llu dl_normal=%llu dl_chain_guard=%llu dl_chain_done=%llu dl_short=%llu merge=%llu defer_set=%llu defer_flush=%llu defer_pending=%u fdr_set=%llu fdr_clear=%llu fdr_dropped=%llu)",
                   g_gsHandlerBusy.load(std::memory_order_acquire) ? 1 : 0, depth, frontId, frontMask, frontFinish,
                   g_gsSignalSerial.load(std::memory_order_acquire),
                   g_gsFinishSerial.load(std::memory_order_acquire),
@@ -4784,6 +4863,76 @@ void ps2xRt68TraceDiag(char *out, size_t outSize)
     if (used > 0 && static_cast<size_t>(used) < outSize - 2u)
         std::snprintf(out + used, outSize - static_cast<size_t>(used),
                       ")");
+}
+// rt70 frente B: push externo (runtime ABA/SIF/RPC/wake) +
+// dump do dual ring e da ultima cadeia por canal. O ring de
+// transicao nao recebe submit: a transicao do quit sobrevive
+// ao spam que expulsava tudo do ring rt68 (log rt69).
+void ps2xRt70TracePush(uint32_t kind, uint32_t a, uint32_t b,
+                       uint32_t c, uint32_t d)
+{
+    rt70Push(kind, a, b, c, d);
+}
+void ps2xRt70Diag(char *out, size_t outSize)
+{
+    ur::gs::rt70::Event ev[48];
+    ur::gs::rt70::ChainLatch chains[10];
+    uint64_t transTotal = 0, transEvicted = 0, hotTotal = 0,
+             hotEvicted = 0;
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_rt70Mutex);
+        n = g_rt70Ring.snapshot_trans(ev, 48);
+        transTotal = g_rt70Ring.trans_total;
+        transEvicted = g_rt70Ring.trans_evicted();
+        hotTotal = g_rt70Ring.hot_total;
+        hotEvicted = g_rt70Ring.hot_evicted();
+        for (int i = 0; i < 10; ++i) chains[i] = g_rt70Chains.slots[i];
+    }
+    const uint64_t nowMs = rt68NowMs();
+    int used = std::snprintf(
+        out, outSize,
+        "rt70prod(trans=%llu trans_evicted=%llu hot=%llu "
+        "hot_evicted=%llu chains[",
+        static_cast<unsigned long long>(transTotal),
+        static_cast<unsigned long long>(transEvicted),
+        static_cast<unsigned long long>(hotTotal),
+        static_cast<unsigned long long>(hotEvicted));
+    for (int i = 0; i < 10 && used > 0 &&
+         static_cast<size_t>(used) < outSize - 160u; ++i)
+    {
+        const auto &ch = chains[i];
+        if (ch.starts == 0u) continue;
+        used += std::snprintf(
+            out + used, outSize - static_cast<size_t>(used),
+            "ch0x%x:n%llu/age%llums/chcr0x%x/madr0x%x/tadr0x%x/"
+            "qwc0x%x/tag0x%x_%x ",
+            ch.channel,
+            static_cast<unsigned long long>(ch.starts),
+            static_cast<unsigned long long>(
+                nowMs >= ch.ms ? nowMs - ch.ms : 0u),
+            ch.chcr, ch.madr, ch.tadr, ch.qwc, ch.tag_hi,
+            ch.tag_lo);
+    }
+    if (used > 0 && static_cast<size_t>(used) < outSize - 64u)
+        used += std::snprintf(out + used,
+                              outSize - static_cast<size_t>(used),
+                              "] trans48[");
+    for (size_t i = 0; i < n && used > 0 &&
+         static_cast<size_t>(used) < outSize - 96u; ++i)
+    {
+        const auto &e = ev[i];
+        used += std::snprintf(
+            out + used, outSize - static_cast<size_t>(used),
+            "%llu@-%llums:k%u/a0x%x/b0x%x/c0x%x/d0x%x ",
+            static_cast<unsigned long long>(e.seq),
+            static_cast<unsigned long long>(
+                nowMs >= e.ms ? nowMs - e.ms : 0u),
+            e.kind, e.a, e.b, e.c, e.d);
+    }
+    if (used > 0 && static_cast<size_t>(used) < outSize - 4u)
+        std::snprintf(out + used, outSize - static_cast<size_t>(used),
+                      "])");
 }
 bool ps2xGsSignalQueuePending2()
 {

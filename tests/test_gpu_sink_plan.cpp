@@ -3787,6 +3787,11 @@ static void test_rt28_pure() {
   CHECK(!gpu_rt68_writeonly_exact(GpuRt68WriteKind::XferDir0,false,false,true));
   CHECK(!gpu_rt68_writeonly_exact(GpuRt68WriteKind::XferDir0,false,true,false));
   CHECK(!gpu_rt68_writeonly_exact(GpuRt68WriteKind::Unknown,false,true,true));
+  // rt70: dst de xfer local-local exato subtrai sem mat;
+  // leitura do src e hazard separado (rd), nao dst_read.
+  CHECK(gpu_rt68_writeonly_exact(GpuRt68WriteKind::XferLocalLocal,false,true,true));
+  CHECK(!gpu_rt68_writeonly_exact(GpuRt68WriteKind::XferLocalLocal,true,true,true));
+  CHECK(!gpu_rt68_writeonly_exact(GpuRt68WriteKind::XferLocalLocal,false,false,true));
   // rt68 producao: wo so flusha com overlap real (truth
   // table 16 combos; tudo disjunto = agregado segue).
   for (int m=0;m<16;++m) {

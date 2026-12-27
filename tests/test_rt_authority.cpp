@@ -63,5 +63,34 @@ int main() {
   CHECK(!rt69_window_ok(10, 10, 1000, 0, 0, 30, 0, 1));
   CHECK(!rt69_window_ok(10, 10, 1000, 0, 1, 30, 0, 0));  // 3,3%
   CHECK(rt69_window_ok(10, 10, 1000, 0, 1, 300, 0, 0));  // 0,33%
+  // rt70 hazard: leitura cruzando dirty e o unico hazard
+  // real; escrita exata subtrai sem readback; escrita bbox
+  // sem leitura nomeada (alvo zero, nao silenciosa).
+  CHECK(rt70_hazard_decide(true, true, true) ==
+        Rt70Hazard::ReadOverlap);
+  CHECK(rt70_hazard_decide(true, false, false) ==
+        Rt70Hazard::ReadOverlap);
+  CHECK(rt70_hazard_decide(false, false, false) ==
+        Rt70Hazard::NoOverlap);
+  CHECK(rt70_hazard_decide(false, true, true) ==
+        Rt70Hazard::WriteExactSub);
+  CHECK(rt70_hazard_decide(false, true, false) ==
+        Rt70Hazard::WriteInexact);
+  // Gate rt70: matpartial=0 + seed+rb<5% base + writeonly=0.
+  CHECK(rt70_window_ok(10, 10, 1000, 0, 0, 0, 0));
+  CHECK(!rt70_window_ok(10, 10, 1000, 1, 0, 0, 0));
+  CHECK(!rt70_window_ok(10, 10, 1000, 0, 1, 0, 0));
+  CHECK(!rt70_window_ok(30, 30, 1000, 0, 0, 0, 0));
+  CHECK(!rt70_window_ok(10, 10, 0, 0, 0, 0, 0));
+  CHECK(!rt70_window_ok(10, 10, 1000, 0, 0, 1, 0));
+  CHECK(!rt70_window_ok(10, 10, 1000, 0, 0, 0, 1));
+  // rt70 dual->exact: so bloqueia sem dual E sem exact.
+  CHECK(rt70_dual_divert_ok(0, 0, 0));
+  CHECK(rt70_dual_divert_ok(2, 0, 0));
+  CHECK(!rt70_dual_divert_ok(1, 0, 0));
+  CHECK(rt70_dual_divert_ok(1, 0, 1));   // fl7e: sonda clamp, exact sim
+  CHECK(rt70_dual_divert_ok(1, 0, -1));  // sink decide/recusa contado
+  CHECK(rt70_dual_divert_ok(1, 1, 0));
+  CHECK(rt70_dual_divert_ok(1, -1, 0));
   return TEST_RESULT();
 }
