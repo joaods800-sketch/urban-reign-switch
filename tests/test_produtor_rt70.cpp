@@ -135,6 +135,63 @@ static void test_classify_wait() {
   CHECK(wait_name(Wait::kProducerStopped)[0] == 'f');
 }
 
+static void test_rt71_sif_flood_aggregated() {
+  // Log rt70 quit2: transicao do quit seguida de inundacao
+  // k17 (618596 trans, trans48 so k17). Agregacao + snapshot
+  // freeze preservam SIGNAL/EE/handler/ABA.
+  DualRing<64, 192> r;
+  r.push(1000, kSignal, 1, 1, 0xFFFFFFFFu, 0x20003);  // id1 2->3
+  r.push(1001, kEeSigWrite, 3, 0, 1, 0);              // EE 3->0
+  r.push(1002, kHandlerOut, 0, 0x6100, 0x7c00, 0);
+  r.push(1003, kAbaClear, 0, 0x10bc38, 0, 0);
+  for (uint32_t i = 0; i < 618596u; ++i)
+    r.push(1004 + i, kSifNotify, i, 0, 0, 0);
+  CHECK(r.trans_total == 5);
+  CHECK(r.trans_evicted() == 0);
+  CHECK(r.aggregated_total == 618595u);
+  Event out[8];
+  CHECK(r.snapshot_trans(out, 8) == 5);
+  CHECK(out[0].kind == kSignal && out[0].a == 1);
+  CHECK(out[3].kind == kAbaClear);
+  CHECK(out[4].kind == kSifNotify && out[4].rep == 618596u);
+  CHECK(out[4].ms_last == 1004u + 618595u);
+  // Snapshot freeze: inundacao posterior nao expulsa.
+  r.freeze_snapshot(2000);
+  for (uint32_t i = 0; i < 100000u; ++i)
+    r.push(3000 + i, kDmaStart, 0x1000D000u, 0x100, 0, i);
+  Event fz[8];
+  CHECK(r.frozen_valid);
+  CHECK(r.snapshot_frozen(fz, 8) == 5);
+  CHECK(fz[0].kind == kSignal && fz[4].kind == kSifNotify);
+  // DMA SIF-side agrega por canal; canal distinto nao funde.
+  DualRing<4, 16> d;
+  d.push(0, kDmaStart, 0x1000D000u, 0x100, 0, 1);
+  d.push(1, kDmaStart, 0x1000D000u, 0x100, 0, 2);
+  d.push(2, kDmaStart, 0x1000C000u, 0x100, 0, 3);
+  CHECK(d.trans_total == 2 && d.aggregated_total == 1);
+  // SIGNAL/handler nunca agregam (transicao core intacta).
+  DualRing<4, 16> c;
+  c.push(0, kSignal, 1, 1, 0, 0);
+  c.push(1, kSignal, 1, 1, 0, 0);
+  c.push(2, kHandlerIn, 0, 0, 0, 0);
+  c.push(3, kHandlerIn, 0, 0, 0, 0);
+  CHECK(c.trans_total == 4 && c.aggregated_total == 0);
+  CHECK(is_aggregated(kSifNotify, 0));
+  CHECK(!is_aggregated(kSignal, 1));
+  CHECK(!is_aggregated(kAbaClear, 0));
+}
+
+static void test_rt71_classify_producer_sif_alive() {
+  // Estado exato quit2 log rt70: ABA0, fila0, handler livre,
+  // SIF vivo (age<30ms), RPC congelado (age>=5s), IOP vivo.
+  CHECK(classify_wait(true, 0, 0, false, 0, 24, 0, 5111) ==
+        Wait::kProducerStoppedSifAliveRpcStale);
+  CHECK(classify_wait(true, 0, 0, false, 0, 24, 0, 100) ==
+        Wait::kProducerStopped);
+  CHECK(classify_wait(true, 0, 0, false, 0, 60000, 0, 60000) ==
+        Wait::kSifStaleProducer);
+}
+
 int main() {
   test_dual_ring_survives_submit_spam();
   test_transition_routing();
@@ -143,5 +200,7 @@ int main() {
   test_watch_table();
   test_chain_table();
   test_classify_wait();
+  test_rt71_sif_flood_aggregated();
+  test_rt71_classify_producer_sif_alive();
   return TEST_RESULT();
 }

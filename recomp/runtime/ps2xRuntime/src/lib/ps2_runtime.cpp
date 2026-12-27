@@ -7,6 +7,7 @@
 #include "runtime/ps2_display_options.h"
 #include "ps2_log.h"
 #include "ur_novo/gs/produtor_rt70.hpp" // rt70 frente B rastreio produtor
+#include "ur_novo/platform/audio_out_pool.hpp" // rt71 saida audio
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "game_overrides.h"
@@ -53,6 +54,8 @@ void ps2xRt68TraceDiag(char *out, size_t outSize);
 void ps2xRt70TracePush(uint32_t, uint32_t, uint32_t, uint32_t,
                        uint32_t); // rt70 dual ring transicao
 void ps2xRt70Diag(char *out, size_t outSize); // rt70 produtor
+void ps2xRt71FreezeRing();      // rt71 snapshot freeze
+void ps2xRt71ClearFreezeRing(); // rt71 fim do episodio
 namespace ps2x::iop { // rt70 SIF/IOP/ADX sem flush
 uint64_t rt70IopRunAgeMs();
 void rt70IopDiag(char *out, size_t outSize);
@@ -100,7 +103,125 @@ uint64_t rt69NowMs() {
         std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+
+// rt71 frente B (audio mudo estrutural): saida de audio do
+// Switch via audout (48 kHz stereo int16, formato SPU2).
+// Antes: initialize() Switch fazia setAudioReady(false)
+// ("no audren yet") e toda amostra do IOP caia em
+// dropped_nostream (log rt70: sub==dropped=3453440,
+// play_calls=0, ready=0). Agora: audoutInitialize+Start no
+// initialize, submitAudio do IOP (interceptado no
+// DeferringHost versionado) enche o pool puro e buffers
+// cheios vao p/ audoutAppendAudioOutBuffer; liberados sao
+// recolhidos no proprio submit (sem thread nova, sem
+// bloquear o IOP: overflow conta e descarta). Falha de
+// init nomeada por rc em rt71audio (ready=0 honesto).
+struct Rt71AudioOut {
+    std::mutex mutex;
+    ur::platform::rt71::AudioOutPool<4, 4096> pool;
+    bool ready = false;
+    uint32_t init_rc = 0, start_rc = 0, append_rc = 0;
+    uint64_t append_fail = 0;
+#if defined(__SWITCH__)
+    // audout exige buffer alinhado 0x1000 e tamanho multiplo
+    // de 0x1000: pool 4x4096 frames stereo int16 = 16 KiB.
+    alignas(0x1000) int16_t staging[4][4096 * 2]{};
+    AudioOutBuffer bufs[4]{};
+    int play_order[4]{};  // FIFO de append p/ release exato
+    size_t play_head = 0, play_count = 0;
+#endif
+    bool init() {
+#if defined(__SWITCH__)
+        std::lock_guard<std::mutex> lock(mutex);
+        if (ready) return true;
+        init_rc = audoutInitialize();
+        if (init_rc != 0u) return false;
+        start_rc = audoutStartAudioOut();
+        if (start_rc != 0u) { audoutExit(); return false; }
+        pool.reset();
+        play_head = play_count = 0;
+        ready = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+    void shutdown() {
+#if defined(__SWITCH__)
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!ready) return;
+        ready = false;
+        audoutStopAudioOut();
+        audoutExit();
+        pool.reset();
+#endif
+    }
+    void submit(const int16_t *samples, size_t frames) {
+#if defined(__SWITCH__)
+        if (!samples || frames == 0u) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!ready) return;
+        // Recolhe buffers liberados pela saida (nao bloqueia).
+        AudioOutBuffer *released = nullptr;
+        uint32_t released_count = 0;
+        if (audoutGetReleasedAudioOutBuffer(&released,
+                                            &released_count) == 0u) {
+            (void)released;  // ordem = FIFO de append
+            for (uint32_t i = 0; i < released_count && play_count != 0u;
+                 ++i) {
+                pool.release(play_order[play_head]);
+                play_head = (play_head + 1u) % 4u;
+                --play_count;
+            }
+        }
+        pool.write(samples, frames);
+        int idx = -1;
+        while ((idx = pool.take_ready()) >= 0) {
+            std::memcpy(staging[idx], pool.samples[idx],
+                        pool.fill_frames[idx] * 2u * sizeof(int16_t));
+            bufs[idx] = AudioOutBuffer{};
+            bufs[idx].buffer = staging[idx];
+            bufs[idx].buffer_size = sizeof(staging[idx]);
+            bufs[idx].data_size =
+                pool.fill_frames[idx] * 2u * sizeof(int16_t);
+            append_rc = audoutAppendAudioOutBuffer(&bufs[idx]);
+            if (append_rc != 0u) {
+                ++append_fail;
+                pool.release(idx);  // nao trava o pool
+            } else if (play_count < 4u) {
+                play_order[(play_head + play_count) % 4u] = idx;
+                ++play_count;
+            }
+        }
+#else
+        (void)samples; (void)frames;
+#endif
+    }
+};
+Rt71AudioOut g_rt71AudioOut;
 }  // namespace
+// Chamado pelo DeferringHost (iop_subsystem.cpp versionado)
+// a cada submitAudio do IOP, antes do backend legado.
+extern "C" void ps2xRt71AudioSubmit(const int16_t *samples,
+                                    size_t frames) {
+    g_rt71AudioOut.submit(samples, frames);
+}
+extern "C" void ps2xRt71AudioDiag(char *out, size_t outSize) {
+    std::lock_guard<std::mutex> lock(g_rt71AudioOut.mutex);
+    std::snprintf(out, outSize,
+                  "rt71audio(out_ready=%d init_rc=0x%x start_rc=0x%x "
+                  "append_rc=0x%x append_fail=%llu play_calls=%llu "
+                  "released=%llu submitted=%llu dropped_overflow=%llu "
+                  "playing=%zu)",
+                  g_rt71AudioOut.ready ? 1 : 0, g_rt71AudioOut.init_rc,
+                  g_rt71AudioOut.start_rc, g_rt71AudioOut.append_rc,
+                  static_cast<unsigned long long>(g_rt71AudioOut.append_fail),
+                  static_cast<unsigned long long>(g_rt71AudioOut.pool.play_calls),
+                  static_cast<unsigned long long>(g_rt71AudioOut.pool.released),
+                  static_cast<unsigned long long>(g_rt71AudioOut.pool.submitted_frames),
+                  static_cast<unsigned long long>(g_rt71AudioOut.pool.dropped_overflow),
+                  g_rt71AudioOut.pool.playing_count());
+}
 #if !defined(PLATFORM_SWITCH)
 #include <rlgl.h> // raylib low-level GL (screenshots); no raylib on Switch
 #endif
@@ -918,6 +1039,7 @@ PS2Runtime::~PS2Runtime()
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA) || defined(PLATFORM_SWITCH)
+        g_rt71AudioOut.shutdown(); // rt71 audout
         m_audioBackend.stopAll();
         m_audioBackend.setAudioReady(false);
 #else
@@ -1162,7 +1284,7 @@ bool PS2Runtime::initialize(const char *title)
 #elif defined(PLATFORM_SWITCH)
         // No raylib on Horizon: v9 presents through deko3d (GPU blit),
         // falling back to the 1280x720 libnx framebuffer (ps2_switch_present).
-        // Audio is stubbed (no audren yet); the software GS draws into the
+        // Audio: audout 48k stereo (rt71); the software GS draws into the
         // framebuffer via ps2_switch_present::present in the main loop.
         if (!ps2_switch_present::initialize())
         {
@@ -1173,7 +1295,9 @@ bool PS2Runtime::initialize(const char *title)
         // proves the blit path end to end before any GS frame; the first real
         // frame overwrites it.
         ps2_switch_present::presentTestFrame();
-        m_audioBackend.setAudioReady(false);
+        // rt71: saida audout real; ready=1 so se init+start OK
+        // (rc nomeado em rt71audio no hang-diag/heartbeat).
+        m_audioBackend.setAudioReady(g_rt71AudioOut.init());
 #else
         // Real vsync (PS2X_VSYNC=0 goes back to the software 60 FPS limiter): the limiter was not aligned with the
         // monitor's refresh, so presents landed at a drifting phase and frames were shown for 1 or 3 refreshes.
@@ -3561,9 +3685,9 @@ void PS2Runtime::run()
             // delta/janela no analise do log).
             ps2_switch_present::GsPresentStats hbPresent{};
             ps2_switch_present::gsPresentStats(hbPresent);
-            char hbLine[3400]; // rt22 +mem/temp // v27 gs_q27 // v18.0 censo; v18.2 clock/applet/vu; v18.4 GIF/EE/contencao; v20 present
+            char hbLine[3800]; // rt71 +rt71audio // rt22 +mem/temp // v27 gs_q27 // v18.0 censo; v18.2 clock/applet/vu; v18.4 GIF/EE/contencao; v20 present
             std::snprintf(hbLine, sizeof(hbLine),
-                          "heartbeat tick=%llu vsync=%llu vsync_d=%llu vsync_rate=%llu.%llu/s pc=0x%x ra=0x%x sp=0x%x gp=0x%x gameFinished=%d threads=%llu dma=%llu gif=%llu gsw=%llu vif=%llu dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx pmode=0x%llx gsThreaded=%d gsWorker=%d gsQueue=%llu/%llu cd=%llu/%llu prof wait=%llu.%llu up=%llu.%llu blit=%llu.%llu ms/loop n=%llu gsw=%llu%% bandwait=%llu.%llu bandidle=%llu.%llu mtvu=%d vu=%llu%% gif=%llu%% eesync=%llu%% fmac_ld=%llu cpu_mhz=%u mem_mhz=%u gpu_mhz=%u applet=%d vu_core=%u vu_sampler=%d vu_sched=%s vu_lazy=%d vu_gate=%d wall_ms=%llu main_tick_ms=%llu main_core=%u vu_tick_ms=%llu idle0_ms=%llu idle1_ms=%llu idle2_ms=%llu ee_tick_ms=%llu ee_core=%u gif_tick_ms=%llu gif_core=%u gif_q=%llu/%llu gif_qkb=%llu vu_q=%llu/%llu gif_age_us=%llu gif_age_max_us=%llu gif_block_vu_ms=%llu ee_enq_block_ms=%llu ee_sync_vu_ms=%llu ee_sync_gif_ms=%llu d_chunks=%llu d_jobs=%llu gif_wait_to=%llu gif_replays=%llu idle_rc=0x%x/0x%x/0x%x idle_pct=%lld/%lld/%lld/%lld present_async=%d/%llu/%llu/%llu publish_kb=%u publish_wait_ms=%llu/%llu published_kb=%llu chunks_pub=%llu gs_q27=%llu/%llu age_us=%llu/%llu exec_max_us=%llu gs_idle_ms=%llu pubwait_max_ms=%llu mem_mb=%llu/%llu temp_c=%d/%d temp_rc=0x%x/0x%x audio ready=%d sub_frames=%llu dropped_nostream=%llu play_calls=%llu",
+                          "heartbeat tick=%llu vsync=%llu vsync_d=%llu vsync_rate=%llu.%llu/s pc=0x%x ra=0x%x sp=0x%x gp=0x%x gameFinished=%d threads=%llu dma=%llu gif=%llu gsw=%llu vif=%llu dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx pmode=0x%llx gsThreaded=%d gsWorker=%d gsQueue=%llu/%llu cd=%llu/%llu prof wait=%llu.%llu up=%llu.%llu blit=%llu.%llu ms/loop n=%llu gsw=%llu%% bandwait=%llu.%llu bandidle=%llu.%llu mtvu=%d vu=%llu%% gif=%llu%% eesync=%llu%% fmac_ld=%llu cpu_mhz=%u mem_mhz=%u gpu_mhz=%u applet=%d vu_core=%u vu_sampler=%d vu_sched=%s vu_lazy=%d vu_gate=%d wall_ms=%llu main_tick_ms=%llu main_core=%u vu_tick_ms=%llu idle0_ms=%llu idle1_ms=%llu idle2_ms=%llu ee_tick_ms=%llu ee_core=%u gif_tick_ms=%llu gif_core=%u gif_q=%llu/%llu gif_qkb=%llu vu_q=%llu/%llu gif_age_us=%llu gif_age_max_us=%llu gif_block_vu_ms=%llu ee_enq_block_ms=%llu ee_sync_vu_ms=%llu ee_sync_gif_ms=%llu d_chunks=%llu d_jobs=%llu gif_wait_to=%llu gif_replays=%llu idle_rc=0x%x/0x%x/0x%x idle_pct=%lld/%lld/%lld/%lld present_async=%d/%llu/%llu/%llu publish_kb=%u publish_wait_ms=%llu/%llu published_kb=%llu chunks_pub=%llu gs_q27=%llu/%llu age_us=%llu/%llu exec_max_us=%llu gs_idle_ms=%llu pubwait_max_ms=%llu mem_mb=%llu/%llu temp_c=%d/%d temp_rc=0x%x/0x%x audio ready=%d sub_frames=%llu dropped_nostream=%llu play_calls=%llu %s",
                           static_cast<unsigned long long>(heartbeatTick),
                           static_cast<unsigned long long>(hbVsyncNow),
                           static_cast<unsigned long long>(hbVsyncDelta),
@@ -3710,7 +3834,12 @@ void PS2Runtime::run()
                           static_cast<unsigned long long>(
                               m_audioBackend.droppedNoStreamFrames()),
                           static_cast<unsigned long long>(
-                              m_audioBackend.playCalls()));
+                              m_audioBackend.playCalls()),
+                          [] {
+                            static thread_local char rt71Buf[256];
+                            ps2xRt71AudioDiag(rt71Buf, sizeof(rt71Buf));
+                            return rt71Buf;
+                          }());
             urban::log::write(urban::log::Category::Run, urban::log::Level::Info, hbLine);
         }
         // v10: FPS overlay rate — push 1x/s (two-slot ~2s window). Checked
@@ -3927,6 +4056,7 @@ void PS2Runtime::run()
                     rt70Episode = false;
                     rt70Hist.reset();
                     rt70Watch.reset();
+                    ps2xRt71ClearFreezeRing(); // rt71
                 }
             }
             if (rt32AgeS >= 2 &&
@@ -3937,6 +4067,7 @@ void PS2Runtime::run()
                 if (!rt70Episode)
                 {
                     rt70Episode = true;
+                    ps2xRt71FreezeRing(); // rt71 snapshot transicao
                     ps2xRt70TracePush(ur::gs::rt70::kFreezeMark,
                                       uint32_t(rt32AgeS), (m_memory.getRDRAM() ? m_memory.getRDRAM()[0x35A27Au] : 0u),
                                       0, 0);
@@ -4315,7 +4446,11 @@ void PS2Runtime::run()
                             ~((m_memory.gs().imr >> 8u) & 0x1Fu) &
                             0x3u),
                         rt70SifAgeMs,
-                        ps2x::iop::rt70IopRunAgeMs()));
+                        ps2x::iop::rt70IopRunAgeMs(),
+                        g_rt69Rpc.load(std::memory_order_relaxed)
+                            ? rt69NowMs() - g_rt69RpcMs.load(
+                                                std::memory_order_relaxed)
+                            : 999999ull)); // rt71 rpc stale
                 char line[32768];  // rt70: dual ring + freeze
                 std::snprintf(
                     line, sizeof(line),

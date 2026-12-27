@@ -1,4 +1,9 @@
 #include "ps2x/iop/iop_subsystem.h"
+// rt71 frente B: saida audout do host (ps2_runtime.cpp).
+// submitAudio do IOP alimenta o pool audout antes do
+// backend legado (que no Switch so contava dropped).
+extern "C" void ps2xRt71AudioSubmit(const int16_t *samples,
+                                    size_t frames);
 
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
 #include "ps2_switch_tls.h" // v5: thread identity for t_onIopWorker + TLS init (no TLS on Switch)
@@ -211,7 +216,11 @@ namespace ps2x::iop
             uint32_t allocateGuest(uint32_t size, uint32_t alignment) override { return m_inner.allocateGuest(size, alignment); }
             void freeGuest(uint32_t address) override { m_inner.freeGuest(address); }
             void audioCommand(uint32_t sid, uint32_t function, GuestBuffer send, GuestBuffer receive) override { m_inner.audioCommand(sid, function, send, receive); }
-            void submitAudio(std::span<const int16_t> samples) override { m_inner.submitAudio(samples); }
+            void submitAudio(std::span<const int16_t> samples) override {
+                // rt71: stereo int16 48k (SPU2) -> audout host.
+                ps2xRt71AudioSubmit(samples.data(), samples.size() / 2u);
+                m_inner.submitAudio(samples);
+            }
             void resetAudio() override { m_inner.resetAudio(); }
             std::string hostPath(HostPathKind kind) const override { return m_inner.hostPath(kind); }
             std::string translateGuestPath(std::string_view path) const override { return m_inner.translateGuestPath(path); }

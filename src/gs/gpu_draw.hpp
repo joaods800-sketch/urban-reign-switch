@@ -712,12 +712,17 @@ struct GpuResidentState {
   // fora deles no RT continua lixo e NUNCA volta p/ VRAM (merge
   // le dirty_rects) nem conta como hit p/ draw futuro.
   void note_draw_rects(const GpuRect* rs, size_t n,
-                       bool depth_ensured, bool zwrite) {
+                       bool depth_ensured, bool zwrite,
+                       bool color_written = true) {
     for (size_t i = 0; i < n; ++i) {
-      color_valid = color_valid.united(rs[i]);
-      dirty = dirty.united(rs[i]);
-      color_valid_approx |= gpu_rects_add(color_valid_rects, rs[i]);
-      dirty_approx |= gpu_rects_add(dirty_rects, rs[i]);
+      // rt71: seg color_mask=0 (ZbOnly/fbmsk) nao escreve cor:
+      // marcar valid/dirty fazia seed pular e exact ler lixo.
+      if (color_written) {
+        color_valid = color_valid.united(rs[i]);
+        dirty = dirty.united(rs[i]);
+        color_valid_approx |= gpu_rects_add(color_valid_rects, rs[i]);
+        dirty_approx |= gpu_rects_add(dirty_rects, rs[i]);
+      }
       if (depth_ensured) {
         depth_valid = depth_valid.united(rs[i]);
         depth_valid_approx |=

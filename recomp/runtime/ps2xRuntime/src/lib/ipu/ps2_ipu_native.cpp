@@ -103,8 +103,8 @@ bool shadow_enabled() {
 /* --- rt69 frente C: cutscene ring + CSC shader + present direto ---
  * rt69 tudo-combinada: caminho ATIVO por default, sem flag manual
  * (Joao: implementar tudo): decode full-frame + ring em shadow e
- * present do ring SO apos o gate provar 90 frames integros
- * (serr=0/dims/hash/indice); antes disso e em qualquer falha o
+ * present do ring SO apos o gate provar a janela rt71 (20/30 limpos)
+ * (dims/hash/indice integros, serr de emenda dropado); antes disso e em qualquer falha o
  * guest apresenta (L2, fallback livre). Arquivo ao lado do NRO:
  * moviedirect.shadow = shadow-only (nunca serve);
  * moviedirect.serve = explicito (idem default). Kill-switch
@@ -126,9 +126,13 @@ bool g_movie_clock_audio = false;
 /* rt70: frames decodificados em shadow que o ring nao aceitou
  * (Full/janela sem consumidor -- present so consome servindo).
  * Contados e descartados p/ o decoder acompanhar o guest e o
- * gate fechar os 90; guest apresenta (L2). Servindo, o
+ * gate fechar a janela; guest apresenta (L2). Servindo, o
  * comportamento segue backpressure (segura e retenta). */
 uint64_t g_movie_shadow_drop = 0;
+/* rt71: frames serr (emenda do feed DMA) dropados do ring: slice
+ * corrompida nunca apresenta; repeat do anterior cobre o PTS e o
+ * indice segue (sync/legenda pelo relogio, sem deriva). */
+uint64_t g_movie_serr_drop = 0;
 /* rt70: fila de entrada estourou sem supply nativo -> feed morto
  * ate o proximo reset/filme, fallback nomeado queue_overflow. */
 bool g_movie_feed_dead = false;
@@ -182,6 +186,18 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
         g_movie_anchored = true;
     }
     const int64_t media = g_movie_clock.media_us(mono);
+    /* rt71: serr nao entra no ring (antes entrava antes do observe
+     * e slice corrompida podia apresentar). Observa 1x, dropa
+     * contado, indice avanca: repeat cobre o PTS, serve nao pausa
+     * por emenda -- so tempestade latcha (gate). */
+    if (serr_delta > 0) {
+        g_movie_last_serr = serr_total;
+        g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
+                                   (uint32_t)f.height, hash, serr_delta);
+        ++g_movie_serr_drop;
+        ++g_movie_frame_index;
+        return true;
+    }
     int slot = -1;
     auto pr = g_movie_ring.push(g_movie_ring.gen, g_movie_frame_index, pts,
                                 (uint32_t)f.width, (uint32_t)f.height, hash,
@@ -189,12 +205,13 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
     if (pr == ur::present::CutscenePush::Full ||
         pr == ur::present::CutscenePush::TooFarAhead) {
         if (g_movie_gate.serve_on())
-            return false;  /* servindo: backpressure, retenta */
+            return false;  /* servindo: backpressure, retenta sem
+                            * observar (retry nao conta 2x) */
         /* rt70 shadow (ainda nao provado/latched/shadow-only): o
          * present nao consome o ring, entao segurar o frame aqui
-         * travava o decoder no 4o frame e o gate de 90 NUNCA
-         * fechava. Observa o gate, descarta contado e segue no
-         * ritmo do guest; quando provar, o ring volta a encher. */
+         * travava o decoder no 4o frame e o gate nunca fechava.
+         * Observa o gate, descarta contado e segue no ritmo do
+         * guest; quando provar, o ring volta a encher. */
         g_movie_last_serr = serr_total;
         g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
                                    (uint32_t)f.height, hash, serr_delta);
@@ -727,7 +744,8 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             "push_full=%llu push_ahead=%llu late_ms=%lld/%lld clock=%s "
             "drift_stale=%llu fallback=%llu reason=%s closes=%d "
             "feed=%d fed_kb=%llu pics=%llu rec_skip=%llu "
-            "shadow_drop=%llu serr_ev=%llu feed_dead=%llu why=%s",
+            "shadow_drop=%llu serr_ev=%llu serr_drop=%llu win=%u/%u "
+            "feed_dead=%llu why=%s",
             g_movie_gate.shadow_on() ? 1 : 0,
             g_movie_gate.serve_flag ? 1 : 0,
             g_movie_gate.auto_default ? 1 : 0,
@@ -756,6 +774,8 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             (unsigned long long)g_rec_skip_supply_off,
             (unsigned long long)g_movie_shadow_drop,
             (unsigned long long)g_movie_gate.serr_events,
+            (unsigned long long)g_movie_serr_drop,
+            g_movie_gate.window_clean, g_movie_gate.window_seen,
             (unsigned long long)g_movie_feed_dead_events,
             /* rt70 why: motivo nomeado de (nao) servir no census.
              * serving = pres tem que crescer; gate_streak = shadow

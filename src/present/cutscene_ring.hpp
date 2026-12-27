@@ -29,8 +29,23 @@ constexpr int64_t kCutsceneLeadWindowUs = 120000;
 // Frame mais de 2 duracoes atrasado dropa em vez de exibir fora de
 // sync (politica provada no prototipo de 24/12).
 constexpr int64_t kCutsceneLateDropFrames = 2;
-// Gate shadow->serve: frames integros consecutivos exigidos.
-constexpr uint32_t kCutsceneGateFrames = 90;
+// Gate shadow->serve (rt71): janela deslizante de frames observados.
+// O feed DMA online injeta lixo de emenda conhecido (<=128 B de
+// YUV/matriz antes do comando classificar, re-feed de BCLR): serr
+// e artefato da emenda, nao divergencia do decoder (offline o tap
+// e serr=0; supply serviu 27970 MB com serr=46). Log rt70 real:
+// serr_ev=31 em pics=101, segmentos de 62/78/23 pictures -- exigir
+// 90 limpos CONSECUTIVOS + latch em 8 eventos era inalcancavel por
+// construcao (why=serr, pres=0, ring 3/3 preso). Prova = janela de
+// 30 (~1 s) com >=20 limpos (log: ~69% limpos), dims/hash/indice
+// integros em TODOS; frame serr e dropado do ring (repeat do
+// anterior, PTS pelo indice preserva sync/legenda). Latch serr so
+// em tempestade: 10 seguidos ou janela com <=10 limpos (>66% serr
+// = decoder divergindo de verdade) -> fallback guest livre (L2).
+constexpr uint32_t kCutsceneGateFrames = 30;
+constexpr uint32_t kCutsceneGateCleanMin = 20;
+constexpr uint32_t kCutsceneSerrConsecLatch = 10;
+constexpr uint32_t kCutsceneSerrWindowCleanLatch = 10;
 
 // ------------------------------------------------------------------
 // CSC BT.601 limited, coeficientes EXATOS do CSC emulado
@@ -361,11 +376,12 @@ struct CutsceneRing {
 // ------------------------------------------------------------------
 // Gate shadow->serve + fallback. Serve exige TODOS: caminho ativo
 // (auto_default rt69 tudo-combinada, sem flag manual, ou serve_flag),
-// kCutsceneGateFrames frames integros consecutivos em shadow
-// (serr=0, dims estaveis, hash nao-degenerado, indice monotonico),
-// sem fallback latched. Qualquer falha em serve latcha fallback com
-// razao nomeada ate o proximo filme (bump de geracao rearma shadow,
-// nunca serve direto).
+// janela rt71 provada (acima: >=20/30 limpos, dims estaveis, hash
+// nao-degenerado, indice monotonico em todos os observados), sem
+// fallback latched. Falha dura (dims/hash/indice/kill/tempestade
+// serr) latcha fallback com razao nomeada ate o proximo filme
+// (bump de geracao rearma shadow, nunca serve direto); serr
+// isolado so dropa aquele frame do ring, serve segue no repeat.
 // ------------------------------------------------------------------
 enum class CutsceneFallback : uint8_t {
   None, KillSwitch, Serr, BadDims, HashDegenerate, IndexJump,
@@ -397,12 +413,13 @@ struct CutsceneGate {
   bool proven = false;
   CutsceneFallback latched = CutsceneFallback::None;
   uint64_t fallbacks = 0;
-  // rt70: serr isolado (feed fantasma conhecido do DMA online) NAO
-  // latcha o filme inteiro: zera streak/proven (guest apresenta,
-  // L2) e exige re-prova de 90 limpos. Latch so em serr repetido:
-  // 3 frames seguidos ou 8 eventos no filme = decoder divergindo.
+  // rt71: janela deslizante limpo/serr dos ultimos
+  // kCutsceneGateFrames observados (bitmask, bit0 = mais recente).
   uint64_t serr_events = 0;
   uint32_t serr_consec = 0;
+  uint32_t window_clean = 0;   // limpos na janela corrente
+  uint32_t window_seen = 0;    // observados na janela (<=30)
+  uint32_t window_bits = 0;    // 1=limpo por frame, bit0 recente
   uint32_t expect_w = 0, expect_h = 0;
   uint64_t expect_index = 0;
   bool have_expect = false;
@@ -420,6 +437,9 @@ struct CutsceneGate {
     latched = CutsceneFallback::None;
     serr_events = 0;
     serr_consec = 0;
+    window_clean = 0;
+    window_seen = 0;
+    window_bits = 0;
     have_expect = false;
     expect_w = expect_h = 0;
   }
@@ -432,41 +452,59 @@ struct CutsceneGate {
     clean_streak = 0;
   }
   // Observa um frame decodificado em shadow. serr_delta = erros de
-  // slice novos desde o frame anterior.
-  void observe_frame(uint64_t index, uint32_t w, uint32_t h,
+  // slice novos desde o frame anterior. Retorna true se o frame e
+  // limpo (pode ir p/ o ring); false = serr (dropa do ring, repeat
+  // do anterior cobre o PTS) ou falha dura latched. Integridade
+  // (dims/hash/indice) vale p/ TODO frame, serr ou nao: emenda nao
+  // explica dims trocadas nem indice pulado.
+  bool observe_frame(uint64_t index, uint32_t w, uint32_t h,
                      uint64_t hash, uint64_t serr_delta) {
-    if (kill) { latch(CutsceneFallback::KillSwitch); return; }
-    if (serr_delta > 0) {
-      ++serr_events;
-      ++serr_consec;
-      clean_streak = 0;
-      proven = false;  // pausa serve; guest apresenta ate re-provar
-      expect_w = w; expect_h = h; expect_index = index + 1;
-      have_expect = true;
-      if (serr_consec >= 3 || serr_events >= 8)
-        latch(CutsceneFallback::Serr);
-      return;
-    }
-    serr_consec = 0;
+    if (kill) { latch(CutsceneFallback::KillSwitch); return false; }
     if (!w || !h || w > kCutsceneMaxWidth || h > kCutsceneMaxHeight) {
       latch(CutsceneFallback::BadDims);
-      return;
+      return false;
     }
-    if (hash == 0) { latch(CutsceneFallback::HashDegenerate); return; }
+    if (hash == 0) { latch(CutsceneFallback::HashDegenerate); return false; }
     if (have_expect) {
       if (w != expect_w || h != expect_h) {
         latch(CutsceneFallback::BadDims);
-        return;
+        return false;
       }
       if (index != expect_index) {
         latch(CutsceneFallback::IndexJump);
-        return;
+        return false;
       }
     }
     expect_w = w; expect_h = h; expect_index = index + 1;
     have_expect = true;
-    if (latched != CutsceneFallback::None) return;  // so proximo filme
-    if (++clean_streak >= kCutsceneGateFrames) proven = true;
+    const bool clean = serr_delta == 0;
+    if (clean) {
+      serr_consec = 0;
+      ++clean_streak;
+    } else {
+      ++serr_events;
+      ++serr_consec;
+      clean_streak = 0;
+    }
+    // Janela deslizante: entra o frame, sai o de 30 atras.
+    if (window_seen == kCutsceneGateFrames &&
+        (window_bits & (1u << (kCutsceneGateFrames - 1))))
+      --window_clean;
+    window_bits = ((window_bits << 1) | (clean ? 1u : 0u)) &
+                  ((1u << kCutsceneGateFrames) - 1u);
+    if (window_seen < kCutsceneGateFrames) ++window_seen;
+    if (clean) ++window_clean;
+    if (latched != CutsceneFallback::None) return clean;
+    // Tempestade serr = divergencia real: fallback guest (L2).
+    if (serr_consec >= kCutsceneSerrConsecLatch ||
+        (window_seen == kCutsceneGateFrames &&
+         window_clean <= kCutsceneSerrWindowCleanLatch)) {
+      latch(CutsceneFallback::Serr);
+      return false;
+    }
+    proven = window_seen == kCutsceneGateFrames &&
+             window_clean >= kCutsceneGateCleanMin;
+    return clean;
   }
 };
 

@@ -67,7 +67,23 @@ struct Event {
   uint64_t seq = 0;
   uint64_t ms = 0;
   uint32_t kind = 0, a = 0, b = 0, c = 0, d = 0;
+  // rt71 frente B: repeticoes agregadas neste slot (k17 SIF
+  // notify do log rt70: 618596 eventos trans, trans48 so k17,
+  // transicao do quit expulsa). rep=1 = evento unico;
+  // ms_last = ultima repeticao agregada.
+  uint32_t rep = 1;
+  uint64_t ms_last = 0;
 };
+
+// rt71: kinds repetitivos que NAO sao a transicao: agregam
+// no ultimo slot do mesmo kind (DMA SIF-side/audio por canal/
+// comando) em vez de expulsar SIGNAL/handler/ABA do ring.
+// SIGNAL/FINISH/ack/handler/IMR/ABA nunca agregam.
+inline bool is_aggregated(uint32_t kind, uint32_t a) {
+  if (kind == kDmaStart) return is_sif_side_channel(a);
+  return kind == kSifNotify || kind == kRpc || kind == kVsint ||
+         kind == kWake || kind == kCdWake || kind == kAudioCmd;
+}
 
 // Dois aneis com seq global unico: a ordem entre quente e
 // transicao se reconstrói pelo seq. Evicted conta quantos
@@ -78,17 +94,58 @@ struct DualRing {
   Event trans[TransCap]{};
   uint64_t seq = 0;         // proximo seq global
   uint64_t hot_total = 0, trans_total = 0;
+  uint64_t aggregated_total = 0;  // rt71 repeticoes fundidas
+  // rt71 snapshot freeze: copia do ring de transicao no
+  // inicio do episodio de freeze; o diag imprime o snapshot
+  // (nao o ring vivo) p/ a transicao nao ser expulsa entre
+  // a deteccao (>=2 s) e o hang-diag (>=5 s, a cada 5 s).
+  Event frozen[TransCap]{};
+  size_t frozen_n = 0;
+  uint64_t frozen_ms = 0, frozen_seq = 0, frozen_trans_total = 0;
+  bool frozen_valid = false;
 
   void push(uint64_t ms, uint32_t kind, uint32_t a, uint32_t b,
             uint32_t c, uint32_t d) {
-    const Event e{seq++, ms, kind, a, b, c, d};
     if (is_transition(kind, a)) {
+      if (is_aggregated(kind, a) && trans_total != 0u) {
+        Event &last = trans[(trans_total - 1u) % TransCap];
+        const bool same_key =
+            (kind != kDmaStart && kind != kAudioCmd) ||
+            last.a == a;
+        if (last.kind == kind && same_key) {
+          ++last.rep;
+          last.ms_last = ms;
+          ++aggregated_total;
+          ++seq;  // gap no seq = repeticoes agregadas
+          return;
+        }
+      }
+      Event e{seq++, ms, kind, a, b, c, d};
+      e.ms_last = ms;
       trans[trans_total % TransCap] = e;
       ++trans_total;
     } else {
+      Event e{seq++, ms, kind, a, b, c, d};
+      e.ms_last = ms;
       hot[hot_total % HotCap] = e;
       ++hot_total;
     }
+  }
+  // Congela o ring de transicao (inicio do episodio).
+  void freeze_snapshot(uint64_t ms) {
+    frozen_n = snapshot_trans(frozen, TransCap);
+    frozen_ms = ms;
+    frozen_seq = seq;
+    frozen_trans_total = trans_total;
+    frozen_valid = true;
+  }
+  void clear_freeze() { frozen_valid = false; frozen_n = 0; }
+  size_t snapshot_frozen(Event *out, size_t n) const {
+    const size_t take = frozen_n < n ? frozen_n : n;
+    // Ultimos `take` do snapshot, ordem de chegada.
+    for (size_t i = 0; i < take; ++i)
+      out[i] = frozen[frozen_n - take + i];
+    return take;
   }
   uint64_t hot_evicted() const {
     return hot_total > HotCap ? hot_total - HotCap : 0u;
@@ -259,12 +316,19 @@ enum class Wait : uint32_t {
   kSifStaleProducer,      // produtor parado + SIF/RPC velhos
   kIopStarvedProducer,    // EE parou de alimentar ciclos IOP
                           // (audio mudo; save/RPC flush revive)
+  // rt71 log mesma sessao quit2: SIF notify vivo (k17 a
+  // ~345/s, sif_age<30ms), CD/IOP vivos, RPC congelado
+  // (sid0x80000903 fn1 mode0, rpc_age cresce), ABA=0,
+  // handler equilibrado, sigQueue=0: produtor guest parou
+  // acima do GS com SIF vivo -- nao e SIF/IOP morto.
+  kProducerStoppedSifAliveRpcStale,
 };
 inline Wait classify_wait(bool gif_frozen, uint32_t aba,
                           uint64_t sig_queue, bool handler_busy,
                           uint32_t csr_pending_unmasked,
                           uint64_t sif_age_ms,
-                          uint64_t iop_run_age_ms = 0) {
+                          uint64_t iop_run_age_ms = 0,
+                          uint64_t rpc_age_ms = 0) {
   if (!gif_frozen) return Wait::kNotFrozen;
   if (handler_busy) return Wait::kHandlerBusy;
   if (sig_queue != 0u) return Wait::kSignalQueued;
@@ -272,6 +336,8 @@ inline Wait classify_wait(bool gif_frozen, uint32_t aba,
   if (aba != 0u) return Wait::kAbaSetNoSubmit;
   if (iop_run_age_ms >= 5000u) return Wait::kIopStarvedProducer;
   if (sif_age_ms >= 5000u) return Wait::kSifStaleProducer;
+  if (sif_age_ms < 1000u && rpc_age_ms >= 5000u)
+    return Wait::kProducerStoppedSifAliveRpcStale;
   return Wait::kProducerStopped;
 }
 inline const char *wait_name(Wait w) {
@@ -288,6 +354,8 @@ inline const char *wait_name(Wait w) {
       return "flagB_clear_sif_stale_gif_frozen";
     case Wait::kIopStarvedProducer:
       return "flagB_clear_iop_starved_gif_frozen";
+    case Wait::kProducerStoppedSifAliveRpcStale:
+      return "flagB_clear_producer_stopped_sif_alive_rpc_stale_gif_frozen";
   }
   return "unknown";
 }

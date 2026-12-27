@@ -193,21 +193,19 @@ int main() {
     gate.shadow_flag = true;
     for (uint64_t i = 0; i < kCutsceneGateFrames - 1; ++i)
       gate.observe_frame(i, 640, 448, 0x1000 + i, 0);
-    CHECK(!gate.proven && !gate.serve_on());  // 89 nao basta
+    CHECK(!gate.proven && !gate.serve_on());  // 29 nao basta
     gate.observe_frame(kCutsceneGateFrames - 1, 640, 448, 0x2000, 0);
     CHECK(gate.proven);
     CHECK(!gate.serve_on());  // sem flag serve, nunca serve
     gate.serve_flag = true;
     CHECK(gate.serve_on());
-    // rt70 serr isolado (feed fantasma): pausa serve sem latchar;
-    // re-prova com 90 limpos. Latch so em serr repetido (abaixo).
-    gate.observe_frame(kCutsceneGateFrames, 640, 448, 0x2001, 1);
-    CHECK(!gate.serve_on() && !gate.proven);
+    // rt71 serr isolado (emenda do feed): frame dropado do ring,
+    // serve NAO pausa nem latcha (janela 29/30 limpos segue provada).
+    CHECK(!gate.observe_frame(kCutsceneGateFrames, 640, 448, 0x2001, 1));
+    CHECK(gate.serve_on() && gate.proven);
     CHECK(gate.latched == CutsceneFallback::None);
     CHECK(gate.serr_events == 1 && gate.clean_streak == 0);
-    for (uint64_t i = 1; i <= kCutsceneGateFrames; ++i)
-      gate.observe_frame(kCutsceneGateFrames + i, 640, 448, 0x2002 + i, 0);
-    CHECK(gate.proven && gate.serve_on());  // re-provado, serve volta
+    CHECK(gate.window_clean == kCutsceneGateFrames - 1);
     gate.new_movie();
     CHECK(gate.latched == CutsceneFallback::None && !gate.proven);
     CHECK(gate.serr_events == 0);
@@ -235,7 +233,7 @@ int main() {
     CHECK(g4.shadow_on() && !g4.serve_on());
     for (uint64_t i = 0; i < kCutsceneGateFrames - 1; ++i)
       g4.observe_frame(i, 640, 448, 0x3000 + i, 0);
-    CHECK(!g4.proven && !g4.serve_on());  // 89 nao basta no auto
+    CHECK(!g4.proven && !g4.serve_on());  // 29 nao basta no auto
     g4.observe_frame(kCutsceneGateFrames - 1, 640, 448, 0x4000, 0);
     CHECK(g4.proven && g4.serve_on());
     g4.kill = true;
@@ -268,20 +266,32 @@ int main() {
     CHECK(cutscene_feed_wanted(true, false, false, true));
     CHECK(!cutscene_feed_wanted(false, false, false, false));
     CHECK(!cutscene_feed_wanted(false, false, true, true));  // morto
-    // Serr 3 seguidos latcha; 8 eventos espalhados tambem.
+    // rt71: serr espalhado (padrao do log rt70) NAO latcha; so
+    // tempestade: 10 seguidos, ou janela <=10 limpos de 30.
     CutsceneGate gs; gs.auto_default = true;
-    gs.observe_frame(0, 640, 448, 9, 1);
-    gs.observe_frame(1, 640, 448, 9, 1);
+    for (uint64_t i = 0; i < kCutsceneSerrConsecLatch - 1; ++i)
+      gs.observe_frame(i, 640, 448, 9, 1);
     CHECK(gs.latched == CutsceneFallback::None);
-    gs.observe_frame(2, 640, 448, 9, 1);
+    gs.observe_frame(kCutsceneSerrConsecLatch - 1, 640, 448, 9, 1);
     CHECK(gs.latched == CutsceneFallback::Serr && !gs.serve_on());
     CutsceneGate ge; ge.auto_default = true;
     uint64_t idx = 0;
-    for (int ev = 0; ev < 8; ++ev) {
+    for (int ev = 0; ev < 31; ++ev) {  // 31 serr em 101 (log rt70)
       ge.observe_frame(idx++, 640, 448, 9, 1);
-      ge.observe_frame(idx++, 640, 448, 9, 0);  // limpo quebra consec
+      ge.observe_frame(idx++, 640, 448, 9, 0);
+      if (idx < 101) ge.observe_frame(idx++, 640, 448, 9, 0);
     }
-    CHECK(ge.latched == CutsceneFallback::Serr);
+    CHECK(ge.latched == CutsceneFallback::None);
+    CHECK(ge.proven && ge.serve_on());  // ~20/30 limpos: serve
+    CutsceneGate gw; gw.auto_default = true;
+    for (uint64_t i = 0; i < kCutsceneGateFrames; ++i)
+      gw.observe_frame(i, 640, 448, 9, (i % 3 == 2) ? 0 : 1);
+    CHECK(gw.latched == CutsceneFallback::Serr);  // 10/30 limpos
+    // Integridade vale tambem em frame serr: dims trocadas latcham.
+    CutsceneGate gd; gd.auto_default = true;
+    gd.observe_frame(0, 640, 448, 9, 1);
+    gd.observe_frame(1, 720, 480, 9, 1);
+    CHECK(gd.latched == CutsceneFallback::BadDims);
     // Shadow sem consumidor: ring enche (3), resto dropa contado
     // mas o gate observa todos e prova nos 90 (padrao do
     // movie_on_frame rt70). Antes: worker segurava o 4o frame e
@@ -304,6 +314,58 @@ int main() {
     std::printf("rt70 shadow_drop=%llu pushed=%llu\n",
                 (unsigned long long)shadow_drop,
                 (unsigned long long)ring.cnt.pushed);
+  }
+  // --- rt71 sim do log rt70: 101 pics, 31 serr (~1/3), segmentos
+  // curtos; gate janela prova, serve liga, pres cresce, serr
+  // dropado vira repeat (sync pelo PTS), sem latch why=serr. ---
+  {
+    CutsceneRing ring; CutsceneGate g; g.auto_default = true;
+    ring.set_frame_rate(30000.0 / 1001.0);
+    const int64_t dur = ring.frame_dur_us;
+    uint64_t serr_drop = 0, seq = 0;
+    int64_t media = 0;
+    uint64_t pres_at_serve = 0;
+    for (uint64_t i = 0; i < 101; ++i) {
+      const bool serr = (i % 3 == 0);  // 34/101: pior que o log
+      const bool clean = g.observe_frame(i, 640, 448, 0x7000 + i,
+                                         serr ? 1 : 0);
+      if (!clean) { ++serr_drop; }
+      else {
+        int slot = -1;
+        auto pr = ring.push(ring.gen, i, int64_t(i) * dur, 640, 448,
+                            0x7000 + i, media, &slot);
+        CHECK(pr == CutscenePush::Ok ||
+              pr == CutscenePush::Full ||
+              pr == CutscenePush::TooFarAhead);
+      }
+      if (g.serve_on() && !pres_at_serve)
+        pres_at_serve = ring.cnt.presented + 1;
+      // Consumidor 60 Hz: 2 polls por frame de filme.
+      for (int t = 0; t < 2; ++t) {
+        if (g.serve_on()) {
+          int slot = -1;
+          ring.poll(media, seq, &slot);
+          ring.fence_ack(seq);
+        }
+        ++seq;
+        media += dur / 2;
+      }
+    }
+    std::printf("rt71 sim serve=%d proven=%d pres=%llu rep=%llu "
+                "serr_drop=%llu serr_ev=%llu win=%u/%u why=%s\n",
+                g.serve_on() ? 1 : 0, g.proven ? 1 : 0,
+                (unsigned long long)ring.cnt.presented,
+                (unsigned long long)ring.cnt.repeats,
+                (unsigned long long)serr_drop,
+                (unsigned long long)g.serr_events, g.window_clean,
+                g.window_seen, cutscene_fallback_name(g.latched));
+    CHECK(g.serve_on() && g.latched == CutsceneFallback::None);
+    CHECK(ring.cnt.presented > 30);  // pres crescendo pos-gate
+    CHECK(serr_drop == g.serr_events && serr_drop > 0);
+    CHECK(ring.cnt.closes(ring.ready_occupancy()));
+    // Kill-switch segue vencendo tudo (fallback guest livre).
+    g.kill = true;
+    CHECK(!g.serve_on() && !g.shadow_on());
   }
   if (!urtest::fails()) std::printf("test_cutscene_ring OK\n");
   return TEST_RESULT();

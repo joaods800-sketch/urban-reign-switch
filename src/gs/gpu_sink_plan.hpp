@@ -33,6 +33,7 @@
 #include "gs/alpha.hpp"
 #include "gs/clut.hpp"
 #include "gs/gpu_draw.hpp"
+#include "gs/rt_authority.hpp"
 #include "gs/texture.hpp"
 
 namespace ur::gs {
@@ -4733,6 +4734,159 @@ inline constexpr bool gpu_rt68_pisca_window_ok(
   if (max_age != 180u) return false;
   if (held_shown != 0u && renew_complete == 0u) return false;
   return true;
+}
+
+
+// --- rt71 Frente A grafico (log rt70 urban__27__1_7u0o) ---
+// Diagnostico: exact_segs med2067/janela pesada (max50248),
+// copy_kb med52671 (max218893), submits med253, segs med2999,
+// matpartial cum10117 = barrier_partial8037 (kind Unknown3421
+// + XferDir0 4598 + ConstFill18) + fbmat2080; rt70haz
+// read cpuprim1442/materialize1997, writeonly xfer4598,
+// wexact xfer169756. Causa exact: CADA seg exact copiava a
+// bbox inteira do run (region) + 2 barrier_full, mesmo com
+// feedback ainda valido (seg anterior disjunto) e mesmo com
+// cobertura real (bboxes dos tris) muito menor que a bbox.
+// Planner puro: feedback valido = rects copiados e nao
+// escritos desde a copia. Seg exact so copia cover-valid;
+// qualquer draw que escreve cor invalida cover∩valid.
+// Pixel identico: fragmento exact le dst so dentro do cover
+// (bbox dos tris n scissor); texel valido nao mudou desde a
+// copia porque toda escrita intermediaria invalidou o cruzamento.
+// Teto de copias/seg: fragmentado demais volta p/ 1 copia da
+// uniao do cover (feedback e scratch, gap nao e lido).
+inline constexpr size_t kRt71ExactCopyCap = 8;
+inline constexpr size_t kRt71FeedbackValidCap = 256;
+struct GpuRt71FeedbackPlanner {
+  std::vector<GpuRect> valid;  // feedback == RT nestes rects
+  uint64_t copies = 0, copy_px = 0, skipped_segs = 0;
+  // Copies necessarias p/ o seg exact ler dst em `cover`.
+  // Marca cover como valido (a copia precede o draw no cmdbuf).
+  std::vector<GpuRect> copies_for(
+      const std::vector<GpuRect>& cover) {
+    std::vector<GpuRect> need;
+    for (const GpuRect& r : cover)
+      for (const GpuRect& d : gpu_rect_minus_list(r, valid))
+        need.push_back(d);
+    need = gpu_rects_coalesce(need);
+    if (need.empty()) {
+      ++skipped_segs;
+    } else if (need.size() > kRt71ExactCopyCap) {
+      const GpuRect u = gpu_rects_union(cover);
+      need.clear();
+      if (!u.empty()) need.push_back(u);
+    }
+    for (const GpuRect& r : need) {
+      ++copies;
+      copy_px += uint64_t(r.area());
+    }
+    for (const GpuRect& r : cover) gpu_rects_add(valid, r);
+    valid = gpu_rects_coalesce(valid);
+    if (valid.size() > kRt71FeedbackValidCap) valid.clear();
+    return need;
+  }
+  // Draw (exact ou nao) escreveu cor em `cover`: feedback
+  // nesses texels ficou velho.
+  void note_color_write(const std::vector<GpuRect>& cover) {
+    for (const GpuRect& r : cover) gpu_rects_subtract(valid, r);
+  }
+  void reset() { valid.clear(); }
+};
+// rt71 alias write-exact: xfer dir0/dir2 dst retangular que
+// cobre a PAGINA FISICA INTEIRA (na geometria do psm dele)
+// sobrescreve todos os bytes da pagina -- dirty do epoch sob
+// essa pagina esta morto, materializar antes e readback p/
+// valor que a escrita apaga no mesmo instante. So psm de
+// palavra cheia: CT24/Z24 (byte alfa/top preservado) e
+// T8H/T4H* (meia palavra) NUNCA entram. Retorna paginas
+// fisicas (&511) totalmente cobertas pelo rect.
+inline bool gpu_rt71_psm_full_word(uint32_t psm) {
+  return psm == 0x00u ||  // CT32
+         psm == 0x02u || psm == 0x0Au ||  // CT16/CT16S
+         psm == 0x13u || psm == 0x14u ||  // T8/T4
+         psm == 0x30u ||  // Z32
+         psm == 0x32u || psm == 0x3Au;  // Z16/Z16S
+}
+inline std::vector<uint32_t> gpu_rt71_write_full_pages(
+    const GpuWriteRect& wr) {
+  std::vector<uint32_t> out;
+  if (wr.rect.empty() || !gpu_rt71_psm_full_word(wr.psm))
+    return out;
+  uint32_t page_w = 64, page_h = 32;
+  uint32_t stride = std::max(1u, wr.fbw);
+  if (wr.psm == 0x13u) { page_w = 128; page_h = 64; stride = std::max(1u, wr.fbw >> 1); }
+  else if (wr.psm == 0x14u) { page_w = 128; page_h = 128; stride = std::max(1u, wr.fbw >> 1); }
+  else if (wr.psm == 0x02u || wr.psm == 0x0Au ||
+           wr.psm == 0x32u || wr.psm == 0x3Au) page_h = 64;
+  const GpuRect& r = wr.rect;
+  if (r.x0 < 0 || r.y0 < 0) return out;
+  const uint32_t c0 = (uint32_t(r.x0) + page_w - 1) / page_w;
+  const uint32_t c1 = uint32_t(r.x1) / page_w;  // exclusivo
+  const uint32_t r0 = (uint32_t(r.y0) + page_h - 1) / page_h;
+  const uint32_t r1 = uint32_t(r.y1) / page_h;
+  for (uint32_t row = r0; row < r1; ++row)
+    for (uint32_t col = c0; col < c1; ++col)
+      out.push_back((wr.base + row * stride + col) & 511u);
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+// Celula do plano do epoch (cor ou depth) p/ uma pagina
+// fisica: rect 64xph na posicao canonica, ou vazio se a
+// pagina nao pertence ao ciclo do plano (base..base+fbw*rows
+// com wrap &511 -- pagina fora do ciclo nao tem celula e o
+// dirty dela nao existe neste epoch).
+inline GpuRect gpu_rt71_epoch_page_cell(uint32_t page,
+                                       uint32_t base,
+                                       uint32_t fbw,
+                                       uint32_t psm) {
+  const uint32_t w = std::max(1u, fbw);
+  const uint32_t rel = (page - base) & 511u;
+  const uint32_t col = rel % w, row = rel / w;
+  const int32_t ph = gpu_page_h(psm);
+  // Ciclo canonico: linhas ate fechar 512 paginas; celula
+  // alem do RT (1024x512) nao e dirty possivel.
+  const GpuRect cell{int32_t(col * 64), int32_t(row) * ph,
+                     int32_t(col * 64 + 64),
+                     int32_t(row) * ph + ph};
+  if (cell.x1 > kGpuRtMaxW || cell.y1 > kGpuRtMaxH)
+    return GpuRect{};
+  return cell;
+}
+// rt71 feedback snapshot fino: crop amostrado disjunto de
+// TODOS os subrects de escrita (nao so da bbox uniao) no
+// mesmo plano = snapshot exato, mesmo com paginas cruzando.
+// Mesma prova do gpu_feedback_snapshot_disjoint, sem o falso
+// positivo da bbox com gap.
+inline bool gpu_rt71_snapshot_disjoint_subrects(
+    uint32_t tex_tbp0, uint32_t tex_tbw, uint32_t tex_psm,
+    int crop_x, int crop_y, int crop_w, int crop_h,
+    uint32_t fbp, uint32_t fbw, uint32_t frame_psm,
+    const std::vector<GpuRect>& write_subrects) {
+  if (tex_tbp0 != fbp * 32u || tex_tbw != fbw) return false;
+  if (!gpu_direct_psm_compat(tex_psm, frame_psm) &&
+      tex_psm != frame_psm)
+    return false;
+  if (crop_w <= 0 || crop_h <= 0) return false;
+  const GpuRect crop{crop_x, crop_y, crop_x + crop_w,
+                     crop_y + crop_h};
+  for (const GpuRect& r : write_subrects)
+    if (gpu_rects_overlap(crop, r)) return false;
+  return true;
+}
+// Gate rt71 janela combate (herda rt70 + exact coalescido):
+// matpartial=0, writeonly=0, hud/live=0, seed+rb<5% base e
+// copies exact <= segs exact (coalescing nunca copia mais
+// que o caminho rt70 de 1 copia/seg) com copy_px reportado.
+inline constexpr bool gpu_rt71_window_ok(
+    uint64_t seed_kb, uint64_t rb_kb, uint64_t baseline_kb,
+    uint64_t matpartial, uint64_t writeonly_mat,
+    uint64_t hud_refresh, uint64_t live_partial,
+    uint64_t exact_segs, uint64_t exact_copies) {
+  return rt70_window_ok(seed_kb, rb_kb, baseline_kb,
+                        matpartial, writeonly_mat, hud_refresh,
+                        live_partial) &&
+         exact_copies <= exact_segs;
 }
 
 }  // namespace ur::gs

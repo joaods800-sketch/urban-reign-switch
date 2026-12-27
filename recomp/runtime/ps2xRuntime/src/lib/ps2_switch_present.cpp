@@ -119,7 +119,7 @@ namespace ps2_switch_present
                 g_presentedFpsLogUs = nowUs;
                 char buf[224];
                 std::snprintf(buf, sizeof(buf),
-                              "GS-RT70 id=rt70-tudo-combinada presented_fps=%u "
+                              "GS-RT71 id=rt71-tudo-combinada presented_fps=%u "
                               "unique_fps=%u presented_total=%llu "
                               "unique_total=%llu repeat_total=%llu window_ms=500",
                               g_presentedFpsMeter.fps,
@@ -1015,7 +1015,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT70 id=rt70-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT71 id=rt71-tudo-combinada barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);

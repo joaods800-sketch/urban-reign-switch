@@ -4402,6 +4402,106 @@ int main() {
     CHECK(gpu_rt44_hud_refresh_full({},640*448).px==0);
   }
   test_rt29_pure();
+  // --- rt71 Frente A (log rt70) ---
+  { // Planner exact: disjunto nao recopia, overlap recopia
+    // so o cruzamento, escrita intermediaria invalida.
+    GpuRt71FeedbackPlanner pl;
+    auto c1=pl.copies_for({{0,0,64,32}});
+    CHECK(c1.size()==1 && gpu_rects_area(c1)==64*32);
+    pl.note_color_write({{0,0,64,32}});  // o proprio draw
+    auto c2=pl.copies_for({{128,0,192,32}});  // disjunto
+    CHECK(c2.size()==1 && gpu_rects_area(c2)==64*32);
+    pl.note_color_write({{128,0,192,32}});
+    // Seg exact sem escrita intermediaria no cover: skip.
+    GpuRt71FeedbackPlanner pl2;
+    pl2.copies_for({{0,0,128,64}});
+    auto c3=pl2.copies_for({{32,0,96,64}});
+    CHECK(c3.empty() && pl2.skipped_segs==1);
+    // Escrita parcial invalida so o cruzamento.
+    pl2.note_color_write({{32,0,64,64}});
+    auto c4=pl2.copies_for({{0,0,128,64}});
+    CHECK(gpu_rects_area(c4)==32*64);
+    // Modelo sequencial aleatorio: feedback apos planner ==
+    // RT em todo texel do cover no instante do draw exact.
+    uint32_t rng=0x71u;
+    auto rnd=[&]{ rng=rng*1664525u+1013904223u; return rng>>16; };
+    const int W=128,H=64;
+    std::vector<int> rt(W*H,0), fb(W*H,-1);
+    GpuRt71FeedbackPlanner pl3;
+    int gen=0;
+    for(int step=0;step<400;++step){
+      const int x=rnd()%96,y=rnd()%48,w=1+rnd()%32,h=1+rnd()%16;
+      const GpuRect r{x,y,x+w,y+h};
+      const bool exact=rnd()&1;
+      if(exact){
+        for(const GpuRect& c:pl3.copies_for({r}))
+          for(int yy=c.y0;yy<c.y1;++yy)
+            for(int xx=c.x0;xx<c.x1;++xx) fb[yy*W+xx]=rt[yy*W+xx];
+        for(int yy=r.y0;yy<r.y1;++yy)
+          for(int xx=r.x0;xx<r.x1;++xx)
+            CHECK(fb[yy*W+xx]==rt[yy*W+xx]);
+      }
+      ++gen;
+      for(int yy=r.y0;yy<r.y1;++yy)
+        for(int xx=r.x0;xx<r.x1;++xx) rt[yy*W+xx]=gen;
+      pl3.note_color_write({r});
+    }
+    CHECK(pl3.copies>0);
+    std::printf("rt71 planner copies=%llu px=%llu skip=%llu\n",
+      (unsigned long long)pl3.copies,
+      (unsigned long long)pl3.copy_px,
+      (unsigned long long)pl3.skipped_segs);
+  }
+  { // Alias pagina cheia: so palavra cheia, so pagina inteira.
+    auto full=gpu_rt71_write_full_pages(
+        GpuWriteRect{10,10,0x00,{0,0,128,64}});
+    CHECK(full.size()==4);  // 2 col x 2 row CT32 64x32
+    CHECK(gpu_rt71_write_full_pages(
+        GpuWriteRect{10,10,0x01,{0,0,128,64}}).empty());  // CT24
+    CHECK(gpu_rt71_write_full_pages(
+        GpuWriteRect{10,10,0x31,{0,0,128,64}}).empty());  // Z24
+    CHECK(gpu_rt71_write_full_pages(
+        GpuWriteRect{10,10,0x00,{8,0,120,64}}).empty());
+    CHECK(gpu_rt71_write_full_pages(
+        GpuWriteRect{10,10,0x00,{0,0,120,64}}).size()==2);
+    CHECK(gpu_rt71_write_full_pages(
+        GpuWriteRect{10,10,0x13,{0,0,128,64}}).size()==1);  // T8
+    // Celula do epoch: pagina base+rel -> rect canonico.
+    auto cell=gpu_rt71_epoch_page_cell(10+12,10,10,0x00);
+    CHECK(cell.x0==128 && cell.y0==32 && cell.x1==192 &&
+          cell.y1==64);
+    // Subtract da celula mata dirty sob a pagina, resto fica.
+    std::vector<GpuRect> dirty{{0,0,640,64}};
+    const int64_t sub=gpu_rt68_subtract_dirty_rect(dirty,cell);
+    CHECK(sub==64*32);
+    CHECK(gpu_rects_area(dirty)==640*64-64*32);
+  }
+  { // Snapshot fino: crop no gap da bbox aceita, cruzando nao.
+    std::vector<GpuRect> subs{{0,0,64,64},{256,0,320,64}};
+    CHECK(gpu_rt71_snapshot_disjoint_subrects(
+        320,10,0x00,128,0,64,64,10,10,0x00,subs));
+    CHECK(!gpu_rt71_snapshot_disjoint_subrects(
+        320,10,0x00,32,0,64,64,10,10,0x00,subs));
+    CHECK(!gpu_rt71_snapshot_disjoint_subrects(
+        0,10,0x00,128,0,64,64,10,10,0x00,subs));  // base outra
+  }
+  { // mask0 nao valida cor (bloco rt70): depth segue.
+    GpuResidentState st;
+    st.key_valid=true;
+    const GpuRect r{0,0,64,32};
+    st.note_draw_rects(&r,1,true,true,false);
+    CHECK(st.color_valid_rects.empty() && st.dirty_rects.empty());
+    CHECK(!st.depth_valid_rects.empty());
+    CHECK(!st.dirty_z_rects.empty());
+    st.note_draw_rects(&r,1,false,false,true);
+    CHECK(!st.color_valid_rects.empty());
+  }
+  // Gate rt71: herda rt70 + copies<=segs.
+  CHECK(gpu_rt71_window_ok(100,100,100000,0,0,0,0,10,3));
+  CHECK(!gpu_rt71_window_ok(100,100,100000,1,0,0,0,10,3));
+  CHECK(!gpu_rt71_window_ok(100,100,100000,0,1,0,0,10,3));
+  CHECK(!gpu_rt71_window_ok(100,100,100000,0,0,0,0,10,11));
+  CHECK(!gpu_rt71_window_ok(100,100,0,0,0,0,0,10,3));
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

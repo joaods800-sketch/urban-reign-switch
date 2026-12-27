@@ -4873,31 +4873,51 @@ void ps2xRt70TracePush(uint32_t kind, uint32_t a, uint32_t b,
 {
     rt70Push(kind, a, b, c, d);
 }
+// rt71 frente B: snapshot freeze do ring de transicao no
+// inicio do episodio (runtime, GIF parado >=2 s). Com a
+// agregacao k17/k16 o ring ja nao inunda; o snapshot fixa
+// a transicao p/ o hang-diag de 5 s nao ler ring vivo.
+void ps2xRt71FreezeRing()
+{
+    std::lock_guard<std::mutex> lock(g_rt70Mutex);
+    g_rt70Ring.freeze_snapshot(rt68NowMs());
+}
+void ps2xRt71ClearFreezeRing()
+{
+    std::lock_guard<std::mutex> lock(g_rt70Mutex);
+    g_rt70Ring.clear_freeze();
+}
 void ps2xRt70Diag(char *out, size_t outSize)
 {
     ur::gs::rt70::Event ev[48];
     ur::gs::rt70::ChainLatch chains[10];
     uint64_t transTotal = 0, transEvicted = 0, hotTotal = 0,
-             hotEvicted = 0;
+             hotEvicted = 0, aggregated = 0;
     size_t n = 0;
+    int frozen = 0;
     {
         std::lock_guard<std::mutex> lock(g_rt70Mutex);
-        n = g_rt70Ring.snapshot_trans(ev, 48);
+        // rt71: snapshot freeze tem prioridade sobre ring vivo.
+        frozen = g_rt70Ring.frozen_valid ? 1 : 0;
+        n = frozen ? g_rt70Ring.snapshot_frozen(ev, 48)
+                   : g_rt70Ring.snapshot_trans(ev, 48);
         transTotal = g_rt70Ring.trans_total;
         transEvicted = g_rt70Ring.trans_evicted();
         hotTotal = g_rt70Ring.hot_total;
         hotEvicted = g_rt70Ring.hot_evicted();
+        aggregated = g_rt70Ring.aggregated_total;
         for (int i = 0; i < 10; ++i) chains[i] = g_rt70Chains.slots[i];
     }
     const uint64_t nowMs = rt68NowMs();
     int used = std::snprintf(
         out, outSize,
         "rt70prod(trans=%llu trans_evicted=%llu hot=%llu "
-        "hot_evicted=%llu chains[",
+        "hot_evicted=%llu rt71ring(frozen=%d aggregated=%llu) chains[",
         static_cast<unsigned long long>(transTotal),
         static_cast<unsigned long long>(transEvicted),
         static_cast<unsigned long long>(hotTotal),
-        static_cast<unsigned long long>(hotEvicted));
+        static_cast<unsigned long long>(hotEvicted), frozen,
+        static_cast<unsigned long long>(aggregated));
     for (int i = 0; i < 10 && used > 0 &&
          static_cast<size_t>(used) < outSize - 160u; ++i)
     {
@@ -4924,11 +4944,11 @@ void ps2xRt70Diag(char *out, size_t outSize)
         const auto &e = ev[i];
         used += std::snprintf(
             out + used, outSize - static_cast<size_t>(used),
-            "%llu@-%llums:k%u/a0x%x/b0x%x/c0x%x/d0x%x ",
+            "%llu@-%llums:k%u/a0x%x/b0x%x/c0x%x/d0x%x/rep%u ",
             static_cast<unsigned long long>(e.seq),
             static_cast<unsigned long long>(
                 nowMs >= e.ms ? nowMs - e.ms : 0u),
-            e.kind, e.a, e.b, e.c, e.d);
+            e.kind, e.a, e.b, e.c, e.d, e.rep);
     }
     if (used > 0 && static_cast<size_t>(used) < outSize - 4u)
         std::snprintf(out + used, outSize - static_cast<size_t>(used),
