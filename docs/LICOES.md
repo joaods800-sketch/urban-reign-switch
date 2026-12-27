@@ -3196,3 +3196,22 @@ exact2016 amplo197 exact_needed307 golden D1195719,
 strings rt65=5 rt64=0. NRO entrega-jogo/urban-gpu-rt65.nro
 sha256 bb7088c395ffc1f534cf4fd6de9562a32bda820dc1371b3e3db7e7951f991960
 90959928 B. NAO entregue, correcao NAO declarada, pai/GPT.
+
+## rt66 (26/12/2026, tudo combinada; NAO entregue)
+Joao rt65 log t0zs gate OK pacing med23/max111, contador
+presented 45-47 menu mas tela combate 10-15: presented
+contava held repetido. rt66 id=rt66-tudo-combinada:
+overlay FPS UNICO (snapshot normal completo conteudo
+mudado direct / scanout fresco software, commit apos
+sucesso; held/recaptura/preto/live/cache nunca), log
+presented+unique+repeat; quit linha 5s IMR/SIGLBLID/IO/
+same_pc + latches ultimo SIGNAL/FINISH, ack CSR e GIF
+(so leitura, sem ABA/fabricar); pisca/HUD/missao2/decoder
+shadow como rt65. Gate check_rt66 rejeita t0zs real passa
+sintetico, host OK unique truth table exact2016 amplo197
+golden D1195719, 8TUs -Wformat archive74 relink
+libdeko3d elf2nro --nacp strings rt66=5 rt65=0 (link
+exigiu overload compat card legado newFrame=false).
+NRO entrega-jogo/urban-gpu-rt66.nro sha256
+c55974ccfbda05a186f542e6fb374dd85097c6a5e21d62c852f9db1a8321b47e
+90964024 B. NAO entregue, correcao NAO declarada, pai/GPT.

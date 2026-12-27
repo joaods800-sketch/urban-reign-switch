@@ -21,7 +21,10 @@ namespace ps2_switch_present
     void shutdown();
     // Blits an RGBA frame (bytes R,G,B,A) to the screen, aspect-fit. No-op if
     // the frame is empty or the framebuffer is not ready.
-    void present(const uint8_t *rgba, uint32_t width, uint32_t height);
+    void present(const uint8_t *rgba, uint32_t width, uint32_t height, bool newFrame);
+    // rt66: ponte latch software (frontend grava, runtime consome 1x).
+    void noteLatchedNewFrame(bool newFrame);
+    bool consumeLatchedNewFrame();
     // v6: blits a solid magenta frame and logs "test frame presented" (via
     // urban::log, category GS).
     // Proves the blit path end to end before any real GS frame exists; the
@@ -55,7 +58,7 @@ namespace ps2_switch_present
     // (cumulative microseconds). False when no threaded GS backend is live
     // or the inner backend has no band pool.
     bool gsBandStats(uint64_t &coordWaitUs, uint64_t &bandIdleUs);
-    // rt65: overlay "<fps> FPS" verde canto superior esquerdo,
+    // rt66: overlay "<fps> FPS" verde canto superior esquerdo,
     // L3+R3 liga/desliga. FPS medido na camada de present:
     // presents bem-sucedidos/s (direct + software, janela
     // 500 ms), nunca vsync guest. Setters legados ficam p/
@@ -216,6 +219,11 @@ namespace ps2_switch_present
     // (o chamador cai no caminho software). Chamado na thread do GS
     // worker (dentro do Present do backend); o submit é serializado
     // com o do card pela mesma queueSubmitMutex.
+    bool presentImageView(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
+                          uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight,
+                          bool newFrame);
+    // Compat card legado (TU fora do repo rastreado): sem
+    // identidade de quadro novo, nunca conta unique.
     bool presentImageView(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
                           uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight);
     bool gpuPresentReady();

@@ -39,8 +39,8 @@ namespace ps2_stubs
         uint32_t g_cdCallbackAddr=0, g_cdCallbackRa=0, g_cdCallbackGp=0;
         uint64_t g_cdCallbackRegs=0, g_cdCallbackCalls=0;
         uint64_t g_cdStatusCalls=0, g_cdSyncCalls=0; uint32_t g_cdSyncRa=0;
-        uint64_t g_rt65CdStatusPause=0, g_rt65CdStatusRead=0;  // rt65 quit
-        uint64_t g_rt65CdWake=0;  // rt65 quit/title stream wake
+        uint64_t g_rt66CdStatusPause=0, g_rt66CdStatusRead=0;  // rt66 quit
+        uint64_t g_rt66CdWake=0;  // rt66 quit/title stream wake
 
         // Missao 2 (23/12): correcoes atras de flag, padrao OFF =
         // comportamento atual identico. Arquivo criado ANTES de abrir o
@@ -76,7 +76,7 @@ namespace ps2_stubs
         // separada p/ atribuir o efeito a um elo de cada vez.
         bool cdStatusPauseOn()
         {
-            // rt65 quit/missao2: leitura e sincrona, drive nunca
+            // rt66 quit/missao2: leitura e sincrona, drive nunca
             // esta lendo ao retornar; status Read(6) p/ sempre
             // prendia quem espera sair de Read (cd subia 164->176
             // com gif/dma congelados no log rt57). Padrao Pause
@@ -453,7 +453,7 @@ namespace ps2_stubs
         {
             g_cdReqRing[g_cdReqRingPos++ & 15u] = {cdReqId, selected.lbn, selected.sectors, selected.buf, getRegU32(ctx, 31), ok ? 1 : 0};
             ++g_cdReqTotal; if (!ok) ++g_cdReqFail;
-            if (!ok || cdReqId <= 128u || (cdReqId & 15u) == 0u)  // rt65: cd pos-freeze visivel (era 512, invisivel no hang)
+            if (!ok || cdReqId <= 128u || (cdReqId & 15u) == 0u)  // rt66: cd pos-freeze visivel (era 512, invisivel no hang)
             {
                 char line[256];
                 std::snprintf(line, sizeof(line),
@@ -889,7 +889,7 @@ namespace ps2_stubs
         // "lendo" ao retornar; quem espera sair de Read gira p/ sempre.
         // IOP retorna 0x0A=SCECdStatPause. Correcao atras de flag.
         const int32_t status = !g_cdInitialized ? 0 : (cdStatusPauseOn() ? 0x0A : 6);
-        if (status == 0x0A) ++g_rt65CdStatusPause; else if (status == 6) ++g_rt65CdStatusRead;
+        if (status == 0x0A) ++g_rt66CdStatusPause; else if (status == 6) ++g_rt66CdStatusRead;
         if (++g_cdStatusCalls == 1u || (g_cdStatusCalls & 4095u) == 0u)
         {
             char line[192];
@@ -1242,7 +1242,7 @@ void ps2xCdHangDiag(char *out, size_t outSize)
 {
     using namespace ps2_stubs;
     int used = std::snprintf(out, outSize,
-                             "cdReq(total=%llu fail=%llu cb=0x%x cbRa=0x%x cbRegs=%llu cbCalls=%llu cbOn=%d stCalls=%llu stPause=%d syncCalls=%llu syncRa=0x%x rt65cd(status_pause=%llu status_read=%llu cdwake=%llu) last16:",
+                             "cdReq(total=%llu fail=%llu cb=0x%x cbRa=0x%x cbRegs=%llu cbCalls=%llu cbOn=%d stCalls=%llu stPause=%d syncCalls=%llu syncRa=0x%x rt66cd(status_pause=%llu status_read=%llu cdwake=%llu) last16:",
                              static_cast<unsigned long long>(g_cdReqTotal),
                              static_cast<unsigned long long>(g_cdReqFail),
                              g_cdCallbackAddr, g_cdCallbackRa,
@@ -1253,9 +1253,9 @@ void ps2xCdHangDiag(char *out, size_t outSize)
                              cdStatusPauseOn() ? 1 : 0,
                              static_cast<unsigned long long>(g_cdSyncCalls),
                              g_cdSyncRa,
-                             static_cast<unsigned long long>(g_rt65CdStatusPause),
-                             static_cast<unsigned long long>(g_rt65CdStatusRead),
-                             static_cast<unsigned long long>(g_rt65CdWake));
+                             static_cast<unsigned long long>(g_rt66CdStatusPause),
+                             static_cast<unsigned long long>(g_rt66CdStatusRead),
+                             static_cast<unsigned long long>(g_rt66CdWake));
     for (uint32_t i = 0; i < 16u && used > 0 && static_cast<size_t>(used) < outSize - 64; ++i)
     {
         const CdReqRing &r = g_cdReqRing[(g_cdReqRingPos + i) & 15u];
@@ -1267,7 +1267,7 @@ void ps2xCdHangDiag(char *out, size_t outSize)
         std::snprintf(out + used, outSize - static_cast<size_t>(used), ")");
 }
 
-// rt65 quit/title culpado 7 (log l8ad: titulo alcancado, gif
+// rt66 quit/title culpado 7 (log l8ad: titulo alcancado, gif
 // congelado 65s, wake/vsint sem efeito, CD avancando,
 // cri 2e2c alternando): stream CD pausado na transicao
 // quit->titulo prendia o CRI esperando setores que nunca
@@ -1278,7 +1278,7 @@ uint64_t ps2xCdQuitWake()
     using namespace ps2_stubs;
     if (g_cdStreamTiming.initialized && g_cdStreamTiming.paused) {
         g_cdStreamTiming.paused = false;
-        ++g_rt65CdWake;
+        ++g_rt66CdWake;
         return 1u;
     }
     return 0u;

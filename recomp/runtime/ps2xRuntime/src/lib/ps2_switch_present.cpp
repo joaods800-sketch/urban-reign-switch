@@ -87,31 +87,37 @@ namespace ps2_switch_present
             return g_overlayVisible.load(std::memory_order_relaxed);
         }
         std::atomic<uint32_t> g_newFrameRate10{0u}; // v18.0: quadros novos/s
-        // rt65: FPS apresentado (direct+software ok), janela
+        // rt66: FPS apresentado (direct+software ok), janela
         // 500 ms. Meter tocado sob g_presentMutex nos dois
         // caminhos de sucesso; atomico so p/ desenho/upload.
         ur::gs::GpuPresentedFpsMeter g_presentedFpsMeter;
-        std::atomic<uint32_t> g_presentedFps{0u};
+        std::atomic<uint32_t> g_presentedFps{0u};  // rt66 unico
+        std::atomic<bool> g_latchedNewFrame{false};
         uint64_t g_presentedFpsLogUs = 0;
-        void notePresentedFrame()
+        void notePresentedFrame(bool newFrame)
         {
             const uint64_t nowUs = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
-            if (!g_presentedFpsMeter.note_present(nowUs))
+            if (!g_presentedFpsMeter.note_present(nowUs, newFrame))
                 return;
-            g_presentedFps.store(g_presentedFpsMeter.fps,
+            g_presentedFps.store(g_presentedFpsMeter.unique_fps,
                                  std::memory_order_relaxed);
             if (g_presentedFpsLogUs == 0u ||
                 nowUs - g_presentedFpsLogUs >= 1000000u)
             {
                 g_presentedFpsLogUs = nowUs;
-                char buf[160];
+                char buf[224];
                 std::snprintf(buf, sizeof(buf),
-                              "GS-RT65 id=rt65-tudo-combinada presented_fps=%u "
-                              "presented_total=%llu window_ms=500",
+                              "GS-RT66 id=rt66-tudo-combinada presented_fps=%u "
+                              "unique_fps=%u presented_total=%llu "
+                              "unique_total=%llu repeat_total=%llu window_ms=500",
                               g_presentedFpsMeter.fps,
-                              (unsigned long long)g_presentedFpsMeter.total);
+                              g_presentedFpsMeter.unique_fps,
+                              (unsigned long long)g_presentedFpsMeter.total,
+                              (unsigned long long)g_presentedFpsMeter.unique_total,
+                              (unsigned long long)(g_presentedFpsMeter.total -
+                                                   g_presentedFpsMeter.unique_total));
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, buf);
             }
@@ -306,7 +312,7 @@ namespace ps2_switch_present
             return 14;
         }
 
-        // rt65: desenha "<fps> FPS" verde a 3x em (2,2), com
+        // rt66: desenha "<fps> FPS" verde a 3x em (2,2), com
         // sombra. FPS = presents bem-sucedidos/s medidos nesta
         // camada (direct + software), nao vsync guest.
         // BUG corrigido: o guard antigo exigia height>=40, mas a textura
@@ -985,7 +991,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT65 id=rt65-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT66 id=rt66-tudo-combinada barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1449,7 +1455,7 @@ namespace ps2_switch_present
             }
             const auto ringT0 = std::chrono::steady_clock::now();
             std::memcpy(stageCpu, rgba, static_cast<size_t>(width) * height * 4u);
-            if (!g_dekoPresentRing) g_overlayRate = 0xFFFFFFFFu; // rt65: ring nao sobrescreve tex overlay; sem ring invalida
+            if (!g_dekoPresentRing) g_overlayRate = 0xFFFFFFFFu; // rt66: ring nao sobrescreve tex overlay; sem ring invalida
 
             g_cmdSlot = g_dekoPresentRing ? ringStep.slot : (g_cmdSlot + 1u) % kCmdSlots;
             dkCmdBufClear(g_cmdbuf);
@@ -1533,7 +1539,7 @@ namespace ps2_switch_present
         bool uploadOverlayIfNeeded()
         {
             // Chave combinada V+N: re-upload quando qualquer um muda.
-            const uint32_t rate10 = ur::gs::gpu_rt65_overlay_key(
+            const uint32_t rate10 = ur::gs::gpu_rt66_overlay_key(
                 g_presentedFps.load(std::memory_order_relaxed));
             if (rate10 == g_overlayRate)
                 return true;
@@ -1570,9 +1576,19 @@ namespace ps2_switch_present
     void noteQueueDead(const char *where) { markQueueDead(where); }
     bool queueDead() { return g_queueDead.load(); }
     uint32_t presentStage() { return g_presentStage.load(std::memory_order_relaxed); }
+    void noteLatchedNewFrame(bool newFrame)
+    {
+        if (newFrame)
+            g_latchedNewFrame.store(true, std::memory_order_release);
+    }
+    bool consumeLatchedNewFrame()
+    {
+        return g_latchedNewFrame.exchange(false, std::memory_order_acq_rel);
+    }
 
     bool presentImageViewInner(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
-                               uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight)
+                               uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight,
+                               bool newFrame)
     {
         // Serializa com o present staging da main (mesmo cmdbuf).
         std::lock_guard<std::mutex> presentLock(g_presentMutex);
@@ -1584,7 +1600,7 @@ namespace ps2_switch_present
         // que por sua vez cai no framebuffer). Antes não havia espera
         // nenhuma aqui e o overlay dava WaitIdle sem saída.
         {
-            (void)ur::gs::gpu_rt65_overlay_key(
+            (void)ur::gs::gpu_rt66_overlay_key(
                 g_presentedFps.load(std::memory_order_relaxed));
             const bool fenceDone = waitPresentFence(
                 "direct present fence timeout rt24", false,
@@ -1656,7 +1672,7 @@ namespace ps2_switch_present
             DkImageView texView;
             dkImageViewDefaults(&texView, &g_texImage);
             const DkImageRect ovSrc{0u, 0u, 0u, kOverlayW, kOverlayH, 1u};
-            // rt65: overlay direct na mesma posicao/escala do CPU
+            // rt66: overlay direct na mesma posicao/escala do CPU
             // (origem 2,2 no frame fonte, escalado p/ dst): sem salto
             // do contador ao alternar held direct <-> fallback CPU.
             const uint32_t ovW = srcWidth ? kOverlayW * dstWidth / srcWidth : kOverlayW;
@@ -1696,7 +1712,7 @@ namespace ps2_switch_present
             dkQueuePresentImage(g_queue, g_swapchain, slot);
         }
         ++g_artifactStats.directPresents;
-        notePresentedFrame(); // rt65 FPS apresentado direct
+        notePresentedFrame(newFrame); // rt66 unico direct
         latency_hist::inputPresentTracker().notePresentNow(); // v20 frente D
         if (!g_firstDirectLogged)
         {
@@ -1736,12 +1752,13 @@ namespace ps2_switch_present
     }
 
     bool presentImageView(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
-                          uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight)
+                          uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight,
+                          bool newFrame)
     {
         try
         {
             return presentImageViewInner(srcView, srcX, srcY, srcWidth, srcHeight,
-                                         displayWidth, displayHeight);
+                                         displayWidth, displayHeight, newFrame);
         }
         catch (const std::exception &e)
         {
@@ -1753,6 +1770,13 @@ namespace ps2_switch_present
             logPresentException("presentImageView rt26", "unknown exception");
             return false;
         }
+    }
+
+    bool presentImageView(const DkImageView &srcView, uint32_t srcX, uint32_t srcY, uint32_t srcWidth,
+                          uint32_t srcHeight, uint32_t displayWidth, uint32_t displayHeight)
+    {
+        return presentImageView(srcView, srcX, srcY, srcWidth, srcHeight,
+                                displayWidth, displayHeight, false);
     }
 
     // Fase 2 D3c (§8.90): acessores do DkDevice/DkQueue para o card.
@@ -1839,7 +1863,7 @@ namespace ps2_switch_present
         shutdownFramebuffer();
     }
 
-    void present(const uint8_t *rgba, uint32_t width, uint32_t height)
+    void present(const uint8_t *rgba, uint32_t width, uint32_t height, bool newFrame)
     {
       try
       {
@@ -1887,7 +1911,7 @@ namespace ps2_switch_present
         if (!ok)
             return;
         ++g_artifactStats.softwarePresents;
-        notePresentedFrame(); // rt65 FPS apresentado software
+        notePresentedFrame(newFrame); // rt66 unico software
         latency_hist::inputPresentTracker().notePresentNow(); // v20 frente D
         // v2: first blit means boot got past the EE/GS start and produced a frame.
         if (!g_firstFrameLogged)

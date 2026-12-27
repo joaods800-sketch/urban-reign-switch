@@ -37,7 +37,7 @@ layout(std140, binding = 0) uniform Params {
   ivec4 uSprOrg;  // x0, y0, exact, 0
 };
 layout(binding = 0) uniform sampler2D uSampler;
-layout(binding = 1) uniform sampler2D uDst;  // rt65 feedback RT
+layout(binding = 1) uniform sampler2D uDst;  // rt66 feedback RT
 
 layout(location = 0) out vec4 out0;
 
@@ -119,7 +119,7 @@ void main() {
     uint f = uint(round(clamp(inZuvf.w, 0.0, 1.0) * 255.0));
     src.rgb = (src.rgb * f + fc.rgb * (255u - f)) / 255u;
   }
-  // rt65 blend exato feedback: uSprOrg.w pack (bit16 enable,
+  // rt66 blend exato feedback: uSprOrg.w pack (bit16 enable,
   // A/B/C/D/FIX/PABE/COLCLAMP); dst = copia GPU da regiao do
   // RT residente; equacao inteira == gs_alpha_blend_eq,
   // blend fixed-function desligado neste seg.
