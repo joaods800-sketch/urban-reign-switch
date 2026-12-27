@@ -117,3 +117,48 @@ declarados; baseline seed+rb rt68 mesma cena/clock
 ainda precisa vir do log do João p/ gate A fechar.
 Snapshot público limpo (sem ISO/NRO/assets) na
 branch `rt69-tudo-combinada` do repo público.
+
+## Atualização classifier — host 24/24, NRO novo (27/12/2026)
+
+Correção honesta do registro acima (que valia p/ o
+merge `b9d7dca`, ctest 20/24 + 4 O0 e NRO
+`5dfaaddd`): os 8 CHECKs do `test_gpu_classifier`
+foram resolvidos em `fe5e2d5` — 6 eram teste
+defasado do exact feedback rt64 (C=DstAlpha `0x54`
+tri/tex/sprite, premul, beta=1+C/128 elegíveis
+T2/T3 amplo dual rt63 ou feedback exato
+modelo==`gs_alpha_blend_eq` sink_plan; expectativas
+atualizadas, unsafe segue recusando) e 2 eram bug
+real rt64 (ABE+PABE/COLCLAMP=0: supported CPU pula
+U_ABE, sprite desvia antes do supported,
+identidade/amplo nem roteia exact; recusa
+`kRejBlendEq` restaurada no classifier, prova
+stream `rt69_pabe_colclamp_skip` flags ON
+modelo==OFF, VRAM idêntica, desvio 0,
+unsupported 4). Host ASan/UBSan `-j1`
+(`build/host-asan-j1`): **ctest 24/24, exit 0**,
+`golden_crc` = **D1195719**. Manifest 48
+`sha256sum -c` OK.
+
+Produção sincronizada (`sync_recomp.sh` +
+`--check` OK, classifier cmp OK; devkitPro
+restaurado via symlink do backup local). Rebuild
+só `build/switch`, só a TU afetada pelo header
+(`.d`: `gs_threaded_backend.cpp` -O3,
+`-Wformat -Werror=format` rc=0), archive fresco
+74 objetos/74 membros, relink libdeko3d não-debug,
+elf2nro rc=0. NRO anterior `5dfaaddd` substituído.
+
+- Artefato novo: `entrega-jogo/urban-gpu-rt69.nro`
+  (árvore principal urban-reign-novo)
+- sha256 `0f7400ca8ff603fe24d5a6605a0cee587a5c4de5b80078a132d5f7ef95252e9b`
+- tamanho 90992696 B
+- strings: `rt69-tudo-combinada`=5,
+  `rt68-tudo-combinada`=0, `rt69-autoridade`=0,
+  `MOVIE-DIRECT`=4, `rt69prod`=1, `rt69auth`=2
+
+**NÃO entregue ao João. Correção de pisca/quadro
+novo/quit/missão 2/cutscene NÃO declarada** — sem
+tela/log/gravação mesma sessão, mesmo clock/cena,
+nada se declara. Revisão GPT humano do pai segue
+pendente antes de qualquer entrega.

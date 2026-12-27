@@ -271,33 +271,24 @@ inline GpuDecision gpu_classify(const GpuPrimState& s) {
       // == fetch CPU). rej_texfmt restante = psm desconhecido.
     }
   }
-  // Blend real entra (T3 tri, T2 sprite) quando a equacao tem
-  // forma dual-source exata a +-1 LSB (gpu_blend_state:
-  // C!=DstAlpha, beta!=1+C/128). Log qhgu rej_blendeq=333279;
-  // log 4hrq sprite alpha=0x44 (Src-Dst)*As/128+Dst = dual ok.
+  // Blend real valido entra (T3 tri, T2 sprite): amplo dual
+  // provado a +-1 LSB (rt63) ou feedback exato da equacao
+  // inteira no shader (rt64: 0x44 As>128, premul, C=DstAlpha,
+  // beta=1+C/128; modelo == gs_alpha_blend_eq em
+  // test_gpu_sink_plan). So equacao invalida recusa aqui.
   if (abe && !d.blend_identity) {
-    const uint32_t ba = uint32_t(s.alpha_reg & 3u);
-    const uint32_t bb = uint32_t((s.alpha_reg >> 2) & 3u);
-    const uint32_t bc = uint32_t((s.alpha_reg >> 4) & 3u);
-    const uint32_t bd = uint32_t((s.alpha_reg >> 6) & 3u);
-    // C=DstAlpha com FRAME CT24: dst da CPU e 0x80 constante
-    // (VramPsmSink get CT24 forca alfa 0x80) = FIX 128 exato.
-    // rt12c: premul fora de [0,1] c/ dst de sinal oposto =
-    // clamp UNORM de out0 quebraria o pixel (fora do dominio
-    // dual C>128 da sonda): recusa contada, replay CPU.
-    const uint64_t eff_reg =
-        (bc == 1u && s.frame_psm == kGpuPsmCt24)
-            ? ((s.alpha_reg & ~0x30ull & ~(0xFFull << 32)) |
-               (2ull << 4) | (128ull << 32))
-            : s.alpha_reg;
-    // rt68: feedback exato cobre toda equacao valida
-    // (0x44 As>128, premul, C=DstAlpha, beta=1+C/128,
-    // PABE, COLCLAMP=0); so invalida recusa.
-    (void)ba; (void)bb; (void)bd; (void)eff_reg;
     const bool exact_ok = (is_tri || is_sprite) &&
                           alpha_valid(s.alpha_reg);
     if (!exact_ok) r |= kRejBlendEq;
   }
+  // PABE/COLCLAMP=0 com ABE: supported() da CPU PULA a prim
+  // (U_ABE), nao desenha a equacao -- GPU desenhar divergia
+  // do core (sprite desvia antes do supported()). Identidade
+  // e amplo dual nem roteiam p/ o feedback exato no sink.
+  // Recusa contada = prim fica no caminho CPU que pula.
+  // rt64 removeu esta recusa junto do dual_ok; restaurada
+  // na rt69 (teste gpu_classifier, 2 CHECKs eram bug real).
+  if (abe && (s.pabe || !s.colclamp)) r |= kRejBlendEq;
   if (atest && afail != 0) r |= kRejAtestFail;  // dual-pass rt8
   // FBMSK byte-mask (cada byte 00/FF): color write mask do
   // Tegra por canal, exato. Mascara parcial de bits segue fora.

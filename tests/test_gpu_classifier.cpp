@@ -8,8 +8,10 @@
 // fora/merge na VRAM unica), (c) sink recusando 1o submit (replay
 // CPU), (d) flags ON sem sink, (e) so T2 ON. VRAM palavra a
 // palavra identica; fallback/flag_off/no_sink sempre contados;
-// strict golden nunca desvia. HUD (sprite indexado/blend real)
-// fica software nos dois lados.
+// strict golden nunca desvia. Blend real valido desvia desde
+// rt64 (amplo dual rt63 ou feedback exato da equacao inteira);
+// equacao invalida e ABE+PABE/COLCLAMP=0 (CPU pula a prim)
+// seguem recusando contado.
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -64,8 +66,23 @@ static void test_classifier() {
     GpuPrimState s = base; s.prim |= 1u << 6; s.alpha_reg = 0x44;
     CHECK(gpu_classify(s).tier == 3 && gpu_classify(s).eligible);
   }
-  flip([](GpuPrimState& s) { s.prim |= 1u << 6; s.alpha_reg = 0x54; },
-       kRejBlendEq);  // C=DstAlpha sem forma dual
+  {  // rt64 feedback exato: C=DstAlpha (0x54) e beta=1+C/128
+     // (A=Dst,B=Zero,D=Dst) sem forma dual, mas elegiveis T3
+     // (modelo exato == gs_alpha_blend_eq, test_gpu_sink_plan).
+    GpuPrimState s = base; s.prim |= 1u << 6; s.alpha_reg = 0x54;
+    GpuDecision dd = gpu_classify(s);
+    CHECK(dd.tier == 3 && dd.eligible &&
+          (dd.reject & kRejBlendEq) == 0);
+    s.alpha_reg = 1u | (2u << 2) | (1u << 6);
+    dd = gpu_classify(s);
+    CHECK(dd.tier == 3 && dd.eligible &&
+          (dd.reject & kRejBlendEq) == 0);
+  }
+  // Equacao invalida (A=3 ou C=3) segue recusando: CPU pula.
+  flip([](GpuPrimState& s) { s.prim |= 1u << 6; s.alpha_reg = 0x03; },
+       kRejBlendEq);
+  flip([](GpuPrimState& s) { s.prim |= 1u << 6; s.alpha_reg = 0x74; },
+       kRejBlendEq);
   {  // rt12: T4/T8 tbw impar/<2 elegivel (prova footprint/
     // decode em test_gpu_sink_plan rt12_pure); psm desconhecido
     // segue recusando texfmt.
@@ -136,11 +153,25 @@ static void test_classifier() {
     s = base; s.test_reg |= 1 | (6ull << 1) | (40ull << 4);
     d = gpu_classify(s);
     CHECK(d.tier == 3 && d.atest_keep);
-    // PABE/COLCLAMP=0 com ABE: CPU pula a prim, GPU nao desenha.
+    // PABE/COLCLAMP=0 com ABE: supported() da CPU pula a prim
+    // (U_ABE); GPU nao pode desenhar o que a CPU pulou -- vale
+    // p/ identidade (acima, alpha 0xa) e blend real (0x44).
+    // rt64 tinha removido a recusa: bug real, restaurada rt69.
     s = base; s.prim |= 1u << 6; s.pabe = true;
-    CHECK(gpu_classify(s).reject & kRejBlendEq);
+    CHECK(!gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq));
     s.pabe = false; s.colclamp = false;
-    CHECK(gpu_classify(s).reject & kRejBlendEq);
+    CHECK(!gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq));
+    s = base; s.prim |= 1u << 6; s.alpha_reg = 0x44; s.pabe = true;
+    CHECK(!gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq));
+    s.pabe = false; s.colclamp = false;
+    CHECK(!gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq));
+    // Sem ABE, PABE/COLCLAMP nao afetam a prim (CPU desenha).
+    s = base; s.pabe = true; s.colclamp = false;
+    CHECK(gpu_classify(s).eligible);
   }
   // T3 texturizado (familia do combate) e suas recusas.
   {
@@ -153,7 +184,13 @@ static void test_classifier() {
       GpuDecision dd = gpu_classify(s);
       CHECK(!dd.eligible && (dd.reject & bit) != 0);
     };
-    tflip([](GpuPrimState& s) { s.alpha_reg = 0x54; }, kRejBlendEq);
+    { GpuPrimState s = t; s.alpha_reg = 0x54;  // C=Ad: exact rt64
+      GpuDecision dd = gpu_classify(s);
+      CHECK(dd.tier == 3 && dd.eligible &&
+            (dd.reject & kRejBlendEq) == 0); }
+    tflip([](GpuPrimState& s) { s.alpha_reg = 0x03; }, kRejBlendEq);
+    tflip([](GpuPrimState& s) { s.pabe = true; }, kRejBlendEq);
+    tflip([](GpuPrimState& s) { s.colclamp = false; }, kRejBlendEq);
     // CT32/T8H/T4HH decodificam igual ao fetch CPU: T3 (rt5).
     { GpuPrimState s = t; s.tex_tfx = 2;  // HIGHLIGHT: shader==CPU
       CHECK(gpu_classify(s).eligible); }
@@ -182,8 +219,18 @@ static void test_classifier() {
     CHECK(gpu_classify(s).tier == 2);
     s.alpha_reg = 0x44;  // blend real dual-source: elegivel
     CHECK(gpu_classify(s).tier == 2 && gpu_classify(s).eligible);
-    s.alpha_reg = 0x54;  // C=DstAlpha: fora
-    CHECK(gpu_classify(s).reject & kRejBlendEq);
+    s.alpha_reg = 0x54;  // C=DstAlpha: feedback exato rt64, T2
+    CHECK(gpu_classify(s).tier == 2 && gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq) == 0);
+    s.alpha_reg = 0x03;  // invalida: recusa (CPU pula)
+    CHECK(!gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq));
+    s.alpha_reg = 0x44; s.pabe = true;  // CPU pula: recusa
+    CHECK(!gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq));
+    s.pabe = false; s.colclamp = false;
+    CHECK(!gpu_classify(s).eligible &&
+          (gpu_classify(s).reject & kRejBlendEq));
     s = base; s.prim = 6 | (1u << 4); s.tex_valid = true;
     s.tex_psm = kGpuPsmCt32;
     d = gpu_classify(s);
@@ -282,11 +329,12 @@ static void test_classifier() {
       CHECK(gpu_classify(ot).state_key == gpu_classify(id).state_key);
       CHECK(gpu_classify(ot).state_key != gpu_classify(du).state_key);
       CHECK(gpu_classify(ot).eligible);
-      // Premul nocivo (Src-Dst)*As+Src: inelegivel contado.
+      // Premul nocivo p/ dual (Src-Dst)*As+Src: elegivel via
+      // feedback exato rt64; survey segue contando o premul.
       GpuPrimState pm = t;
       pm.alpha_reg = (0u) | (1u << 2) | (0u << 4) | (0u << 6);
       GpuDecision dp = gpu_classify(pm);
-      CHECK(!dp.eligible && (dp.reject & kRejBlendEq));
+      CHECK(dp.eligible && (dp.reject & kRejBlendEq) == 0);
       GpuSurvey sv2;
       sv2.note(pm, dp);
       sv2.note(du, gpu_classify(du));
@@ -294,8 +342,8 @@ static void test_classifier() {
       CHECK(sv2.premul_alpha_reg == pm.alpha_reg);
       CHECK(sv2.blend_class_px[1] == 2 * du.bbox_px);  // pm+du dual
     }
-    s = t; s.alpha_reg = 0x54;  // C=DstAlpha: sem forma dual
-    CHECK(!gpu_classify(s).eligible);
+    s = t; s.alpha_reg = 0x54;  // C=DstAlpha: exact rt64
+    CHECK(gpu_classify(s).eligible);
     s = t; s.tex_psm = kGpuPsmCt32;
     CHECK(gpu_classify(s).eligible);
     s = t; s.tex_psm = kGpuPsmT8H;
@@ -1083,6 +1131,57 @@ static void test_rt16_classify_counter() {
   std::printf("rt16_classify_counter OK\n");
 }
 
+// rt69: ABE+PABE / ABE+COLCLAMP=0 a CPU pula a prim
+// (supported U_ABE). Sprite desvia ANTES do supported(), entao
+// classifier elegivel desenhava na GPU o que a CPU pulava
+// (bug rt64). Prova: stream so com essas prims, flags ON +
+// modelo == flags OFF palavra a palavra, desvio zero.
+static void test_pabe_colclamp_skip() {
+  GifWriter w;
+  gif_setup_frame(w, 0, 10, 640, 448, OFX, OFY);
+  ad_regs(w, {{R_ZBUF_1, 140ull | (1ull << 24)},
+              {R_TEST_1, (1ull << 16) | (2ull << 17)},
+              {R_ALPHA_1, 0x44ull},
+              {R_CLAMP_1, 0ull},
+              {R_TEX0_1, tex0_reg(350 * 32, 2, 0x00, 7, 6, true, 0,
+                                  340 * 32, 0)}});
+  auto prims = [&] {
+    sprite_uv(w, 6u | 16u | 64u,
+              sv_(20, 20, 810000, Rgba8{200, 90, 40, 90}),
+              sv_(148, 84, 810000, Rgba8{200, 90, 40, 90}),
+              0, 0, 128 * 16, 64 * 16);
+    Vertex vs[3] = {rv(100, 100, 900000), rv(300, 120, 900000),
+                    rv(120, 300, 900000)};
+    tri(w, 3u | 8u | (1u << 6), vs);
+  };
+  ad_regs(w, {{R_PABE, 1ull}});
+  prims();
+  ad_regs(w, {{R_PABE, 0ull}, {R_COLCLAMP, 0ull}});
+  prims();
+  ad_regs(w, {{R_COLCLAMP, 1ull}});
+
+  Vram va; seed_vram(va);
+  uint64_t skipped_off = 0;
+  { GsCore g(va); g.set_strict_golden_compat(false);
+    g.feed(w.q.data(), w.qwords());
+    skipped_off = g.stats().unsupported_prims; }
+  CHECK(skipped_off == 4);  // 2 sprites + 2 tris pulados
+  Vram vb; seed_vram(vb);
+  { GsCore g(vb); g.set_strict_golden_compat(false);
+    GpuModelSink model(vb);
+    g.set_gpu_draw_sink(&model);
+    g.set_gpu_sprite_enabled(true);
+    g.set_gpu_texblend_tri_enabled(true);
+    g.feed(w.q.data(), w.qwords());
+    g.flush_gpu_batch(GpuFlushReason::Materialize);
+    CHECK(g.stats().gpu_diverted_tris == 0);
+    CHECK(g.stats().unsupported_prims == skipped_off);
+    CHECK(model.submits == 0); }
+  CHECK(same_vram(va, vb));
+  std::printf("rt69_pabe_colclamp_skip: CPU pula, GPU nao "
+              "desenha, VRAM identica OK\n");
+}
+
 int main() {
   test_classifier();
   test_segment_stream();
@@ -1091,5 +1190,6 @@ int main() {
   test_tier_equivalence();
   test_rt14_dual_clut();
   test_rt16_classify_counter();
+  test_pabe_colclamp_skip();
   return TEST_RESULT();
 }
