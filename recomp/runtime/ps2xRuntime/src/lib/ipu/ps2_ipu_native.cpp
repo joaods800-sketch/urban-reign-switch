@@ -198,6 +198,20 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
         ++g_movie_frame_index;
         return true;
     }
+    /* rt72: shadow nao empurra (cutscene_should_push): ring sem
+     * consumidor guardava os 3 primeiros frames e o 1o present
+     * pos-gate era frame velho fora de sync; copiar planos em
+     * shadow tambem custava CPU contra unique. Observa o gate,
+     * descarta contado, proximo limpo pos-prova e o 1o servido
+     * fresco. Latched/shadow-only idem: sem backpressure. */
+    if (!ur::present::cutscene_should_push(g_movie_gate)) {
+        g_movie_last_serr = serr_total;
+        g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
+                                   (uint32_t)f.height, hash, serr_delta);
+        ++g_movie_shadow_drop;
+        ++g_movie_frame_index;
+        return true;
+    }
     int slot = -1;
     auto pr = g_movie_ring.push(g_movie_ring.gen, g_movie_frame_index, pts,
                                 (uint32_t)f.width, (uint32_t)f.height, hash,
@@ -207,11 +221,8 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
         if (g_movie_gate.serve_on())
             return false;  /* servindo: backpressure, retenta sem
                             * observar (retry nao conta 2x) */
-        /* rt70 shadow (ainda nao provado/latched/shadow-only): o
-         * present nao consome o ring, entao segurar o frame aqui
-         * travava o decoder no 4o frame e o gate nunca fechava.
-         * Observa o gate, descarta contado e segue no ritmo do
-         * guest; quando provar, o ring volta a encher. */
+        /* rt72: latch entre o check e o push (corrida rara):
+         * descarta contado, nunca segura o worker. */
         g_movie_last_serr = serr_total;
         g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
                                    (uint32_t)f.height, hash, serr_delta);
@@ -745,7 +756,7 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             "drift_stale=%llu fallback=%llu reason=%s closes=%d "
             "feed=%d fed_kb=%llu pics=%llu rec_skip=%llu "
             "shadow_drop=%llu serr_ev=%llu serr_drop=%llu win=%u/%u "
-            "feed_dead=%llu why=%s",
+            "feed_dead=%llu why=%s idx=%llu rt72c=1",
             g_movie_gate.shadow_on() ? 1 : 0,
             g_movie_gate.serve_flag ? 1 : 0,
             g_movie_gate.auto_default ? 1 : 0,
@@ -781,13 +792,13 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
              * serving = pres tem que crescer; gate_streak = shadow
              * alimentado provando; no_feed = stream nao chegou ao
              * worker (bug rt69); no_frames = fed mas sem picture. */
-            g_movie_gate.kill ? "killswitch"
-            : g_movie_gate.latched != ur::present::CutsceneFallback::None
-                ? ur::present::cutscene_fallback_name(g_movie_gate.latched)
-            : g_movie_gate.serve_on() ? "serving"
-            : !g_movie_anchored && g_worker_bytes == 0 ? "no_feed"
-            : !g_movie_anchored ? "no_frames"
-                                : "gate_streak");
+            /* rt72 why: todo nao-serve nomeado (kill/latch/
+             * shadow_only/no_feed/no_frames/gate_window/
+             * gate_low_clean), serving so servindo. */
+            ur::present::cutscene_why_name(g_movie_gate,
+                                           g_movie_anchored,
+                                           g_worker_bytes),
+            (unsigned long long)g_movie_frame_index);
         if (w4 > 0) w += w4;
     }
     if (g_mm.kind && w > 0 && (size_t)w < n) {

@@ -123,6 +123,7 @@ struct Deko3dSinkStats {
   uint64_t rt71_exact_copies = 0, rt71_exact_skip = 0;
   uint64_t rt71_alias_page_sub = 0, rt71_alias_page_px = 0;
   uint64_t rt71_snap_subrect = 0;
+  uint64_t rt72_foot_exact_saved = 0;  // feedback aceito pelo footprint exato
   uint64_t rt68_amplo_segs = 0;  // rt68 amplo dual sem copia
   uint64_t rt68_exact_alloc_ok = 0;
   // rt68 A-D + pisca: write-only sem readback, clip leitura

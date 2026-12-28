@@ -37,6 +37,14 @@ struct AudioOutPool {
   uint64_t dropped_overflow = 0;  // frames descartados sem vaga
   uint64_t play_calls = 0;        // buffers entregues a saida
   uint64_t released = 0;          // buffers liberados pela saida
+  // rt72: play/released nao provam som (log rt71 play101
+  // released100 submitted413696 sem dizer se era silencio).
+  // peak/nonzero/silent nomeiam a amostra aceita; audivel
+  // continua so o ouvido do Joao.
+  uint64_t nonzero_frames = 0;  // frames aceitos com amostra != 0
+  uint64_t silent_frames = 0;   // frames aceitos L==R==0
+  uint32_t peak_abs = 0;        // maior |amostra| aceita
+  uint64_t discarded = 0;       // buffers descartados (append falhou)
 
   void reset() {
     for (size_t i = 0; i < Buffers; ++i) {
@@ -44,6 +52,9 @@ struct AudioOutPool {
       fill_frames[i] = 0;
     }
     filling = -1;
+    submitted_frames = dropped_overflow = play_calls = released = 0;
+    nonzero_frames = silent_frames = discarded = 0;
+    peak_abs = 0;
   }
 
   int free_index() const {
@@ -55,6 +66,7 @@ struct AudioOutPool {
   // Aceita ate `frames` frames stereo; retorna aceitos.
   // Buffer cheio vira kReady (take_ready entrega a saida).
   size_t write(const int16_t *src, size_t frames) {
+    if (!src) { dropped_overflow += frames; return 0; }
     size_t done = 0;
     while (done < frames) {
       if (filling < 0) {
@@ -74,6 +86,15 @@ struct AudioOutPool {
         state[filling] = State::kReady;
         filling = -1;
       }
+    }
+    for (size_t i = 0; i < done; ++i) {
+      const int32_t l = src[i * kChannels], r = src[i * kChannels + 1];
+      if (l == 0 && r == 0) { ++silent_frames; continue; }
+      ++nonzero_frames;
+      const uint32_t al = static_cast<uint32_t>(l < 0 ? -l : l);
+      const uint32_t ar = static_cast<uint32_t>(r < 0 ? -r : r);
+      if (al > peak_abs) peak_abs = al;
+      if (ar > peak_abs) peak_abs = ar;
     }
     submitted_frames += done;
     dropped_overflow += frames - done;
@@ -110,6 +131,17 @@ struct AudioOutPool {
     state[idx] = State::kFree;
     fill_frames[idx] = 0;
     ++released;
+    return true;
+  }
+
+  // rt72: append falhou -- buffer volta sem contar released
+  // (released e so liberacao real da saida; rt71 contava).
+  bool discard(int idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= Buffers) return false;
+    if (state[idx] != State::kPlaying) return false;
+    state[idx] = State::kFree;
+    fill_frames[idx] = 0;
+    ++discarded;
     return true;
   }
 

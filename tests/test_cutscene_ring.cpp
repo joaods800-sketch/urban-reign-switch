@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #include "check.hpp"
 #include "present/cutscene_ring.hpp"
@@ -113,17 +114,33 @@ int main() {
     CHECK(ring.cnt.drop_due_old == 2);
     CHECK(ring.cnt.closes(ring.ready_occupancy()));
   }
-  // --- Overload: frame >2 duracoes atrasado dropa, repete anterior ---
+  // --- rt72 overload: mais novo atrasado APRESENTA (nao congela);
+  // atrasado com mais novo Ready dropa (sync de burst) ---
   {
     CutsceneRing ring;
     const int64_t dur = dur2997();
     int slot = -1;
     ring.push(ring.gen, 0, 0, 640, 448, 1, 0);
     CHECK(ring.poll(0, 0, &slot) == CutscenePoll::PresentNew);
-    // Frame 1 so chega aos 200ms (5 duracoes atrasado): drop_late.
+    ring.fence_ack(0);
+    // Frame 1 so chega aos 200ms (5 duracoes atrasado) e e o mais
+    // novo: apresenta. Regra antiga dropava e congelava em repeat
+    // p/ sempre no ritmo real (~5,3 pics/s do log rt70).
     ring.push(ring.gen, 1, dur, 640, 448, 2, 200000);
-    CHECK(ring.poll(200000, 1, &slot) == CutscenePoll::Repeat);
+    CHECK(ring.poll(200000, 1, &slot) == CutscenePoll::PresentNew);
+    CHECK(ring.slots[slot].index == 1);
+    CHECK(ring.cnt.drop_late == 0);
+    ring.fence_ack(1);
+    // Burst: frame 2 due velho + frame 3 futuro Ready: best=2
+    // atrasado com mais novo Ready -> drop_late + repeat; frame 3
+    // apresenta no PTS dele (legenda/sync sem deriva de burst).
+    ring.push(ring.gen, 2, 2 * dur, 640, 448, 3, 200000);
+    ring.push(ring.gen, 3, 200000 + dur, 640, 448, 4, 200000);
+    CHECK(ring.poll(200000, 2, &slot) == CutscenePoll::Repeat);
     CHECK(ring.cnt.drop_late == 1);
+    CHECK(ring.poll(200000 + dur, 3, &slot) ==
+          CutscenePoll::PresentNew);
+    CHECK(ring.slots[slot].index == 3);
     CHECK(ring.cnt.closes(ring.ready_occupancy()));
   }
   // --- Quarentena fence: slot em voo nunca e reusado ---
@@ -366,6 +383,103 @@ int main() {
     // Kill-switch segue vencendo tudo (fallback guest livre).
     g.kill = true;
     CHECK(!g.serve_on() && !g.shadow_on());
+  }
+  // --- rt72 sim ritmo REAL log rt70: pics ~5,3/s (62 em 11,6 s),
+  // serr 1/3, poll 60 Hz, shadow sem push. Regra antiga: pres=1
+  // congelado em repeat (drop_late em tudo). Nova: pres acompanha
+  // a chegada, serr vira repeat, drop_late=0, 1o servido fresco
+  // (indice >=30, nunca o frame velho do shadow), closes=1. ---
+  {
+    CutsceneRing ring; CutsceneGate g; g.auto_default = true;
+    ring.set_frame_rate(30000.0 / 1001.0);
+    const int64_t dur = ring.frame_dur_us;
+    uint64_t serr_drop = 0, shadow_drop = 0, seq = 0;
+    int64_t first_served_index = -1;
+    // Chegada a cada 190 ms; poll a cada 16,7 ms ate 101 pics.
+    int64_t next_arrival = 0;
+    uint64_t i = 0;
+    for (int64_t t = 0; i < 101; t += 16667) {
+      if (t >= next_arrival) {
+        const bool serr = (i % 3 == 0);
+        if (serr) {
+          g.observe_frame(i, 640, 448, 0x7000 + i, 1);
+          ++serr_drop;
+        } else if (!cutscene_should_push(g)) {
+          g.observe_frame(i, 640, 448, 0x7000 + i, 0);
+          ++shadow_drop;
+          CHECK(ring.occupancy() == 0);  // shadow nao guarda velho
+        } else {
+          int slot = -1;
+          auto pr = ring.push(ring.gen, i, int64_t(i) * dur, 640,
+                              448, 0x7000 + i, t, &slot);
+          CHECK(pr == CutscenePush::Ok);
+          g.observe_frame(i, 640, 448, 0x7000 + i, 0);
+        }
+        ++i;
+        next_arrival += 190000;
+      }
+      if (g.serve_on()) {
+        int slot = -1;
+        auto pol = ring.poll(t, seq, &slot);
+        if (pol == CutscenePoll::PresentNew &&
+            first_served_index < 0)
+          first_served_index = int64_t(ring.slots[slot].index);
+        ring.fence_ack(seq);
+      }
+      ++seq;
+    }
+    std::printf("rt72 ritmo-real serve=%d pres=%llu rep=%llu "
+                "drop_late=%llu serr_drop=%llu shadow_drop=%llu "
+                "first_idx=%lld last_idx=%llu late_ms=%lld why=%s\n",
+                g.serve_on() ? 1 : 0,
+                (unsigned long long)ring.cnt.presented,
+                (unsigned long long)ring.cnt.repeats,
+                (unsigned long long)ring.cnt.drop_late,
+                (unsigned long long)serr_drop,
+                (unsigned long long)shadow_drop,
+                (long long)first_served_index,
+                (unsigned long long)ring.last_presented_index,
+                (long long)(ring.cnt.max_late_us / 1000),
+                cutscene_why_name(g, true, 1));
+    CHECK(g.serve_on());
+    CHECK(ring.cnt.presented > 40);  // nao congelou em pres=1
+    CHECK(ring.cnt.drop_late == 0);
+    CHECK(ring.cnt.repeats > ring.cnt.presented);  // gaps+serr
+    CHECK(first_served_index >= 30);  // fresco, sem flash velho
+    CHECK(ring.last_presented_index >= 97);  // acompanha produtor
+    CHECK(ring.cnt.closes(ring.ready_occupancy()));
+  }
+  // --- rt72 why nomeado + agenda census (sessao 14,7 s rt71) ---
+  {
+    CutsceneGate g; g.auto_default = true;
+    CHECK(std::strcmp(cutscene_why_name(g, false, 0), "no_feed") == 0);
+    CHECK(std::strcmp(cutscene_why_name(g, false, 10),
+                      "no_frames") == 0);
+    CHECK(std::strcmp(cutscene_why_name(g, true, 10),
+                      "gate_window") == 0);
+    CutsceneGate gs; gs.shadow_flag = true;
+    CHECK(std::strcmp(cutscene_why_name(gs, false, 0),
+                      "shadow_only") == 0);
+    CutsceneGate gk; gk.auto_default = true; gk.kill = true;
+    CHECK(std::strcmp(cutscene_why_name(gk, true, 1),
+                      "killswitch") == 0);
+    CutsceneGate gl; gl.auto_default = true;
+    for (uint64_t i = 0; i < kCutsceneGateFrames; ++i)
+      gl.observe_frame(i, 640, 448, 9 + i, (i % 2) ? 0 : 1);
+    // 15/30 limpos: nao prova, nao latcha, why nomeia.
+    CHECK(!gl.serve_on() &&
+          gl.latched == CutsceneFallback::None);
+    CHECK(std::strcmp(cutscene_why_name(gl, true, 1),
+                      "gate_low_clean") == 0);
+    CHECK(!cutscene_should_push(gl));
+    // Agenda: 1o aos 2 s, depois 5 s; em 14,7 s saem 3 censuses
+    // (2/7/12 s) -- rt71 com 30 s fixo saiu com zero.
+    int64_t last = -1; int n = 0;
+    for (int64_t t = 0; t <= 14700; t += 100)
+      if (cutscene_census_due(t, last)) { last = t; ++n; }
+    CHECK(n == 3);
+    CHECK(!cutscene_census_due(1999, -1));
+    CHECK(cutscene_census_due(2000, -1));
   }
   if (!urtest::fails()) std::printf("test_cutscene_ring OK\n");
   return TEST_RESULT();

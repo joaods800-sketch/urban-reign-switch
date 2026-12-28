@@ -4496,6 +4496,29 @@ int main() {
     st.note_draw_rects(&r,1,false,false,true);
     CHECK(!st.color_valid_rects.empty());
   }
+  { // rt72 footprint exato: boot crop quantizado 704x512
+    // (amostrado 640x448, tbp0=0, tbw10, CT24) inventava
+    // paginas >=140 e recusava a copia p/ fbp140/zbp140.
+    GpuTextureUpload up;
+    up.tex0.tbp0=0; up.tex0.tbw=10; up.tex0.psm=0x01;
+    up.crop_x=0; up.crop_y=0; up.crop_w=704; up.crop_h=512;
+    std::vector<uint32_t> foot;
+    gpu_tex_footprint_page_list(up,foot);
+    const GpuRect full{0,0,640,448};
+    CHECK(gpu_rect_hits_pages(full,140,10,0x0A,foot));  // bug
+    up.sample_x0=0; up.sample_y0=0;
+    up.sample_x1=640; up.sample_y1=448;
+    gpu_tex_footprint_page_list(up,foot);
+    CHECK(!gpu_rect_hits_pages(full,140,10,0x0A,foot));
+    CHECK(foot.size()==140 && foot.back()==139);
+    uint32_t lo=0,hi=0;
+    gpu_tex_footprint_pages(up,lo,hi);
+    CHECK(lo==0 && hi==140);
+    // Amostrado cruzando de verdade segue recusando.
+    up.sample_y1=480;
+    gpu_tex_footprint_page_list(up,foot);
+    CHECK(gpu_rect_hits_pages(full,140,10,0x0A,foot));
+  }
   // Gate rt71: herda rt70 + copies<=segs.
   CHECK(gpu_rt71_window_ok(100,100,100000,0,0,0,0,10,3));
   CHECK(!gpu_rt71_window_ok(100,100,100000,1,0,0,0,10,3));

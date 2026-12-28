@@ -332,8 +332,27 @@ struct CutsceneRing {
     }
     auto& b = slots[best];
     const int64_t late = media_now_us - b.pts_us;
+    // rt72: nunca dropa o frame MAIS NOVO que chegou. Log real
+    // rt70: pics=62 em 11,6 s (~5,3 pics/s, guest/feed lento) com
+    // PTS sintetico 29,97: todo frame chega segundos "atrasado"
+    // vs relogio mono ancorado no 1o frame. A regra rt69-71
+    // (late>2 dur -> drop+repeat) apresentava 1 frame e congelava
+    // o serve em repeat p/ sempre (pres=1, guest nao volta pq o
+    // poll "serve"). Frame mais novo atrasado e o mais fresco
+    // possivel: apresenta (late_ms no census nomeia a deriva do
+    // produtor), repeat cobre os gaps e o serr dropado. Drop
+    // late so quando ja existe frame Ready mais novo (burst/
+    // stall do consumidor): ai o best e velho de verdade e o
+    // mais novo preserva sync/legenda sem congelar.
+    bool newer_ready = false;
+    for (uint32_t i = 0; i < kCutsceneRingSlots; ++i) {
+      const auto& s = slots[i];
+      if (s.state == CutsceneSlotState::Ready && s.gen == gen &&
+          s.index > b.index)
+        newer_ready = true;
+    }
     if (late > kCutsceneLateDropFrames * frame_dur_us &&
-        have_presented) {
+        have_presented && newer_ready) {
       b.state = CutsceneSlotState::Free;
       ++cnt.drop_late;
       // Sem frame em sync: repete o anterior (nunca congela o poll).
@@ -507,6 +526,54 @@ struct CutsceneGate {
     return clean;
   }
 };
+
+// rt72: frame limpo so entra no ring quando ja esta servindo.
+// Em shadow (gate provando/latched/shadow-only) o ring nao tem
+// consumidor: guardar os 3 primeiros frames fazia o 1o present
+// pos-gate ser um frame velho (indice ~2 com produtor no ~30,
+// flash fora de sync) e copiar planos a toa (CPU/memcpy contra
+// unique). Shadow observa o gate e descarta contado
+// (shadow_drop); o frame que prova a janela tambem descarta e o
+// proximo limpo e o 1o servido, fresco. Latch pos-serve: volta a
+// descartar sem backpressure (worker nunca trava, guest livre).
+inline bool cutscene_should_push(const CutsceneGate& g) {
+  return g.serve_on();
+}
+
+// rt72: why nomeado do census p/ todo nao-serve (e serving).
+// Ordem: kill > latch > serving > shadow-only > sem feed >
+// feed sem frame > janela provando > janela cheia limpos baixos.
+inline const char* cutscene_why_name(const CutsceneGate& g,
+                                     bool anchored,
+                                     uint64_t fed_bytes) {
+  if (g.kill) return "killswitch";
+  if (g.latched != CutsceneFallback::None)
+    return cutscene_fallback_name(g.latched);
+  if (g.serve_on()) return "serving";
+  if (g.shadow_flag && !g.serve_flag && !g.auto_default)
+    return "shadow_only";
+  if (!anchored && fed_bytes == 0) return "no_feed";
+  if (!anchored) return "no_frames";
+  if (g.window_seen == kCutsceneGateFrames &&
+      g.window_clean < kCutsceneGateCleanMin)
+    return "gate_low_clean";
+  return "gate_window";
+}
+
+// rt72: agenda do census MOVIE-DIRECT. Era 30 s fixo no present
+// (ps2_runtime): sessao real rt71 durou 14,7 s (boot quebrado,
+// CD id=65) e saiu com ZERO census -- why/serve/pres invisiveis
+// justamente no log que precisava nomear o nao-serve. Primeiro
+// census aos 2 s, depois a cada 5 s: linha ~1,5 KB a cada 5 s e
+// desprezivel vs heartbeat e nao toca pisca/HUD/unique (sem
+// custo por frame; hang-diag segue 30 s, separado).
+constexpr int64_t kCutsceneCensusFirstMs = 2000;
+constexpr int64_t kCutsceneCensusEveryMs = 5000;
+inline bool cutscene_census_due(int64_t elapsed_ms,
+                                int64_t last_census_ms) {
+  if (last_census_ms < 0) return elapsed_ms >= kCutsceneCensusFirstMs;
+  return elapsed_ms - last_census_ms >= kCutsceneCensusEveryMs;
+}
 
 // rt70: quem quer o feed DMA do stream PSS p/ o worker decoder.
 // O supply nativo de MB (BDEC) segue gate proprio (OFF padrao desde

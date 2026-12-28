@@ -59,9 +59,38 @@ static void test_reset() {
   CHECK(!pool.flush_partial());
 }
 
+static void test_rt72_peak_silent_discard() {
+  AudioOutPool<4, 8> pool;
+  int16_t silent[16]{};
+  CHECK(pool.write(silent, 8) == 8);
+  CHECK(pool.silent_frames == 8 && pool.nonzero_frames == 0);
+  CHECK(pool.peak_abs == 0);  // play de silencio nomeado
+  int16_t loud[16] = {-32768, 100, 0, 0, 500, -500};
+  CHECK(pool.write(loud, 8) == 8);
+  CHECK(pool.nonzero_frames == 2 && pool.silent_frames == 14);
+  CHECK(pool.peak_abs == 32768u);
+  const int a = pool.take_ready();
+  const int b = pool.take_ready();
+  CHECK(a >= 0 && b >= 0);
+  // Append falhou: discard nao conta released.
+  CHECK(pool.discard(a));
+  CHECK(pool.discarded == 1 && pool.released == 0);
+  CHECK(pool.release(b) && pool.released == 1);
+  // Reset zera contadores (re-init nao herda numero velho).
+  pool.reset();
+  CHECK(pool.submitted_frames == 0 && pool.play_calls == 0);
+  CHECK(pool.peak_abs == 0 && pool.discarded == 0);
+  // Coerencia: submitted = nonzero + silent.
+  int16_t mix[8] = {1, 0, 0, 0, 0, 2, 0, 0};
+  pool.write(mix, 4);
+  CHECK(pool.submitted_frames ==
+        pool.nonzero_frames + pool.silent_frames);
+}
+
 int main() {
   test_write_ready_play_release();
   test_overflow_counted_not_blocking();
   test_reset();
+  test_rt72_peak_silent_discard();
   return TEST_RESULT();
 }

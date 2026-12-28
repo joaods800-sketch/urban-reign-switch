@@ -2,8 +2,9 @@
 // rt71 frente B: saida audout do host (ps2_runtime.cpp).
 // submitAudio do IOP alimenta o pool audout antes do
 // backend legado (que no Switch so contava dropped).
-extern "C" void ps2xRt71AudioSubmit(const int16_t *samples,
+extern "C" bool ps2xRt71AudioSubmit(const int16_t *samples,
                                     size_t frames);
+extern "C" void ps2xRt71AudioFlush();
 
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
 #include "ps2_switch_tls.h" // v5: thread identity for t_onIopWorker + TLS init (no TLS on Switch)
@@ -217,11 +218,17 @@ namespace ps2x::iop
             void freeGuest(uint32_t address) override { m_inner.freeGuest(address); }
             void audioCommand(uint32_t sid, uint32_t function, GuestBuffer send, GuestBuffer receive) override { m_inner.audioCommand(sid, function, send, receive); }
             void submitAudio(std::span<const int16_t> samples) override {
-                // rt71: stereo int16 48k (SPU2) -> audout host.
-                ps2xRt71AudioSubmit(samples.data(), samples.size() / 2u);
-                m_inner.submitAudio(samples);
+                // rt72: stereo int16 48k (SPU2) -> audout host;
+                // consumido nao vai ao legado (duplo-count
+                // dropped_nostream=submitted do log rt71).
+                if (!ps2xRt71AudioSubmit(samples.data(),
+                                         samples.size() / 2u))
+                    m_inner.submitAudio(samples);
             }
-            void resetAudio() override { m_inner.resetAudio(); }
+            void resetAudio() override {
+                ps2xRt71AudioFlush();  // rt72 parcial final sai
+                m_inner.resetAudio();
+            }
             std::string hostPath(HostPathKind kind) const override { return m_inner.hostPath(kind); }
             std::string translateGuestPath(std::string_view path) const override { return m_inner.translateGuestPath(path); }
             uint64_t openHostFile(std::string_view path) override { return m_inner.openHostFile(path); }

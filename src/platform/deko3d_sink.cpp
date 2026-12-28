@@ -311,6 +311,7 @@ struct Deko3dSink::Impl {
     uint64_t rt68_exact = 0, rt68_copy_kb = 0;
     uint64_t rt71_copies = 0, rt71_skip = 0, rt71_alias = 0;
     uint64_t rt71_snap = 0;
+    uint64_t rt72_foot = 0;
     uint64_t rt68_wo = 0, rt68_wo_px = 0, rt68_wo_fb = 0;
     uint64_t rt68_wo_skip = 0, rt68_wo_flush = 0;
     uint64_t rt68_clip_full = 0;
@@ -1568,6 +1569,7 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt71_skip = s.rt71_exact_skip;
   cur.rt71_alias = s.rt71_alias_page_sub;
   cur.rt71_snap = s.rt71_snap_subrect;
+  cur.rt72_foot = s.rt72_foot_exact_saved;
   cur.rt68_wo = s.rt68_wo_barriers;
   cur.rt68_wo_px = s.rt68_wo_sub_px;
   cur.rt68_wo_fb = s.rt68_wo_fallback;
@@ -1665,7 +1667,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt71 id=rt71-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt72 id=rt72-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1715,7 +1717,8 @@ int Deko3dSink::format_window(char* buf, int size,
       "rt68quad_win=wo%llu/wo_px%llu/wo_fb%llu/wo_skip%llu/wo_flush%llu/clip%llu/clip_fb%llu/clip_full%llu/clip_saved_px%llu/seed_skip%llu/seed_dst%llu/seed_gap%llu/snap_ci%llu/snap_sample_kb%llu/snap_nz_pct%llu/refpx%llu,%llu,%llu,%llu,%llu "
       "rt68mat=%llu/fail%llu "
       "rt70auth=hudblocked%llu/held%llu/fullmat%llu,%llu,%llu,%llu/hudrefresh%llu/hudgpu%llu "
-      "rt71_win=copies%llu/skip%llu/aliaspage%llu/snapsub%llu",
+      "rt71_win=copies%llu/skip%llu/aliaspage%llu/snapsub%llu "
+      "rt72_win=footexact%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -1968,7 +1971,8 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt71_copies, pr.rt71_copies),
       (unsigned long long)d(cur.rt71_skip, pr.rt71_skip),
       (unsigned long long)d(cur.rt71_alias, pr.rt71_alias),
-      (unsigned long long)d(cur.rt71_snap, pr.rt71_snap));
+      (unsigned long long)d(cur.rt71_snap, pr.rt71_snap),
+      (unsigned long long)d(cur.rt72_foot, pr.rt72_foot));
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -2213,6 +2217,25 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
           rects_hit(subrects, plan.fbp, plan.fbw, plan.frame_psm);
       const bool z_hit =
           rects_hit(subrects, plan.zbp, plan.fbw, plan.zpsm);
+      // rt72: conta batch que o footprint do crop quantizado
+      // recusaria e o amostrado exato aceita (boot 704x512).
+      if (!fb_hit && !z_hit &&
+          plan.texture.sample_x1 > plan.texture.sample_x0) {
+        GpuTextureUpload crop_only = plan.texture;
+        crop_only.sample_x1 = crop_only.sample_x0;
+        std::vector<uint32_t> crop_foot;
+        gpu_tex_footprint_page_list(crop_only, crop_foot);
+        auto crop_hit = [&](uint32_t base, uint32_t psm) {
+          for (const GpuRect& r : subrects)
+            if (gpu_rect_hits_pages(r, base, plan.fbw, psm,
+                                    crop_foot))
+              return true;
+          return false;
+        };
+        if (crop_hit(plan.fbp, plan.frame_psm) ||
+            crop_hit(plan.zbp, plan.zpsm))
+          ++stats.rt72_foot_exact_saved;
+      }
       if (fb_hit || z_hit) {
         const bool snap_bbox = gpu_feedback_snapshot_disjoint(
             plan.texture.tex0.tbp0, plan.texture.tex0.tbw,

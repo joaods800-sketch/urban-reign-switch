@@ -141,6 +141,7 @@ inline uint32_t gs_alpha_blend_eq(uint32_t src, uint32_t dst, const AlphaEquatio
 struct PipeCounters {
   uint64_t writes=0, writes_rgb_nz=0, atest_reject=0, z_reject=0, fbmsk_px=0, blend_px=0, fast_writes=0, fast_rgb_nz=0;
   uint64_t zero_skip=0, copy140_skip=0;
+  uint64_t rt72_copy140_exec=0;  // copia p/ 140 executada (sem direct provado)
   uint64_t wr_fbp[4]={}; // 0,140,210,outro
 };
 template <class ColorSink, class DepthStore>

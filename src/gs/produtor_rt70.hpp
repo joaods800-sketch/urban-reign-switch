@@ -104,17 +104,33 @@ struct DualRing {
   uint64_t frozen_ms = 0, frozen_seq = 0, frozen_trans_total = 0;
   bool frozen_valid = false;
 
+  // rt72 frente B: chave de agregacao. rt71 so fundia se o
+  // ULTIMO slot fosse do mesmo kind/chave; intercalando
+  // k16 fromSPR(0x1000D000)/k16 toSPR(0x1000D400)/k17 SIF
+  // (log rt70 chains n=229757/74664 + notify 36442) nenhum
+  // evento fundia e o ring de 192 expulsava a transicao do
+  // quit em <192 eventos. Agora busca o slot agregado da
+  // mesma chave em todo o ring vivo e funde nele (seq/ms do
+  // primeiro, a..d/ms_last do ultimo): slots agregados sao
+  // limitados as chaves distintas, core nunca agrega.
+  static bool same_agg_key(const Event &e, uint32_t kind,
+                           uint32_t a) {
+    if (e.kind != kind) return false;
+    if (kind == kDmaStart || kind == kAudioCmd) return e.a == a;
+    return true;
+  }
   void push(uint64_t ms, uint32_t kind, uint32_t a, uint32_t b,
             uint32_t c, uint32_t d) {
     if (is_transition(kind, a)) {
       if (is_aggregated(kind, a) && trans_total != 0u) {
-        Event &last = trans[(trans_total - 1u) % TransCap];
-        const bool same_key =
-            (kind != kDmaStart && kind != kAudioCmd) ||
-            last.a == a;
-        if (last.kind == kind && same_key) {
-          ++last.rep;
-          last.ms_last = ms;
+        const uint64_t avail =
+            trans_total < TransCap ? trans_total : TransCap;
+        for (uint64_t i = 0; i < avail; ++i) {
+          Event &e = trans[(trans_total - 1u - i) % TransCap];
+          if (!same_agg_key(e, kind, a)) continue;
+          ++e.rep;
+          e.ms_last = ms;
+          e.a = a; e.b = b; e.c = c; e.d = d;
           ++aggregated_total;
           ++seq;  // gap no seq = repeticoes agregadas
           return;
@@ -161,6 +177,44 @@ struct DualRing {
     for (uint64_t i = 0; i < take; ++i)
       out[i] = trans[(trans_total - take + i) % TransCap];
     return static_cast<size_t>(take);
+  }
+  static bool is_core(uint32_t kind) {
+    return kind == kSignal || kind == kFinish ||
+           kind == kSigQueue || kind == kEeSigWrite ||
+           kind == kHandlerIn || kind == kHandlerOut ||
+           kind == kAbaSet || kind == kAbaClear ||
+           kind == kFreezeMark;
+  }
+  // rt72: diag trans48 nao pode perder o core do quit atras
+  // de spam nao-agregado (ack/IMR/label) anterior ao freeze:
+  // ultimos n, garantindo os ultimos 16 core do snapshot
+  // (frozen se valido, senao vivo), ordem de seq, sem dup.
+  size_t snapshot_diag(Event *out, size_t n) const {
+    Event all[TransCap];
+    const size_t total = frozen_valid
+        ? snapshot_frozen(all, TransCap)
+        : snapshot_trans(all, TransCap);
+    if (total <= n) {
+      for (size_t i = 0; i < total; ++i) out[i] = all[i];
+      return total;
+    }
+    bool keep[TransCap]{};
+    for (size_t i = total - n; i < total; ++i) keep[i] = true;
+    size_t core_kept = 0;
+    for (size_t i = total; i-- > 0 && core_kept < 16u;) {
+      if (!is_core(all[i].kind)) continue;
+      ++core_kept;
+      if (keep[i]) continue;
+      // Troca pelo nao-core mantido mais antigo.
+      for (size_t j = 0; j < total; ++j)
+        if (keep[j] && !is_core(all[j].kind)) {
+          keep[j] = false; keep[i] = true; break;
+        }
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < total && used < n; ++i)
+      if (keep[i]) out[used++] = all[i];
+    return used;
   }
   size_t snapshot_hot(Event *out, size_t n) const {
     const uint64_t avail = hot_total < HotCap ? hot_total : HotCap;

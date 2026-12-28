@@ -290,6 +290,12 @@ class GsCore {
   bool strict_golden_compat() const { return strict_golden_; }
   // Diag 20/12/2026: hipotese Gemini — fast sprite escreve preto.
   void set_sprite_fast_enabled(bool enabled) { sprite_fast_enabled_ = enabled; }
+  // rt72: pular copia p/ 140 so com direct provado no present
+  // anterior. Sem epoch/direct (boot/video, log rt71
+  // prepare_fail nokey + presented 140/10 nz_rgb=0) o scanout
+  // CPU apresenta o proprio 140: pular deixava a tela preta.
+  void set_copy140_skip_allowed(bool e) { copy140_skip_allowed_ = e; }
+  bool copy140_skip_allowed() const { return copy140_skip_allowed_; }
   void set_sprite_direct_enabled(bool enabled) { sprite_direct_enabled_ = enabled; }
   void set_sprite_const_fill_enabled(bool enabled) { sprite_const_fill_enabled_ = enabled; }
   void set_tri_generic_span_enabled(bool enabled) { tri_generic_span_enabled_ = enabled; }
@@ -2903,8 +2909,12 @@ class GsCore {
           // e nenhum tex0 amostra de 140: tbp0 log sem 4480). Pular a
           // copia corta ~1,1M writes/present no combate.
           if (blit16 && dst_psm==sw::PSMCT16S && fbp_[c]==140u) {
-            st_.pipe.copy140_skip+=uint64_t(cx1-cx0)*uint64_t(cy1-cy0);
-            return;
+            if (copy140_skip_allowed_) {
+              st_.pipe.copy140_skip+=uint64_t(cx1-cx0)*uint64_t(cy1-cy0);
+              return;
+            }
+            st_.pipe.rt72_copy140_exec +=
+                uint64_t(cx1-cx0)*uint64_t(cy1-cy0);
           }
           if (blit16 || idx32) {
             struct Luts{ uint16_t ct[32*64]; uint16_t c16[64*64]; uint16_t t4[128*128]; uint16_t t8[64*128];
@@ -3566,8 +3576,11 @@ class GsCore {
     // a copia fullscreen serial/bandada.
     if (dst16 && fbp_[c]==140u && ct_src && blend_id && fbmsk==0 &&
         !atest.enabled && !use_z) {
-      st_.pipe.copy140_skip += uint64_t(spr_px);
-      return true;
+      if (copy140_skip_allowed_) {
+        st_.pipe.copy140_skip += uint64_t(spr_px);
+        return true;
+      }
+      st_.pipe.rt72_copy140_exec += uint64_t(spr_px);
     }
     st_.sprite_px += uint64_t(spr_px);
     st_.sprite_direct_px += uint64_t(spr_px);
@@ -3840,6 +3853,7 @@ class GsCore {
   GsStats st_{};
   bool strict_golden_ = true;
   bool sprite_fast_enabled_ = true;
+  bool copy140_skip_allowed_ = false;  // rt72 default seguro: executa
   bool sprite_direct_enabled_ = true;
   bool sprite_const_fill_enabled_ = true;
   bool tri_generic_span_enabled_ = true;

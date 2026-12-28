@@ -481,6 +481,11 @@ class GsNovoBackend final : public GSRasterBackend {
           ++rt68_snap_inc_prepare_;  // rt68 pisca5
           ++stats_.rt11_direct_prepare_fail;
           direct_hyst_.note_prepare_fail();  // rt21
+          // rt72: sem direct, proximo frame executa copia140
+          // (scanout CPU pode apresentar o 140) e nomeia o
+          // candidato que falhou (cand -1/0/1/2 -> idx+1).
+          core_.set_copy140_skip_allowed(false);
+          ++rt72_prepfail_cand_[choice.cand + 1];
         }
         const bool rt68_unique_candidate = prepared69 &&
             rt69_unique_candidate(
@@ -666,6 +671,9 @@ class GsNovoBackend final : public GSRasterBackend {
             std::fprintf(stderr, "%s", dl);
 #endif
           }
+          // rt72: direct provado neste present: copia140 pode
+          // pular no proximo frame (combate sem custo CPU).
+          core_.set_copy140_skip_allowed(true);
           PresentationFrame frame;
           frame.width = w; frame.height = h;
           frame.displayFbp = fbp; frame.sourceFbp = choice.fbp;
@@ -994,7 +1002,7 @@ class GsNovoBackend final : public GSRasterBackend {
       std::fprintf(stderr, "%s", line);
 #endif
       { const auto& pc=core_.stats().pipe; char pl[1792]; std::snprintf(pl,sizeof(pl),
-        "GS-PIPE present=%llu writes=%llu rgb_nz=%llu fast=%llu fast_rgb_nz=%llu atest_rej=%llu z_rej=%llu fbmsk_px=%llu blend=%llu wr0=%llu wr140=%llu wr210=%llu wr_other=%llu sprite_fast=%llu xfers=%llu zero_skip=%llu copy140_skip=%llu timg_ms=%llu ttri_ms=%llu tspr_ms=%llu txloc_ms=%llu tfeed_ms=%llu spr_px=%llu sprd_px=%llu sprband=%llu xfer_px=%llu pal_rebuilds=%llu dedup_px=%llu linear_px=%llu rej0_ct=%llu rej0_nocl=%llu sprgen_px=%llu lin_rej=%llu/%llu/%llu/%llu/%llu/%llu sprbig_dst=%llu/%llu/%llu/%llu sprbig_src=%llu/%llu/%llu dead_copy=%llu const_fill=%llu dead_rej=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu lin_gate=%llu/%llu/%llu/%llu/%llu defer_drop=%llu defer_flush=%llu tri_direct=%llu tri_generic=%llu band_w=%llu band_c=%llu prims=%llu xfer_band=%llu fast_direct=%llu iip_const=%llu tri_iip=%llu tri_palraw=%llu tri_blendid=%llu tri_atest=%llu tri_ct=%llu tri_tfx=%llu/%llu/%llu/%llu\n",
+        "GS-PIPE present=%llu writes=%llu rgb_nz=%llu fast=%llu fast_rgb_nz=%llu atest_rej=%llu z_rej=%llu fbmsk_px=%llu blend=%llu wr0=%llu wr140=%llu wr210=%llu wr_other=%llu sprite_fast=%llu xfers=%llu zero_skip=%llu copy140_skip=%llu timg_ms=%llu ttri_ms=%llu tspr_ms=%llu txloc_ms=%llu tfeed_ms=%llu spr_px=%llu sprd_px=%llu sprband=%llu xfer_px=%llu pal_rebuilds=%llu dedup_px=%llu linear_px=%llu rej0_ct=%llu rej0_nocl=%llu sprgen_px=%llu lin_rej=%llu/%llu/%llu/%llu/%llu/%llu sprbig_dst=%llu/%llu/%llu/%llu sprbig_src=%llu/%llu/%llu dead_copy=%llu const_fill=%llu dead_rej=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu lin_gate=%llu/%llu/%llu/%llu/%llu defer_drop=%llu defer_flush=%llu tri_direct=%llu tri_generic=%llu band_w=%llu band_c=%llu prims=%llu xfer_band=%llu fast_direct=%llu iip_const=%llu tri_iip=%llu tri_palraw=%llu tri_blendid=%llu tri_atest=%llu tri_ct=%llu tri_tfx=%llu/%llu/%llu/%llu rt72_copy140_exec=%llu\n",
         (unsigned long long)stats_.present_count,(unsigned long long)pc.writes,(unsigned long long)pc.writes_rgb_nz,
         (unsigned long long)pc.fast_writes,(unsigned long long)pc.fast_rgb_nz,(unsigned long long)pc.atest_reject,
         (unsigned long long)pc.z_reject,(unsigned long long)pc.fbmsk_px,(unsigned long long)pc.blend_px,
@@ -1005,7 +1013,7 @@ class GsNovoBackend final : public GSRasterBackend {
         (unsigned long long)(core_.stats().t_sprite_us/1000),(unsigned long long)(core_.stats().t_xloc_us/1000),
         (unsigned long long)(core_.stats().t_feed_us/1000),(unsigned long long)core_.stats().sprite_px,
         (unsigned long long)core_.stats().sprite_direct_px,(unsigned long long)core_.stats().sprite_band_jobs,
-        (unsigned long long)core_.stats().xfer_px,(unsigned long long)core_.stats().pal_rebuilds,(unsigned long long)core_.stats().dedup_skip_px,(unsigned long long)core_.stats().linear_copy_px,(unsigned long long)core_.stats().rej0_ct,(unsigned long long)core_.stats().rej0_nocl,(unsigned long long)core_.stats().spr_generic_px,(unsigned long long)core_.stats().lin_rej[0],(unsigned long long)core_.stats().lin_rej[1],(unsigned long long)core_.stats().lin_rej[2],(unsigned long long)core_.stats().lin_rej[3],(unsigned long long)core_.stats().lin_rej[4],(unsigned long long)core_.stats().lin_rej[5],(unsigned long long)core_.stats().spr_big_dst[0],(unsigned long long)core_.stats().spr_big_dst[1],(unsigned long long)core_.stats().spr_big_dst[2],(unsigned long long)core_.stats().spr_big_dst[3],(unsigned long long)core_.stats().spr_big_src[0],(unsigned long long)core_.stats().spr_big_src[1],(unsigned long long)core_.stats().spr_big_src[2],(unsigned long long)core_.stats().dead_copy_px,(unsigned long long)core_.stats().const_fill_px,(unsigned long long)core_.stats().dead_rej[0],(unsigned long long)core_.stats().dead_rej[1],(unsigned long long)core_.stats().dead_rej[2],(unsigned long long)core_.stats().dead_rej[3],(unsigned long long)core_.stats().dead_rej[4],(unsigned long long)core_.stats().dead_rej[5],(unsigned long long)core_.stats().dead_rej[6],(unsigned long long)core_.stats().dead_rej[7],(unsigned long long)core_.stats().dead_rej[8],(unsigned long long)core_.stats().lin_gate[0],(unsigned long long)core_.stats().lin_gate[1],(unsigned long long)core_.stats().lin_gate[2],(unsigned long long)core_.stats().lin_gate[3],(unsigned long long)core_.stats().lin_gate[4],(unsigned long long)core_.stats().defer_drop_px,(unsigned long long)core_.stats().defer_flush_px,(unsigned long long)core_.stats().direct_px,(unsigned long long)core_.stats().generic_px,(unsigned long long)core_.stats().band_worker,(unsigned long long)core_.stats().band_caller,(unsigned long long)core_.stats().prims,(unsigned long long)core_.stats().xfer_band_px,(unsigned long long)core_.stats().fast_direct_px,(unsigned long long)core_.stats().iip_const_tri,(unsigned long long)core_.stats().tri_px_iip,(unsigned long long)core_.stats().tri_px_palraw,(unsigned long long)core_.stats().tri_px_blendid,(unsigned long long)core_.stats().tri_px_atest,(unsigned long long)core_.stats().tri_px_ct,(unsigned long long)core_.stats().tri_px_tfx[0],(unsigned long long)core_.stats().tri_px_tfx[1],(unsigned long long)core_.stats().tri_px_tfx[2],(unsigned long long)core_.stats().tri_px_tfx[3]);
+        (unsigned long long)core_.stats().xfer_px,(unsigned long long)core_.stats().pal_rebuilds,(unsigned long long)core_.stats().dedup_skip_px,(unsigned long long)core_.stats().linear_copy_px,(unsigned long long)core_.stats().rej0_ct,(unsigned long long)core_.stats().rej0_nocl,(unsigned long long)core_.stats().spr_generic_px,(unsigned long long)core_.stats().lin_rej[0],(unsigned long long)core_.stats().lin_rej[1],(unsigned long long)core_.stats().lin_rej[2],(unsigned long long)core_.stats().lin_rej[3],(unsigned long long)core_.stats().lin_rej[4],(unsigned long long)core_.stats().lin_rej[5],(unsigned long long)core_.stats().spr_big_dst[0],(unsigned long long)core_.stats().spr_big_dst[1],(unsigned long long)core_.stats().spr_big_dst[2],(unsigned long long)core_.stats().spr_big_dst[3],(unsigned long long)core_.stats().spr_big_src[0],(unsigned long long)core_.stats().spr_big_src[1],(unsigned long long)core_.stats().spr_big_src[2],(unsigned long long)core_.stats().dead_copy_px,(unsigned long long)core_.stats().const_fill_px,(unsigned long long)core_.stats().dead_rej[0],(unsigned long long)core_.stats().dead_rej[1],(unsigned long long)core_.stats().dead_rej[2],(unsigned long long)core_.stats().dead_rej[3],(unsigned long long)core_.stats().dead_rej[4],(unsigned long long)core_.stats().dead_rej[5],(unsigned long long)core_.stats().dead_rej[6],(unsigned long long)core_.stats().dead_rej[7],(unsigned long long)core_.stats().dead_rej[8],(unsigned long long)core_.stats().lin_gate[0],(unsigned long long)core_.stats().lin_gate[1],(unsigned long long)core_.stats().lin_gate[2],(unsigned long long)core_.stats().lin_gate[3],(unsigned long long)core_.stats().lin_gate[4],(unsigned long long)core_.stats().defer_drop_px,(unsigned long long)core_.stats().defer_flush_px,(unsigned long long)core_.stats().direct_px,(unsigned long long)core_.stats().generic_px,(unsigned long long)core_.stats().band_worker,(unsigned long long)core_.stats().band_caller,(unsigned long long)core_.stats().prims,(unsigned long long)core_.stats().xfer_band_px,(unsigned long long)core_.stats().fast_direct_px,(unsigned long long)core_.stats().iip_const_tri,(unsigned long long)core_.stats().tri_px_iip,(unsigned long long)core_.stats().tri_px_palraw,(unsigned long long)core_.stats().tri_px_blendid,(unsigned long long)core_.stats().tri_px_atest,(unsigned long long)core_.stats().tri_px_ct,(unsigned long long)core_.stats().tri_px_tfx[0],(unsigned long long)core_.stats().tri_px_tfx[1],(unsigned long long)core_.stats().tri_px_tfx[2],(unsigned long long)core_.stats().tri_px_tfx[3],(unsigned long long)pc.rt72_copy140_exec);
 #ifdef UR_NOVO_HAS_LOG
         urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, pl);
 #else
@@ -1583,6 +1591,7 @@ class GsNovoBackend final : public GSRasterBackend {
   uint64_t rt22_prev_cache_ = 0, rt22_prev_suspect_ = 0;
   uint64_t rt22_prev_guard_ = 0, rt22_prev_parity_ = 0;
   uint64_t rt22_prev_prepare_fail_ = 0;
+  uint64_t rt72_prepfail_cand_[4] = {};  // cand -1/0/1/2
   uint64_t rt23_prev_draw_ = 0, rt23_prev_complete_ = 0;
   uint64_t rt23_prev_held_ = 0, rt23_prev_snap_ = 0;
   uint64_t rt23_prev_stale_ = 0, rt23_prev_snapinv_ = 0;
@@ -1614,7 +1623,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[2816];  // rt69: token auth no fim nao trunca
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt71 id=rt71-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt72 id=rt72-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "
@@ -1637,7 +1646,8 @@ class GsNovoBackend final : public GSRasterBackend {
       "rt68part_win=held%llu/blocked%llu/live%llu/cpu_attempt%llu/cpu_ok%llu/cpu_cache%llu/cpu_fail%llu/renew_complete%llu/max_age%llu "
       "rt68pisca_win=snap_inc_blocked%llu/snap_inc_black%llu/snap_inc_invalid%llu/snap_inc_prepare%llu/source_switch%llu/hud_divergent%llu "
       "rt68pisca2_win=live%llu/held%llu/renew%llu/source_switch%llu/hud_divergent%llu/max_age%llu "
-      "rt70auth_win=repeat%llu/retry%llu/cpu_fb%llu/streak%llu\n",
+      "rt70auth_win=repeat%llu/retry%llu/cpu_fb%llu/streak%llu "
+      "rt72_prepfail_cand=%llu/%llu/%llu/%llu\n",
       (unsigned long long)stats_.present_count,
       (unsigned long long)(stats_.direct_frame - rt22_prev_direct_),
       (unsigned long long)barrier_win41,
@@ -1781,7 +1791,11 @@ class GsNovoBackend final : public GSRasterBackend {
                            rt69_prev_retry_),
       (unsigned long long)(rt69_cpu_fallback_ -
                            rt69_prev_cpu_fb_),
-      (unsigned long long)rt69_repeat_streak_);
+      (unsigned long long)rt69_repeat_streak_,
+      (unsigned long long)rt72_prepfail_cand_[0],
+      (unsigned long long)rt72_prepfail_cand_[1],
+      (unsigned long long)rt72_prepfail_cand_[2],
+      (unsigned long long)rt72_prepfail_cand_[3]);
 #ifdef UR_NOVO_HAS_LOG
     urban::log::write(urban::log::Category::Gs,
                       urban::log::Level::Info, line);

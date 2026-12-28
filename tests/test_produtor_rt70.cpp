@@ -192,6 +192,55 @@ static void test_rt71_classify_producer_sif_alive() {
         Wait::kSifStaleProducer);
 }
 
+static void test_rt72_interleaved_aggregation() {
+  // Log rt70 chains: fromSPR n229757 + toSPR n74664 +
+  // notify 36442 intercalados. rt71 (so ultimo slot) nao
+  // fundia nada e expulsava o core; rt72 funde por chave.
+  DualRing<64, 192> r;
+  r.push(1000, kSignal, 1, 1, 0xFFFFFFFFu, 0x20003);
+  r.push(1001, kEeSigWrite, 3, 0, 1, 0);
+  r.push(1002, kHandlerOut, 0, 0x6100, 0x7c00, 0);
+  r.push(1003, kAbaClear, 0, 0x10bc38, 0, 0);
+  for (uint32_t i = 0; i < 200000u; ++i) {
+    r.push(1004 + i, kDmaStart, 0x1000D000u, 0x100, 0, i);
+    r.push(1004 + i, kDmaStart, 0x1000D400u, 0x101, 0, i);
+    r.push(1004 + i, kSifNotify, i, 0, 0, 0);
+    r.push(1004 + i, kRpc, i, 0, 0, 0);
+  }
+  CHECK(r.trans_total == 8);  // 4 core + 4 chaves agregadas
+  CHECK(r.trans_evicted() == 0);
+  CHECK(r.aggregated_total == 4u * 199999u);
+  Event out[48];
+  CHECK(r.snapshot_diag(out, 48) == 8);
+  CHECK(out[0].kind == kSignal && out[3].kind == kAbaClear);
+  CHECK(out[4].rep == 200000u && out[7].rep == 200000u);
+  // Freeze + inundacao posterior: snapshot intacto.
+  r.freeze_snapshot(5000);
+  for (uint32_t i = 0; i < 50000u; ++i)
+    r.push(6000 + i, kHandlerIn, i, 0, 0, 0);
+  CHECK(r.snapshot_diag(out, 48) == 8);
+  CHECK(out[0].kind == kSignal);
+}
+
+static void test_rt72_diag_keeps_core_behind_spam() {
+  // Spam nao-agregado (ack/IMR) depois do core: trans48
+  // comum perderia o SIGNAL; snapshot_diag garante core.
+  DualRing<64, 192> r;
+  r.push(0, kSignal, 1, 1, 0, 0x20003);
+  r.push(1, kAbaClear, 0, 0x10bc38, 0, 0);
+  for (uint32_t i = 0; i < 190u; ++i)
+    r.push(2 + i, kAckCsr, 1, 0, 0, 0);
+  Event out[48];
+  CHECK(r.snapshot_diag(out, 48) == 48);
+  bool sig = false, aba = false;
+  for (int i = 0; i < 48; ++i) {
+    sig = sig || out[i].kind == kSignal;
+    aba = aba || out[i].kind == kAbaClear;
+  }
+  CHECK(sig && aba);
+  for (int i = 1; i < 48; ++i) CHECK(out[i].seq > out[i-1].seq);
+}
+
 int main() {
   test_dual_ring_survives_submit_spam();
   test_transition_routing();
@@ -202,5 +251,7 @@ int main() {
   test_classify_wait();
   test_rt71_sif_flood_aggregated();
   test_rt71_classify_producer_sif_alive();
+  test_rt72_interleaved_aggregation();
+  test_rt72_diag_keeps_core_behind_spam();
   return TEST_RESULT();
 }

@@ -111,6 +111,16 @@ struct GpuTextureUpload {
   // wrap na textura inteira e subtrai (crop_x,crop_y).
   // crop_w=0 = textura inteira.
   int crop_x = 0, crop_y = 0, crop_w = 0, crop_h = 0;
+  // rt72: retangulo EXATO amostrado (pre-margem/quantizacao do
+  // crop). Footprint de feedback/materialize usa ele: o crop
+  // quantizado 704x512 do boot (amostrado 640x448, tbw10) criava
+  // paginas 140..160 de padding e recusava feedback todo batch
+  // (log rt71 refuse_feedback 490, submits=0 ate present60,
+  // epoch nunca nascia -> prepare_fail nokey). Shader e
+  // texelFetch nearest; UV interpolado fica no intervalo dos
+  // vertices (+1 texel do note_uv cobre epsilon rt53).
+  // sample_x1<=sample_x0 = sem info (usa crop).
+  int sample_x0 = 0, sample_y0 = 0, sample_x1 = 0, sample_y1 = 0;
   // Sprite CT24: caminhos CPU forcum alfa 0xFF (fast/direto/
   // sample_via_e9); tri CT24 usa TEXA (expand24). Decode segue
   // o caminho que a prim tomaria na CPU.
@@ -195,12 +205,20 @@ inline void gpu_tex_footprint_pages(const GpuTextureUpload& t,
   // Paginas do crop amostrado (feedback decide sobre o que o
   // batch le de verdade, nao a textura inteira: log 4hrq
   // rej_feedback=49193 com footprint 1024x1024).
+  // rt72: retangulo amostrado exato quando presente (padding
+  // do crop quantizado nao e lido pelo shader).
   uint32_t page_w, page_h, stride;
   gpu_tex_page_geom(t.tex0.psm, t.tex0.tbw, page_w, page_h, stride);
-  const uint32_t cx0 = uint32_t(std::max(0, t.crop_x));
-  const uint32_t cy0 = uint32_t(std::max(0, t.crop_y));
-  const uint32_t cx1 = cx0 + uint32_t(t.upload_w());
-  const uint32_t cy1 = cy0 + uint32_t(t.upload_h());
+  const bool exact72 = t.sample_x1 > t.sample_x0 &&
+                       t.sample_y1 > t.sample_y0;
+  const uint32_t cx0 = uint32_t(std::max(
+      0, exact72 ? t.sample_x0 : t.crop_x));
+  const uint32_t cy0 = uint32_t(std::max(
+      0, exact72 ? t.sample_y0 : t.crop_y));
+  const uint32_t cx1 = exact72 ? uint32_t(t.sample_x1)
+                               : cx0 + uint32_t(t.upload_w());
+  const uint32_t cy1 = exact72 ? uint32_t(t.sample_y1)
+                               : cy0 + uint32_t(t.upload_h());
   // rt11: tbp0 e em blocos de 64 palavras; tbp0%32!=0 comeca no
   // meio da pagina e a ultima celula vaza p/ a pagina seguinte.
   // Intervalo pelo endereco de palavra real (pode passar de 512:
@@ -302,10 +320,16 @@ inline void gpu_tex_footprint_page_list(
   out.clear();
   uint32_t page_w, page_h, stride;
   gpu_tex_page_geom(t.tex0.psm, t.tex0.tbw, page_w, page_h, stride);
-  const uint32_t cx0 = uint32_t(std::max(0, t.crop_x));
-  const uint32_t cy0 = uint32_t(std::max(0, t.crop_y));
-  const uint32_t cx1 = cx0 + uint32_t(t.upload_w());
-  const uint32_t cy1 = cy0 + uint32_t(t.upload_h());
+  const bool exact72 = t.sample_x1 > t.sample_x0 &&
+                       t.sample_y1 > t.sample_y0;
+  const uint32_t cx0 = uint32_t(std::max(
+      0, exact72 ? t.sample_x0 : t.crop_x));
+  const uint32_t cy0 = uint32_t(std::max(
+      0, exact72 ? t.sample_y0 : t.crop_y));
+  const uint32_t cx1 = exact72 ? uint32_t(t.sample_x1)
+                               : cx0 + uint32_t(t.upload_w());
+  const uint32_t cy1 = exact72 ? uint32_t(t.sample_y1)
+                               : cy0 + uint32_t(t.upload_h());
   if (cx1 <= cx0 || cy1 <= cy0) return;
   // rt11 spill: celula logica = 2048 palavras a partir de
   // tbp0*64; com tbp0%32!=0 ela cobre 2 paginas fisicas (&511).
@@ -1490,6 +1514,13 @@ inline GpuSinkRefusal gpu_plan_from_batch_gated(const GpuTriBatch& b,
       // interpolacao float/nearest na borda do crop amostravam
       // fora do slot do atlas (vizinho = lixo). Footprint e
       // hash incluem a margem via crop.
+      // rt72: amostrado exato p/ footprint (sem margem).
+      if (ux1 > ux0 && uy1 > uy0) {
+        t.sample_x0 = std::max(0, std::min(tw, ux0));
+        t.sample_y0 = std::max(0, std::min(th, uy0));
+        t.sample_x1 = std::max(t.sample_x0, std::min(tw, ux1));
+        t.sample_y1 = std::max(t.sample_y0, std::min(th, uy1));
+      }
       ux0 = std::max(0, std::min(tw, ux0 - 4));  // rt54 crop margem
       uy0 = std::max(0, std::min(th, uy0 - 4));
       ux1 = std::max(ux0, std::min(tw, ux1 + 4));

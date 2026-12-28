@@ -4899,8 +4899,8 @@ void ps2xRt70Diag(char *out, size_t outSize)
         std::lock_guard<std::mutex> lock(g_rt70Mutex);
         // rt71: snapshot freeze tem prioridade sobre ring vivo.
         frozen = g_rt70Ring.frozen_valid ? 1 : 0;
-        n = frozen ? g_rt70Ring.snapshot_frozen(ev, 48)
-                   : g_rt70Ring.snapshot_trans(ev, 48);
+        // rt72: snapshot_diag garante core do quit no trans48.
+        n = g_rt70Ring.snapshot_diag(ev, 48);
         transTotal = g_rt70Ring.trans_total;
         transEvicted = g_rt70Ring.trans_evicted();
         hotTotal = g_rt70Ring.hot_total;
@@ -4912,7 +4912,7 @@ void ps2xRt70Diag(char *out, size_t outSize)
     int used = std::snprintf(
         out, outSize,
         "rt70prod(trans=%llu trans_evicted=%llu hot=%llu "
-        "hot_evicted=%llu rt71ring(frozen=%d aggregated=%llu) chains[",
+        "hot_evicted=%llu rt71ring(frozen=%d aggregated=%llu) rt72ring(keyagg=1 core48=1) chains[",
         static_cast<unsigned long long>(transTotal),
         static_cast<unsigned long long>(transEvicted),
         static_cast<unsigned long long>(hotTotal),
