@@ -411,6 +411,11 @@ struct Deko3dSinkStats {
   uint64_t rt74_fb_zskip = 0;        // feedback dois planos
   uint64_t rt74_barrier_read_skip = 0;
   uint64_t rt74_fb_trim = 0;         // planner valid trim
+  // rt75 frente A (log 4csu): sprite dual CPU, varevict
+  // protegido por draw pendente, shelf materializada.
+  uint64_t rt75_sprite_exact_refused = 0;  // defesa sink
+  uint64_t rt75_varev_blocked_pend = 0;
+  uint64_t rt75_shelf_mat_px = 0, rt75_shelf_mat_calls = 0;
   int rt73_last_prepfail = 0;        // Rt73PrepareFail
   uint32_t rt73_last_prepfail_fbp = 0, rt73_last_prepfail_psm = 0;
   bool ready = false, dead = false;

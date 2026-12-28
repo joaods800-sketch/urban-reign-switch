@@ -1075,6 +1075,38 @@ static void test_rt14_dual_clut() {
     CHECK(g.stats().gpu_diverted_tris == 1);
     CHECK(same_vram(va, vb));
   }
+  // rt75: sprite dual C>128 (menu/HUD/Capcom) volta CPU
+  // mesmo com exact disponivel; pixel == CPU puro. Tri dual
+  // acima segue exact (combate suave sem replay pesado).
+  {
+    GifWriter sw_;
+    gif_setup_frame(sw_, 0, 10, 640, 448, OFX, OFY);
+    ad_regs(sw_, {{R_ZBUF_1, 140ull | (1ull << 24)},
+                  {R_TEST_1, (1ull << 16) | (2ull << 17)},
+                  {R_ALPHA_1, 0x44ull},
+                  {R_TEX0_1, tex0_reg(350 * 32, 2, 0x00, 7, 6,
+                                      true, 0, 340 * 32, 0)}});
+    sprite_uv(sw_, 6u | 16u | 64u,
+              sv_(20, 20, 810000, Rgba8{200, 30, 30, 200}),
+              sv_(200, 120, 810000, Rgba8{200, 30, 30, 200}),
+              0, 0, 100 * 16, 60 * 16);
+    Vram vs_; seed_vram(vs_);
+    { GsCore g(vs_); g.set_strict_golden_compat(false);
+      g.feed(sw_.q.data(), sw_.qwords()); }
+    Vram vt_; seed_vram(vt_);
+    GsCore g(vt_); g.set_strict_golden_compat(false);
+    GpuModelSink model(vt_);
+    model.set_dual_c128_ok(0);
+    model.set_blend_exact_ok(1);
+    g.set_gpu_draw_sink(&model);
+    g.set_gpu_sprite_enabled(true);
+    g.feed(sw_.q.data(), sw_.qwords());
+    g.flush_gpu_batch(GpuFlushReason::Materialize);
+    CHECK(g.stats().gpu_rt75_sprite_dual_cpu == 1);
+    CHECK(g.stats().gpu_dual_exact_prims == 0);
+    CHECK(g.stats().gpu_tier_diverted[2] == 0);
+    CHECK(same_vram(vs_, vt_));
+  }
   // CLUT exato: cbp dentro da faixa do FB mas disjunto do
   // bbox do batch pendente nao flush; cbp sobre o bbox flush.
   {

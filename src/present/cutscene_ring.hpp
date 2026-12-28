@@ -45,19 +45,32 @@ constexpr int64_t kCutsceneLateDropFrames = 2;
 // acima da taxa limpa sustentada do padrao real (6/10=60% no
 // rt72; sim rt73 serr 4/11 = 63,6% limpos: a janela cheia
 // oscilaria 19-20/30 e o proven piscaria). rt73: prova com
-// amostra minima de 10 observados, >=6 limpos E >=60% limpos
+// amostra minima de 10 observados (rt73), >=6 limpos E >=60% limpos
 // na janela corrente, frame corrente limpo, dims/hash/indice
 // integros em TODOS os observados (serr inclusive, latch
 // duro); frame serr NUNCA entra no ring (repeat do anterior,
-// PTS pelo indice preserva sync/legenda). Depois de provado,
+// PTS pelo indice preserva sync/legenda). rt75: amostra 10
+// ainda travava na carga real (log rt74 4csu: feed so apos
+// ~11 s pos-Capcom, census 12,86 s pics=6 win=3/5 seen=5
+// clean=3 serr_drop=2 why=gate_window pushed=0 pres=0 e a
+// sessao morreu aos 13,4 s antes do 10o observado): prova
+// com amostra >=5, >=3 limpos E >=60% limpos, corrente
+// limpo, mesma integridade dura em todos. No pior padrao
+// compativel com o census (3 limpos + 2 serr, corrente
+// serr) o proximo limpo prova em 6 (4/6); serr segue fora
+// do ring e a histerese abaixo revoga se a janela cair
+// <50% limpos (3/5 -> 2 serr seguidos = 3/7 revoga, sem
+// latch). Amostra menor nao afrouxa integridade: dims/
+// hash/indice/planos valem p/ todo frame e tempestade
+// serr segue latchando. Depois de provado,
 // histerese: so revoga (sem latch, guest volta, pode reprovar)
 // se a janela cair abaixo de 50% limpos; latch serr so em
 // tempestade: 10 seguidos ou janela cheia com <=10 limpos
 // (>66% serr = decoder divergindo) -> fallback guest (L2).
 constexpr uint32_t kCutsceneGateFrames = 30;
 constexpr uint32_t kCutsceneGateCleanMin = 18;  // 60% de 30
-constexpr uint32_t kCutsceneGateEarlyFrames = 10;
-constexpr uint32_t kCutsceneGateEarlyCleanMin = 6;
+constexpr uint32_t kCutsceneGateEarlyFrames = 5;   // rt75 (era 10)
+constexpr uint32_t kCutsceneGateEarlyCleanMin = 3;  // rt75 (era 6)
 constexpr uint32_t kCutsceneSerrConsecLatch = 10;
 constexpr uint32_t kCutsceneSerrWindowCleanLatch = 10;
 
@@ -118,6 +131,41 @@ inline uint64_t cutscene_frame_hash(const uint8_t* y, const uint8_t* u,
   mix(u, size_t((w + 1) / 2) * ((h + 1) / 2));
   mix(v, size_t((w + 1) / 2) * ((h + 1) / 2));
   return hash;
+}
+
+// rt75 carga do filme: planos validados ANTES do hash/push.
+// O hash amostrado le w*h bytes de Y e cw*ch de U/V; dims de
+// sequence header lixo ou plano curto do decoder liam fora do
+// vetor no worker justamente na carga (pos-Capcom, sessao
+// 4csu morreu com pics=6) -- e o gate so conferia dims DEPOIS
+// do hash. Plano curto/dims fora do teto = nao hasheia, nao
+// empurra: observe com hash=0 latcha nomeado (bad_dims se
+// dims ruins, hash_degenerate se plano curto) e o guest
+// segue apresentando (L2). Copia p/ o ring e exatamente
+// ysz/csz/csz (layout empacotado que o present le), nunca o
+// vetor inteiro com padding que deslocaria U/V.
+inline bool cutscene_planes_ok(uint32_t w, uint32_t h,
+                               size_t y_size, size_t u_size,
+                               size_t v_size) {
+  if (!w || !h || w > kCutsceneMaxWidth || h > kCutsceneMaxHeight)
+    return false;
+  const size_t ysz = size_t(w) * h;
+  const size_t csz = size_t((w + 1) / 2) * ((h + 1) / 2);
+  return y_size >= ysz && u_size >= csz && v_size >= csz;
+}
+// Serr delta sem underflow: total do decoder pode reiniciar
+// (worker recriado) sem o last acompanhar; delta u64 gigante
+// viraria serr_drop/tempestade fantasma. Total menor = conta
+// do zero dele.
+inline uint64_t cutscene_serr_delta(uint64_t total, uint64_t last) {
+  return total >= last ? total - last : total;
+}
+// Feed overflow contando o chunk que entra: o check rt68/70
+// so olhava a fila ANTES do append, um DMA grande na carga
+// estourava o cap num append so (memoria sem teto no EE).
+inline bool cutscene_feed_overflow(size_t queued, size_t incoming,
+                                   size_t cap) {
+  return queued > cap || incoming > cap - queued;
 }
 
 // Aspect-fit (mesma regra do present: maior retangulo com o aspecto
@@ -409,7 +457,7 @@ struct CutsceneRing {
 // ------------------------------------------------------------------
 // Gate shadow->serve + fallback. Serve exige TODOS: caminho ativo
 // (auto_default rt69 tudo-combinada, sem flag manual, ou serve_flag),
-// prova rt73 (acima: >=10 observados, >=6 e >=60% limpos, frame
+// prova rt73/rt75 (acima: >=5 observados, >=3 e >=60% limpos, frame
 // corrente limpo, dims estaveis, hash nao-degenerado, indice
 // monotonico em todos os observados), sem fallback latched.
 // Falha dura (dims/hash/indice/kill/tempestade serr) latcha
@@ -552,8 +600,8 @@ struct CutsceneGate {
       latch(CutsceneFallback::Serr);
       return false;
     }
-    // rt73 prova antecipada + histerese (ver constantes): prova
-    // com amostra >=10, >=6 limpos, >=60% limpos na janela e o
+    // rt73/rt75 prova antecipada + histerese (ver constantes):
+    // prova com amostra >=5, >=3 limpos, >=60% na janela e o
     // frame corrente limpo; provado, so revoga abaixo de 50%
     // (sem latch: guest volta e a janela pode reprovar). Sem
     // isso o padrao real 6/10 do log rt72 nunca servia e a

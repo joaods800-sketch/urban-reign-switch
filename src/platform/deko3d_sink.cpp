@@ -320,6 +320,8 @@ struct Deko3dSink::Impl {
     uint64_t rt74_tier3_ok = 0, rt74_tier3_fail = 0;
     uint64_t rt74_hot = 0, rt74_cache = 0, rt74_var = 0;
     uint64_t rt74_zskip = 0, rt74_readskip = 0, rt74_trim = 0;
+    uint64_t rt75_spr_ref = 0, rt75_varev_blk = 0;
+    uint64_t rt75_shelf_px = 0, rt75_shelf_calls = 0;
     uint64_t rt68_wo = 0, rt68_wo_px = 0, rt68_wo_fb = 0;
     uint64_t rt68_wo_skip = 0, rt68_wo_flush = 0;
     uint64_t rt68_clip_full = 0;
@@ -1677,6 +1679,10 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt74_zskip = s.rt74_fb_zskip;
   cur.rt74_readskip = s.rt74_barrier_read_skip;
   cur.rt74_trim = s.rt74_fb_trim;
+  cur.rt75_spr_ref = s.rt75_sprite_exact_refused;
+  cur.rt75_varev_blk = s.rt75_varev_blocked_pend;
+  cur.rt75_shelf_px = s.rt75_shelf_mat_px;
+  cur.rt75_shelf_calls = s.rt75_shelf_mat_calls;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1737,7 +1743,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt74 id=rt74-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt75 id=rt75-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1795,7 +1801,10 @@ int Deko3dSink::format_window(char* buf, int size,
       "wrongkey%llu/staleempty%llu/bootseed%llu/bootkb%llu "
       "rt74_win=tier3ok%llu/tier3fail%llu/hotevict%llu/"
       "refcache%llu/varevict%llu/fbzskip%llu/readskip%llu/"
-      "fbtrim%llu",
+      "fbtrim%llu "
+      "rt75_win=sprite_exact_refused%llu/varev_blocked_pend%llu/"
+      "shelf_mat_px%llu/shelf_mat_calls%llu/unrep_px%llu/"
+      "crash_watch_seq%llu/crash_watch_submits%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -2074,7 +2083,16 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt74_var, pr.rt74_var),
       (unsigned long long)d(cur.rt74_zskip, pr.rt74_zskip),
       (unsigned long long)d(cur.rt74_readskip, pr.rt74_readskip),
-      (unsigned long long)d(cur.rt74_trim, pr.rt74_trim));
+      (unsigned long long)d(cur.rt74_trim, pr.rt74_trim),
+      (unsigned long long)d(cur.rt75_spr_ref, pr.rt75_spr_ref),
+      (unsigned long long)d(cur.rt75_varev_blk,
+                            pr.rt75_varev_blk),
+      (unsigned long long)d(cur.rt75_shelf_px, pr.rt75_shelf_px),
+      (unsigned long long)d(cur.rt75_shelf_calls,
+                            pr.rt75_shelf_calls),
+      (unsigned long long)occ.unrepresented_px,
+      (unsigned long long)im.seq,
+      (unsigned long long)s.submits);
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -2148,6 +2166,21 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     if (real_segs > 0) {
       ++stats.rt47_blend_refused;
       stats.rt47_blend_refused_segs += real_segs;
+      return GpuSinkRefusal::BlendReal;
+    }
+  }
+  // rt75 defesa: sprite dual C>128 nunca entra no exact
+  // feedback (snapshot pre-seg embaralha menu/HUD/Capcom);
+  // o gate do core ja manda CPU, aqui recusa contada p/
+  // replay CPU se algum caminho desviar. Tri segue exact.
+  if (plan.sprite_quads && stats.rt11_blend_c128_ok == 0) {
+    uint64_t spr_dual = 0;
+    for (const GpuSegState& g : plan.tri_segs)
+      if (gs_alpha_blend_class(g.abe, g.alpha_reg,
+                               plan.frame_psm) == 1)
+        ++spr_dual;
+    if (spr_dual > 0) {
+      ++stats.rt75_sprite_exact_refused;
       return GpuSinkRefusal::BlendReal;
     }
   }
@@ -2741,11 +2774,22 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         // So pend (bind nao submetido) + chave nova protegem.
         std::vector<uint64_t> prot = pend_texes;
         prot.push_back(tkey);
-        for (uint64_t old_key : stale_variants)
+        // rt75: variante referenciada por draw pendente
+        // (seg nao submetido, tex_key gravado) nunca sai,
+        // mesmo se pend_texes divergir do lote.
+        for (const Seg& sg : pend_segs)
+          if (sg.tex_key != 0) prot.push_back(sg.tex_key);
+        for (uint64_t old_key : stale_variants) {
+          bool pend_ref = false;
+          for (uint64_t k : prot) pend_ref = pend_ref || k == old_key;
+          if (pend_ref && old_key != tkey &&
+              atlas.find_peek(old_key))
+            ++stats.rt75_varev_blocked_pend;
           if (atlas.evict_key(old_key, prot)) {
             ++stats.rt26_variant_evict;
             ++stats.rt74_variant_evict;
           }
+        }
         stats.atlas_evictions = atlas.evictions;
       }
     }
@@ -2871,6 +2915,8 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
                        int64_t(plan.texture.upload_h()));
     stats.rt26_hot_pinned = hot_texes.items.size();
     stats.rt29_hot_blocked = atlas.hot_blocked;
+    stats.rt75_shelf_mat_px = atlas.shelf_materialized_px;
+    stats.rt75_shelf_mat_calls = atlas.shelf_materialize_calls;
     // rt29 decode sob demanda: residente subido nao precisa
     // de pixel (flush so le cache p/ slot nao-subido); o
     // decode incondicional pre-atlas custava 1100-1500

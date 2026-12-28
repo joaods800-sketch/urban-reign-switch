@@ -4593,6 +4593,32 @@ int main() {
     CHECK(occ.free_px == 256*256 - 240*240 - 16*240 -
                               240*16 - 16*16);
   }
+  { // rt75 shelf occ baixa free0 (4csu occ23): shelf lota
+    // por altura com 77% nao representado; materializa o
+    // exato (atlas-slots) e best-fit usa antes de evictar.
+    GpuTexAtlasT<256,256> at; at.shelf_mode = true;
+    CHECK(at.alloc(11, 200, 200) != nullptr);
+    CHECK(at.alloc(22, 100, 10) != nullptr);  // wrap linha
+    auto occ0 = at.occupancy();
+    CHECK(occ0.free_px == 0 && occ0.unrepresented_px > 0);
+    // 100x100 nao cabe nas pecas, mas materializa o livre.
+    CHECK(at.alloc(33, 100, 100) == nullptr);
+    auto occ = at.occupancy();
+    CHECK(at.shelf_materialize_calls == 1);
+    CHECK(at.shelf_materialized_px > 0);
+    CHECK(occ.unrepresented_px == 0);
+    CHECK(occ.live_px + occ.free_px == 256*256);
+    CHECK(occ.largest_free_px > 0);
+    CHECK(at.evictions == 0);  // ninguem expulso c/ livre
+    CHECK(at.alloc(44, 50, 50) != nullptr);  // faixa direita
+    occ = at.occupancy();
+    CHECK(occ.live_px + occ.free_px == 256*256);
+    // rt75 varevict: variante em draw pendente protegida.
+    CHECK(!at.evict_key(11, {11, 44}));
+    CHECK(at.find_peek(11) != nullptr);
+    CHECK(at.evict_key(11, {44}));
+    CHECK(at.find_peek(11) == nullptr);
+  }
   { // rt74 tier final: assemble protegido falha (quente),
     // allow_hot pos-flush aloca evictando quente; sem a flag
     // segue contido (rollback, vitima viva).

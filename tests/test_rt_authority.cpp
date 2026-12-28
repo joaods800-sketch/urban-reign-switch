@@ -92,5 +92,16 @@ int main() {
   CHECK(rt70_dual_divert_ok(1, 0, -1));  // sink decide/recusa contado
   CHECK(rt70_dual_divert_ok(1, 1, 0));
   CHECK(rt70_dual_divert_ok(1, -1, 0));
+  // rt75: sprite dual C>128 CPU (rt69 menu/HUD/Capcom);
+  // tri dual segue exact; sonda ok desvia sprite.
+  CHECK(rt75_dual_sprite_cpu(1, true, 0));
+  CHECK(!rt75_dual_sprite_cpu(1, false, 0));  // tri combate
+  CHECK(!rt75_dual_sprite_cpu(1, true, 1));
+  CHECK(!rt75_dual_sprite_cpu(1, true, -1));
+  CHECK(!rt75_dual_sprite_cpu(0, true, 0));
+  CHECK(!rt75_dual_sprite_cpu(2, true, 0));
+  CHECK(rt75_window_ok(0, 0, 0, 0));
+  CHECK(!rt75_window_ok(1, 0, 0, 0));
+  CHECK(!rt75_window_ok(0, 1, 0, 0));
   return TEST_RESULT();
 }

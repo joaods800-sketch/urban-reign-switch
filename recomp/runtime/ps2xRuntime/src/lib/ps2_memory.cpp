@@ -14,6 +14,7 @@
 #include "ur_novo/gs/produtor_rt70.hpp" // rt70 frente B rastreio produtor
 #include "ur_novo/gs/produtor_rt73.hpp" // rt73 frente B causas quit conjunto
 #include "ur_novo/gs/produtor_rt74.hpp" // rt74 frente B defer claim/gate/unmask
+#include "ur_novo/gs/produtor_rt75.hpp" // rt75 frente B crash abertura/quit conjunto
 
 // Defined in gs/gs_frontend.cpp: replays GIF data deferred at a stalled GS SIGNAL.
 void ps2xGsReleaseStall();
@@ -473,6 +474,20 @@ namespace
     std::atomic<uint64_t> g_rt74DeferClaim{0},
         g_rt74DeferStranded{0}, g_rt74GateRecheckHeld{0},
         g_rt74DstatUnmaskDispatch{0};
+    // rt75 frente B (log 4csu crash abertura pos-Capcom
+    // 13,41 s, quit nao exercitado): (1) conclusao DMAC/
+    // D_STAT/STR/TADR sob um mutex recursivo unico -- rt74
+    // so serializava emit x emit e o map m_ioRegisters era
+    // mexido por EE/present/IPU/VIF/SIF sem lock (UB);
+    // (2) geracao CHCR por canal: flush defer velho nao
+    // zera TADR nem limpa STR de DMA novo comecado apos
+    // give-up do STR guard; (4) unmask nao duplica causa
+    // ja pendente. Audio intocado.
+    std::recursive_mutex g_rt75DmacMutex;
+    std::atomic<uint32_t> g_rt75ChcrGen[3] = {{0u}, {0u}, {0u}};
+    std::atomic<uint32_t> g_rt75DeferGen[3] = {{0u}, {0u}, {0u}};
+    std::atomic<uint64_t> g_rt75DeferPreserved{0},
+        g_rt75DstatUnmaskDupSkip{0}, g_rt75WorkerRecheckHeld{0};
     // rt73 frente B contadores por causa (hang-diag rt73quit):
     // SIGNAL sobrescrito metade alta, STR/TADR defer segurado
     // por fila/handler, VIF0 adiado, freeze ring precoce.
@@ -2325,6 +2340,14 @@ void ps2xRaiseIntcStat(uint32_t bits) noexcept
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
     ps2xRt69FlushDeferredDmac(*this); // rt69 conclusao DMA real
+    // rt75: escrita CHCR = canal reutilizado; flush defer
+    // velho (gate segurado + give-up) preserva STR/TADR.
+    if (address == 0x10009000u)
+        g_rt75ChcrGen[0].fetch_add(1u, std::memory_order_acq_rel);
+    else if (address == 0x1000A000u)
+        g_rt75ChcrGen[1].fetch_add(1u, std::memory_order_acq_rel);
+    else if (address == 0x10008000u)
+        g_rt75ChcrGen[2].fetch_add(1u, std::memory_order_acq_rel);
     if (address == 0x10009000u)  // rt69 latch CHCR VIF1
         g_rt69Vif1ChcrMs.store(rt68NowMs(), std::memory_order_relaxed);
     if (address == 0x1000A000u) {  // rt68 quit6 latch CHCR GIF
@@ -2473,6 +2496,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address == 0x1000E010u)
     {
+        // rt75: RMW D_STAT + dispatch sob o lock de conclusao
+        // (present/IPU concluem em paralelo); clearLatch do
+        // scheduler fica fora do lock, abaixo.
+        std::unique_lock<std::recursive_mutex> dmacLock(g_rt75DmacMutex);
         const uint32_t current = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
         uint32_t status = current & 0x3FFu;
         uint32_t mask = (current >> 16) & 0x3FFu;
@@ -2497,6 +2524,25 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             for (uint32_t cause = 0; cause < 10u; ++cause)
                 if ((dispatch & (1u << cause)) != 0u)
                 {
+                    // rt75: causa ja na fila de concluidas nao
+                    // re-enfileira (handler 2x, 2a lendo o DMA
+                    // seguinte). Latch ja consumido pelo
+                    // scheduler segue teto declarado.
+                    bool alreadyPending = false;
+                    {
+                        std::lock_guard<std::mutex> qLock(
+                            m_completedDmacMutex);
+                        for (uint32_t queued : m_completedDmacCauses)
+                            if (queued == cause)
+                                alreadyPending = true;
+                    }
+                    if (!ur::gs::rt75::dstat_unmask_should_queue(
+                            alreadyPending))
+                    {
+                        g_rt75DstatUnmaskDupSkip.fetch_add(
+                            1u, std::memory_order_relaxed);
+                        continue;
+                    }
                     queueCompletedDmacCause(cause);
                     g_rt74DstatUnmaskDispatch.fetch_add(
                         1u, std::memory_order_relaxed);
@@ -2510,6 +2556,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         // that handler first, so the 97-macroblock part converted macroblocks 0-96 into the end of the picture: every
         // FMV frame after the first came out shifted, with a black band (docs/PROGRESS.md §92). PS2X_DMAC_CLEAR_LATCH=0
         // turns it off.
+        dmacLock.unlock(); // rt75 scheduler fora do lock
         static const bool clearLatch = [] { const char *v = std::getenv("PS2X_DMAC_CLEAR_LATCH"); return !v || *v != '0'; }();
         if (clearLatch && (value & 0x3FFu) != 0u)
             ps2xEeClearLatchedDmac(value & 0x3FFu);
@@ -3414,6 +3461,10 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
 
 void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 {
+    // rt75: map m_ioRegisters sob lock unico de conclusao
+    // (EE/present/IPU/VIF/SIF/scratchpad chamam daqui;
+    // rt74 so serializava emit x emit = UB no filme 4csu).
+    std::lock_guard<std::recursive_mutex> dmacLock(g_rt75DmacMutex);
     static constexpr uint32_t kDStat = 0x1000E010u;
     m_ioRegisters[channelBase] &= ~0x100u;
 
@@ -3685,6 +3736,7 @@ void PS2Memory::processPendingTransfers()
 
     auto raiseDStatChannel = [&](uint32_t channelBit)
     {
+        std::lock_guard<std::recursive_mutex> dmacLock(g_rt75DmacMutex); // rt75
         uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
         dstat |= (1u << channelBit);
 
@@ -3709,6 +3761,7 @@ void PS2Memory::processPendingTransfers()
         {
             g_rt69DeferCount[1].fetch_add(1u, std::memory_order_acq_rel); // rt74 claim atomico
             g_rt69DeferPending.fetch_or(0x2u, std::memory_order_relaxed);
+            g_rt75DeferGen[1].store(g_rt75ChcrGen[1].load(std::memory_order_acquire), std::memory_order_release); // rt75
             g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
         }
         else
@@ -3729,6 +3782,7 @@ void PS2Memory::processPendingTransfers()
         {
             g_rt69DeferCount[2].fetch_add(1u, std::memory_order_acq_rel); // rt74 claim atomico
             g_rt69DeferPending.fetch_or(0x4u, std::memory_order_relaxed);
+            g_rt75DeferGen[2].store(g_rt75ChcrGen[2].load(std::memory_order_acquire), std::memory_order_release); // rt75
             g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
             g_rt73DeferVif0.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -3746,6 +3800,7 @@ void PS2Memory::processPendingTransfers()
         {
             g_rt69DeferCount[0].fetch_add(1u, std::memory_order_acq_rel); // rt74 claim atomico
             g_rt69DeferPending.fetch_or(0x1u, std::memory_order_relaxed);
+            g_rt75DeferGen[0].store(g_rt75ChcrGen[0].load(std::memory_order_acquire), std::memory_order_release); // rt75
             g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
         }
         else
@@ -3842,6 +3897,19 @@ void ps2xRt69FlushDeferredDmac(PS2Memory &memory)
                 1u, std::memory_order_relaxed);
             continue;
         }
+        // rt75: recheck do worker colado no claim (rt74 so
+        // recheckava SIGNAL/handler; lote novo comecando
+        // entre a amostra e o claim soltava cedo).
+        const bool workerBusyNow = ch.idx == 0
+            ? ps2x::asyncvif::vu1Busy(memory)
+            : ps2x::asyncvif::pipelineBusy(memory);
+        if (ur::gs::rt75::gate_worker_recheck_hold(
+                workerBusyNow))
+        {
+            g_rt75WorkerRecheckHeld.fetch_add(
+                1u, std::memory_order_relaxed);
+            continue;
+        }
         // rt74 claim atomico: exchange leva n, concorrente
         // leva 0 -- flush nunca passa de set. Encalhado
         // (count sem pending) contado na recuperacao.
@@ -3859,13 +3927,47 @@ void ps2xRt69FlushDeferredDmac(PS2Memory &memory)
                                      std::memory_order_acq_rel);
         g_rt74DeferClaim.fetch_add(n, std::memory_order_relaxed);
         {
-            // Emissao serializada EE x present: complete
-            // mexe em m_ioRegisters (map) e na fila de causas.
-            std::lock_guard<std::mutex> emit(
-                g_rt74DeferEmitMutex);
-            for (uint32_t i = 0; i < n; ++i)
-                memory.completeDmacChannel(ch.base, ch.cause);
-            memory.m_ioRegisters[ch.base + 0x20u] = 0u;
+            // Emissao serializada EE x present sob o lock
+            // rt75 de conclusao (map + fila de causas).
+            std::lock_guard<std::recursive_mutex> emit(
+                g_rt75DmacMutex);
+            // rt75: canal reutilizado desde o set (CHCR novo
+            // apos give-up) = preserva STR/TADR do DMA novo;
+            // D_STAT + causa do DMA velho seguem (conclusao
+            // real). Sem reuso: complete normal + TADR=0.
+            const bool preserve =
+                ur::gs::rt75::defer_preserve_channel(
+                    g_rt75DeferGen[ch.idx].load(
+                        std::memory_order_acquire),
+                    g_rt75ChcrGen[ch.idx].load(
+                        std::memory_order_acquire));
+            if (preserve)
+            {
+                g_rt75DeferPreserved.fetch_add(
+                    n, std::memory_order_relaxed);
+                static constexpr uint32_t kDStat75 = 0x1000E010u;
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    uint32_t dstat = memory.m_ioRegisters.count(
+                        kDStat75)
+                        ? memory.m_ioRegisters[kDStat75] : 0u;
+                    dstat |= 1u << ch.cause;
+                    const uint32_t st = dstat & 0x3FFu;
+                    const uint32_t mk = (dstat >> 16u) & 0x3FFu;
+                    if ((st & mk) != 0u)
+                        dstat |= 1u << 31u;
+                    else
+                        dstat &= ~(1u << 31u);
+                    memory.m_ioRegisters[kDStat75] = dstat;
+                    memory.queueCompletedDmacCause(ch.cause);
+                }
+            }
+            else
+            {
+                for (uint32_t i = 0; i < n; ++i)
+                    memory.completeDmacChannel(ch.base, ch.cause);
+                memory.m_ioRegisters[ch.base + 0x20u] = 0u;
+            }
         }
         g_rt69DeferFlush.fetch_add(n, std::memory_order_relaxed);
     }
@@ -5133,6 +5235,30 @@ void ps2xRt74QuitDiag(char *out, size_t outSize)
                 std::memory_order_relaxed)),
         static_cast<unsigned long long>(
             g_rt74DstatUnmaskDispatch.load(
+                std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt69DeferSet.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt69DeferFlush.load(std::memory_order_relaxed)));
+}
+// rt75 contadores por causa p/ hang-diag (so leitura):
+// canal preservado no flush, dup de unmask evitado,
+// recheck do worker. Invariante defer_flush<=defer_set.
+void ps2xRt75QuitDiag(char *out, size_t outSize)
+{
+    std::snprintf(
+        out, outSize,
+        "rt75quit(defer_preserved=%llu "
+        "dstat_unmask_dup_skip=%llu worker_recheck_held=%llu "
+        "defer_set=%llu defer_flush=%llu)",
+        static_cast<unsigned long long>(
+            g_rt75DeferPreserved.load(
+                std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt75DstatUnmaskDupSkip.load(
+                std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt75WorkerRecheckHeld.load(
                 std::memory_order_relaxed)),
         static_cast<unsigned long long>(
             g_rt69DeferSet.load(std::memory_order_relaxed)),

@@ -104,16 +104,19 @@ bool shadow_enabled() {
 /* --- rt69 frente C: cutscene ring + CSC shader + present direto ---
  * rt69 tudo-combinada: caminho ATIVO por default, sem flag manual
  * (Joao: implementar tudo): decode full-frame + ring em shadow e
- * present do ring SO apos o gate provar (rt73: amostra >=10,
- * >=6 e >=60% limpos, corrente limpo; janela cheia 30 a 5,3
- * pics/s do log rt72 nunca enchia -- win=6/10 why=gate_window)
+ * present do ring SO apos o gate provar (rt75: amostra >=5,
+ * >=3 e >=60% limpos, corrente limpo; rt73 amostra 10 ainda
+ * travava na carga do log rt74 4csu -- feed pos-Capcom aos
+ * ~11 s, census pics=6 win=3/5 why=gate_window pushed=0
+ * pres=0, sessao morreu antes do 10o observado)
  * (dims/hash/indice integros, serr de emenda dropado); antes disso e em qualquer falha o
  * guest apresenta (L2, fallback livre). Arquivo ao lado do NRO:
  * moviedirect.shadow = shadow-only (nunca serve);
  * moviedirect.serve = explicito (idem default). Kill-switch
  * moviedirect.off / movienative.off vence tudo. Env
  * URBAN_MOVIE_DIRECT=shadow|serve|0 (teste host). */
-bool g_movie_known = false;
+std::once_flag g_movie_flags_once;  /* rt75: init sem corrida
+ * present(EE/poll) x worker(prewarm) x feed(EE) */
 ur::present::CutsceneGate g_movie_gate;
 std::mutex g_movie_mu;
 ur::present::CutsceneRing g_movie_ring;
@@ -142,7 +145,7 @@ uint64_t g_movie_shadow_drop = 0;
 uint64_t g_movie_serr_drop = 0;
 /* rt70: fila de entrada estourou sem supply nativo -> feed morto
  * ate o proximo reset/filme, fallback nomeado queue_overflow. */
-bool g_movie_feed_dead = false;
+std::atomic<bool> g_movie_feed_dead{false};  /* rt75: lido sem trava no feed_wanted */
 uint64_t g_movie_feed_dead_events = 0;
 /* rt73: worker pre-aquecido pelo poll do present antes do 1o
  * frame (feed mais cedo: spawn do decoder fora do caminho do
@@ -158,8 +161,7 @@ uint64_t movie_now_us() {
         .count();
 }
 void movie_flags_init() {
-    if (g_movie_known) return;
-    g_movie_known = true;
+    std::call_once(g_movie_flags_once, [] {
     const char *env = getenv("URBAN_MOVIE_DIRECT");
     if (env && strcmp(env, "shadow") == 0) g_movie_gate.shadow_flag = true;
     if (env && strcmp(env, "serve") == 0) g_movie_gate.serve_flag = true;
@@ -172,6 +174,7 @@ void movie_flags_init() {
      * o serve; sem nenhuma flag, auto serve apos gate provado. */
     if (!g_movie_gate.shadow_flag || g_movie_gate.serve_flag)
         g_movie_gate.auto_default = true;
+    });
 }
 bool movie_shadow_on() {
     movie_flags_init();
@@ -187,9 +190,19 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
     if (fps > 1.0) g_movie_ring.set_frame_rate(fps);
     const int64_t pts = (int64_t)g_movie_frame_index *
                         g_movie_ring.frame_dur_us;
-    const uint64_t hash = ur::present::cutscene_frame_hash(
-        f.y.data(), f.u.data(), f.v.data(), (uint32_t)f.width,
-        (uint32_t)f.height);
+    /* rt75: planos validados ANTES do hash (hash le w*h/cw*ch;
+     * dims lixo/plano curto na carga liam fora do vetor no
+     * worker e o gate so conferia dims depois). Invalido =
+     * hash 0: observe latcha nomeado (bad_dims/hash_degenerate),
+     * nunca Push, guest segue (L2). */
+    const bool planes_ok = ur::present::cutscene_planes_ok(
+        (uint32_t)f.width, (uint32_t)f.height, f.y.size(),
+        f.u.size(), f.v.size());
+    const uint64_t hash =
+        planes_ok ? ur::present::cutscene_frame_hash(
+                        f.y.data(), f.u.data(), f.v.data(),
+                        (uint32_t)f.width, (uint32_t)f.height)
+                  : 0;
     const uint64_t mono = movie_now_us();
     if (!g_movie_anchored) {
         g_movie_clock.anchor(pts, mono);
@@ -206,7 +219,9 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
      * derruba serve_on: a acao vira drop contado, nunca Push. */
     if (g_movie_producer.observe_once(
             g_movie_gate, g_movie_frame_index, (uint32_t)f.width,
-            (uint32_t)f.height, hash, serr_total - g_movie_last_serr,
+            (uint32_t)f.height, hash,
+            ur::present::cutscene_serr_delta(serr_total,
+                                             g_movie_last_serr),
             mono))
         g_movie_last_serr = serr_total;
     switch (g_movie_producer.action(g_movie_gate)) {
@@ -230,12 +245,22 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
                             * hold passar de 2 s o poll latcha
                             * guest_left e o retry descarta em
                             * shadow (fallback guest destrava) */
-        if (pr == ur::present::CutscenePush::Ok && slot >= 0) {
+        if (pr == ur::present::CutscenePush::Ok && slot >= 0 &&
+            planes_ok) {
+            /* rt75: copia exata ysz/csz/csz (layout empacotado
+             * que o present le); vetor com padding deslocaria
+             * U/V no present. */
+            const size_t ysz = size_t(f.width) * size_t(f.height);
+            const size_t csz = size_t((f.width + 1) / 2) *
+                               size_t((f.height + 1) / 2);
             auto &dst = g_movie_planes[slot];
             dst.clear();
-            dst.insert(dst.end(), f.y.begin(), f.y.end());
-            dst.insert(dst.end(), f.u.begin(), f.u.end());
-            dst.insert(dst.end(), f.v.begin(), f.v.end());
+            dst.insert(dst.end(), f.y.begin(),
+                       f.y.begin() + (ptrdiff_t)ysz);
+            dst.insert(dst.end(), f.u.begin(),
+                       f.u.begin() + (ptrdiff_t)csz);
+            dst.insert(dst.end(), f.v.begin(),
+                       f.v.begin() + (ptrdiff_t)csz);
         } else {
             ++g_movie_shadow_drop;  /* BadDims/StaleGen: contado */
         }
@@ -247,7 +272,7 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
     return true;
 }
 void movie_reset_locked() {
-    g_movie_feed_dead = false;  /* rt70: filme novo rearma o feed */
+    g_movie_feed_dead.store(false);  /* rt70: filme novo rearma */
     g_movie_prewarm.store(0);   /* rt73: prewarm por filme */
     g_movie_ring.bump_generation();
     g_movie_gate.new_movie();
@@ -601,48 +626,46 @@ extern "C" void ps2_ipu_native_set_quant(int nonintra, const uint8_t *matrix_ras
 }
 
 extern "C" void ps2_ipu_native_feed_bits(const uint8_t *base, uint64_t from_bit, uint64_t to_bit) {
-    uint64_t b = from_bit;
-    if (to_bit <= b) return;
+    if (to_bit <= from_bit) return;
     if (!ps2_ipu_native_enabled() && !shadow_enabled() &&
         !movie_shadow_on())
         return;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0) &&
-            !shadow_enabled() && !movie_shadow_on())
-            return;
-        /* rt68 cap fila shadow + rt70 idem p/ o ring do filme:
-         * estouro desliga o feed contado com fallback nomeado,
-         * nunca bloqueia o guest nem cresce sem teto. */
-        if (!ps2_ipu_native_enabled() &&
-            (shadow_enabled() || movie_shadow_on()) &&
-            g_input.size() > kShadowQueueCapBytes) {
-            if (shadow_enabled()) {
-                g_shadow_killed = true;
-                ++g_shadow_dropped;
-            }
-            if (movie_shadow_on() && !g_movie_feed_dead) {
-                g_movie_feed_dead = true;
-                ++g_movie_feed_dead_events;
-                std::lock_guard<std::mutex> mlk(g_movie_mu);
-                g_movie_gate.latch(
-                    ur::present::CutsceneFallback::QueueOverflow);
-            }
-            g_input.clear();
-            return;
-        }
-    }
     /* Feed the engine: accumulate bits into whole bytes (same MSB-first
      * bitstream the IPU reads) and hand them to the worker thread. */
-    ensure_worker();
     std::vector<uint8_t> bytes;
     pack_bits(base, from_bit, to_bit, g_acc_byte, g_acc_bits,
               [&bytes](uint8_t byte) { bytes.push_back(byte); });
-    if (!bytes.empty()) {
-        std::lock_guard<std::mutex> lk(g_mu);
-        g_input.insert(g_input.end(), bytes.begin(), bytes.end());
-        g_cv_in.notify_one();
+    if (bytes.empty()) return;
+    ensure_worker();
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!ps2_ipu_native_should_feed(1, g_disabled ? 1 : 0) &&
+        !shadow_enabled() && !movie_shadow_on())
+        return;
+    /* rt68 cap fila shadow + rt70 idem p/ o ring do filme:
+     * estouro desliga o feed contado com fallback nomeado,
+     * nunca bloqueia o guest nem cresce sem teto. rt75: o cap
+     * conta o chunk que ENTRA (antes so a fila pre-append: um
+     * DMA grande na carga estourava num append so). */
+    if (!ps2_ipu_native_enabled() &&
+        (shadow_enabled() || movie_shadow_on()) &&
+        ur::present::cutscene_feed_overflow(
+            g_input.size(), bytes.size(), kShadowQueueCapBytes)) {
+        if (shadow_enabled()) {
+            g_shadow_killed = true;
+            ++g_shadow_dropped;
+        }
+        if (movie_shadow_on() && !g_movie_feed_dead.load()) {
+            g_movie_feed_dead.store(true);
+            ++g_movie_feed_dead_events;
+            std::lock_guard<std::mutex> mlk(g_movie_mu);
+            g_movie_gate.latch(
+                ur::present::CutsceneFallback::QueueOverflow);
+        }
+        g_input.clear();
+        return;
     }
+    g_input.insert(g_input.end(), bytes.begin(), bytes.end());
+    g_cv_in.notify_one();
 }
 
 extern "C" uint64_t ps2_ipu_native_tap_bits(void) {
@@ -771,7 +794,7 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             "feed_dead=%llu why=%s idx=%llu rt72c=1 "
             "rt73c=1 prewarm=%d seen_tot=%llu clean_tot=%llu "
             "prove_at=%lld prove_ev=%llu revoke_ev=%llu "
-            "rt74c=1 frame_age_ms=%lld",
+            "rt74c=1 frame_age_ms=%lld rt75c=1",
             g_movie_gate.shadow_on() ? 1 : 0,
             g_movie_gate.serve_flag ? 1 : 0,
             g_movie_gate.auto_default ? 1 : 0,
@@ -866,7 +889,7 @@ extern "C" int ps2_ipu_native_enabled(void) {
 extern "C" int ps2_movie_direct_feed_wanted(void) {
     return ur::present::cutscene_feed_wanted(
                ps2_ipu_native_enabled() != 0, shadow_enabled(),
-               movie_shadow_on(), g_movie_feed_dead)
+               movie_shadow_on(), g_movie_feed_dead.load())
                ? 1
                : 0;
 }
@@ -1088,7 +1111,15 @@ extern "C" int ps2_movie_direct_poll(const uint8_t **y, const uint8_t **u,
     const auto &planes = g_movie_planes[slot];
     const size_t ysz = size_t(s.w) * s.h;
     const size_t csz = size_t((s.w + 1) / 2) * ((s.h + 1) / 2);
-    if (planes.size() < ysz + 2 * csz) return 0;
+    if (planes.size() < ysz + 2 * csz) {
+        /* rt75: plano curto no slot nao pode virar why=serving
+         * com pres congelado (poll ja contou PresentNew e sem
+         * present_done o fence nunca anda): latch nomeado,
+         * guest volta (L2) e o census diz bad_dims. Com a
+         * validacao pre-hash isto e so cinto de seguranca. */
+        g_movie_gate.latch(ur::present::CutsceneFallback::BadDims);
+        return 0;
+    }
     *y = planes.data();
     *u = planes.data() + ysz;
     *v = planes.data() + ysz + csz;

@@ -60,6 +60,7 @@ void ps2xRt71ClearFreezeRing(); // rt71 fim do episodio
 uint64_t ps2xRt73FreezeRingEarly(); // rt73 freeze >=1s
 void ps2xRt73QuitDiag(char *out, size_t outSize); // rt73 causas
 void ps2xRt74QuitDiag(char *out, size_t outSize); // rt74 causas
+void ps2xRt75QuitDiag(char *out, size_t outSize); // rt75 causas
 namespace ps2x::iop { // rt70 SIF/IOP/ADX sem flush
 uint64_t rt70IopRunAgeMs();
 void rt70IopDiag(char *out, size_t outSize);
@@ -4431,6 +4432,7 @@ void PS2Runtime::run()
                 char sifDiag70[1024], rt70Diag[8192], iopDiag70[1536]; // rt73 +rt73iop
                 char rt73QuitDiag[512]; // rt73 causas
                 char rt74QuitDiag[512]; // rt74 causas
+                char rt75QuitDiag[512]; // rt75 causas
                 char freezeDiag[4096] = "";
                 ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
                 ps2xRt68TraceDiag(ringDiag, sizeof(ringDiag));
@@ -4442,6 +4444,7 @@ void PS2Runtime::run()
                 ps2x::iop::rt70IopDiag(iopDiag70, sizeof(iopDiag70));
                 ps2xRt73QuitDiag(rt73QuitDiag, sizeof(rt73QuitDiag));
                 ps2xRt74QuitDiag(rt74QuitDiag, sizeof(rt74QuitDiag));
+                ps2xRt75QuitDiag(rt75QuitDiag, sizeof(rt75QuitDiag));
                 {
                     const uint64_t now70 = rt69NowMs();
                     int used70 = std::snprintf(
@@ -4648,7 +4651,7 @@ void PS2Runtime::run()
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
                     "threads[%s]) rt68quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu vsint=%llu cdwake=%llu vsint_masked_skip=%llu wake_no_source_skip=%llu) rt68quit3(gif_age_s=%lld dma_age_s=%lld cd_no_stream_skip=%llu cd_not_paused_skip=%llu) "
                     "rt68wait(imr=0x%llx siglblid=0x%llx same_pc_lines=%llu) rt68diag(sem[%s] evf[%s]) "
-                    "rt70sif(notify=%llu rpc=%llu rpc_nowait=%llu notify_age_ms=%llu rpc_age_ms=%llu) rt70wait=%s %s %s %s %s %s %s %s %s %s %s %s rt70freeze(%s)",
+                    "rt70sif(notify=%llu rpc=%llu rpc_nowait=%llu notify_age_ms=%llu rpc_age_ms=%llu) rt70wait=%s %s %s %s %s %s %s %s %s %s %s %s %s rt70freeze(%s)",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
@@ -4709,7 +4712,7 @@ void PS2Runtime::run()
                     static_cast<unsigned long long>(rt69NowMs() - g_rt69RpcMs.load(std::memory_order_relaxed)),
                     rt70Wait, stallDiag, cdDiag, schedDiag, audioDiag,
                     ioDiag, ringDiag, sifDiag70, rt70Diag, iopDiag70,
-                    rt73QuitDiag, rt74QuitDiag, freezeDiag);
+                    rt73QuitDiag, rt74QuitDiag, rt75QuitDiag, freezeDiag);
 #if defined(PLATFORM_SWITCH)
                 urban::log::write(urban::log::Category::Run, urban::log::Level::Info, line);
 #else

@@ -208,21 +208,24 @@ int main() {
   {
     CutsceneGate gate;
     gate.shadow_flag = true;
-    // rt73 prova antecipada: 9 limpos nao bastam (amostra <10),
-    // o 10o prova -- janela cheia de 30 a 5,3 pics/s era o
-    // gate_window do log rt72 (win=6/10, sessao acabou).
+    // rt75 prova antecipada: 4 limpos nao bastam (amostra <5),
+    // o 5o prova -- amostra 10 do rt73 travava na carga do
+    // log rt74 4csu (win=3/5 why=gate_window, sessao morreu
+    // antes do 10o); janela cheia de 30 era o rt72.
     for (uint64_t i = 0; i < kCutsceneGateEarlyFrames - 1; ++i)
       gate.observe_frame(i, 640, 448, 0x1000 + i, 0);
     CHECK(!gate.proven && !gate.serve_on());
     gate.observe_frame(kCutsceneGateEarlyFrames - 1, 640, 448,
                        0x2000, 0);
-    CHECK(gate.proven && gate.proven_at_total == 10);
-    CHECK(gate.prove_events == 1 && gate.total_clean == 10);
+    CHECK(gate.proven && gate.proven_at_total ==
+          int64_t(kCutsceneGateEarlyFrames));
+    CHECK(gate.prove_events == 1 &&
+          gate.total_clean == kCutsceneGateEarlyFrames);
     CHECK(!gate.serve_on());  // sem flag serve, nunca serve
     gate.serve_flag = true;
     CHECK(gate.serve_on());
     // Serr isolado (emenda do feed): frame dropado do ring,
-    // serve NAO pausa nem latcha (10/11 limpos segue provada).
+    // serve NAO pausa nem latcha (5/6 limpos segue provada).
     CHECK(!gate.observe_frame(kCutsceneGateEarlyFrames, 640, 448,
                               0x2001, 1));
     CHECK(gate.serve_on() && gate.proven);
@@ -257,7 +260,7 @@ int main() {
     CHECK(g4.shadow_on() && !g4.serve_on());
     for (uint64_t i = 0; i < kCutsceneGateEarlyFrames - 1; ++i)
       g4.observe_frame(i, 640, 448, 0x3000 + i, 0);
-    CHECK(!g4.proven && !g4.serve_on());  // 9 nao basta no auto
+    CHECK(!g4.proven && !g4.serve_on());  // 4 nao basta no auto
     g4.observe_frame(kCutsceneGateEarlyFrames - 1, 640, 448,
                      0x4000, 0);
     CHECK(g4.proven && g4.serve_on());
@@ -398,10 +401,10 @@ int main() {
   // 60 Hz, ordem do movie_on_frame rt74 (observe_once ->
   // action: serr fora do ring; limpo em shadow descarta; quem
   // prova empurra). Gate rt72 (30 cheios >=20): serve=0 na
-  // sessao inteira curta. rt73: prova no 11o observado (7/11
-  // limpos, corrente limpo), 1o servido fresco idx=10 (rt74:
-  // o proprio frame que provou), pres acompanha a chegada,
-  // serr vira repeat (PTS/sync), drop_late=0. ---
+  // sessao inteira curta. rt73 provava no 11o; rt75 prova
+  // no 6o (4/6 limpos, corrente limpo -- no 5o o corrente
+  // era serr), 1o servido fresco idx=5 (o frame que provou),
+  // pres acompanha a chegada, serr repeat (PTS/sync). ---
   {
     CutsceneRing ring; CutsceneGate g; g.auto_default = true;
     CutsceneProducer prod;
@@ -438,11 +441,11 @@ int main() {
         }
         }
         prod.commit();
-        if (i == 9) {  // ponto exato do census rt72 6qiw
+        if (i == 9) {  // ponto do census rt72 6qiw: rt75 ja serve
           win6of10_seen = g.window_clean == 6 &&
-                          g.window_seen == 10 && !g.serve_on();
+                          g.window_seen == 10 && g.serve_on();
           CHECK(std::strcmp(cutscene_why_name(g, true, 1),
-                            "gate_window") == 0);
+                            "serving") == 0);
         }
         if (g.serve_on() && serve_on_at_ms < 0)
           serve_on_at_ms = t / 1000;
@@ -482,12 +485,12 @@ int main() {
                 cutscene_why_name(g, true, 1));
     CHECK(win6of10_seen);
     CHECK(g.serve_on() && g.latched == CutsceneFallback::None);
-    CHECK(g.proven_at_total == 11);  // nao 30: serve de verdade
-    CHECK(serve_on_at_ms >= 1900 && serve_on_at_ms <= 2100);
-    CHECK(first_served_index == 10);  // quem provou, fresco
-    CHECK(ring.cnt.presented == 58);  // prova + limpos depois
+    CHECK(g.proven_at_total == 6);  // rt75: nao 11 nem 30
+    CHECK(serve_on_at_ms >= 900 && serve_on_at_ms <= 1100);
+    CHECK(first_served_index == 5);  // quem provou, fresco
+    CHECK(ring.cnt.presented == 61);  // prova + limpos depois
     CHECK(pres_at_50 > 0 && ring.cnt.presented > pres_at_50);
-    CHECK(serr_drop == 37 && shadow_drop == 6);
+    CHECK(serr_drop == 37 && shadow_drop == 3);
     CHECK(ring.cnt.drop_late == 0);
     CHECK(ring.cnt.repeats > ring.cnt.presented);  // gaps+serr
     CHECK(ring.last_presented_index == 99);
@@ -577,7 +580,8 @@ int main() {
   // com o guest_left do poll de producao a CADA tick, mono com
   // base grande (steady_clock real, nao zero). Ordem identica
   // ao movie_on_frame rt74: observe_once -> action -> push/
-  // drop -> commit. Bug rt73: guest_left por last_push=0 +
+  // drop -> commit (rt75: prova no 6o, nao no 10o do log).
+  // Bug rt73: guest_left por last_push=0 +
   // occupancy==0 latchava no 1o poll pos-prova (pushed=0
   // pres=0 why=guest_left_movie com win=24/30). rt74: frame
   // que prova empurra, pushed/pres crescem, serr vira repeat
@@ -671,13 +675,13 @@ int main() {
                 cutscene_why_name(g, true, 1));
     CHECK(old_rule_would_latch);  // reproduz a causa rt73
     CHECK(g.serve_on() && g.latched == CutsceneFallback::None);
-    CHECK(g.proven_at_total == 10);       // igual ao log
+    CHECK(g.proven_at_total == 6);        // rt75, log era 10
     CHECK(pushed_at_prove == 1);          // quem prova empurra
-    CHECK(first_served_index == 9);       // fresco, sem espera
-    CHECK(ring.cnt.pushed == 58);         // 64 limpos - 6 shadow
-    CHECK(ring.cnt.presented == 58);      // pres acompanha
+    CHECK(first_served_index == 5);       // fresco, sem espera
+    CHECK(ring.cnt.pushed == 61);         // 64 limpos - 3 shadow
+    CHECK(ring.cnt.presented == 61);      // pres acompanha
     CHECK(pres_at_50 > 0 && ring.cnt.presented > pres_at_50);
-    CHECK(serr_drop == 27 && shadow_drop == 6);
+    CHECK(serr_drop == 27 && shadow_drop == 3);
     CHECK(g.total_seen == 91 && g.total_clean == 64);
     CHECK(g.window_clean == 21 && g.window_seen == 30);
     CHECK(ring.cnt.drop_late == 0);
@@ -738,6 +742,156 @@ int main() {
     CHECK(!cutscene_guest_left(true, false, 99999999, 1));
     CHECK(!cutscene_guest_left(true, true, 99999999, 0));
     CHECK(cutscene_guest_left(true, true, 3000001, 1000000));
+  }
+  // --- rt75 sim log rt74 4csu (carga pos-Capcom): feed so
+  // ~11 s, census 12,86 s pics=6 win=3/5 seen=5 clean=3
+  // serr_drop=2 shadow_drop=3 why=gate_window pushed=0
+  // pres=0, sessao morreu 13,4 s. Pior ordem compativel com
+  // o census (C C C S S: corrente serr no 5o) + chegada
+  // 114 ms/pic (6 pics/684 ms do seg), poll 60 Hz ordem de
+  // producao: rt73 (amostra 10) nao servia na sessao; rt75
+  // prova no 6o (4/6), quem prova empurra, pushed/pres
+  // crescem, serr fora do ring vira repeat (PTS/legenda).
+  // Melhor ordem (C S C S C) prova ja no 5o (3/5). ---
+  {
+    auto run_4csu = [](const bool serr_seq[12], int n,
+                       int64_t* prove_at, uint64_t* pushed,
+                       uint64_t* pres, uint64_t* rep,
+                       uint64_t* serr_drop, uint64_t* shadow_drop,
+                       int64_t* first_idx) {
+      CutsceneRing ring; CutsceneGate g; g.auto_default = true;
+      CutsceneProducer prod;
+      ring.set_frame_rate(30000.0 / 1001.0);
+      const int64_t dur = ring.frame_dur_us;
+      const uint64_t mono0 = 100000000ull;
+      uint64_t seq = 0;
+      *serr_drop = 0; *shadow_drop = 0; *first_idx = -1;
+      int64_t next_arrival = 0;
+      int i = 0;
+      for (int64_t t = 0; i < n; t += 16667) {
+        if (t >= next_arrival) {
+          CHECK(prod.observe_once(g, uint64_t(i), 640, 448,
+                                  0x7000 + uint64_t(i),
+                                  serr_seq[i] ? 1 : 0,
+                                  mono0 + uint64_t(t)));
+          switch (prod.action(g)) {
+          case CutsceneFrameAction::SerrDrop: ++*serr_drop; break;
+          case CutsceneFrameAction::ShadowDrop:
+            ++*shadow_drop;
+            CHECK(ring.occupancy() == 0);
+            break;
+          case CutsceneFrameAction::Push: {
+            int slot = -1;
+            CHECK(ring.push(ring.gen, uint64_t(i),
+                            int64_t(i) * dur, 640, 448,
+                            0x7000 + uint64_t(i), t, &slot) ==
+                  CutscenePush::Ok);
+            break;
+          }
+          }
+          prod.commit();
+          ++i;
+          next_arrival += 114000;
+        }
+        CHECK(!prod.guest_left(g, true, mono0 + uint64_t(t)));
+        if (g.serve_on()) {
+          int slot = -1;
+          auto pol = ring.poll(t, seq, &slot);
+          if (pol == CutscenePoll::PresentNew && *first_idx < 0)
+            *first_idx = int64_t(ring.slots[slot].index);
+          ring.fence_ack(seq);
+        }
+        ++seq;
+      }
+      for (int k = 0; k < 12; ++k) {  // drena o ultimo
+        int slot = -1;
+        ring.poll(next_arrival + k * 16667, seq, &slot);
+        ring.fence_ack(seq);
+        ++seq;
+      }
+      *prove_at = g.proven_at_total;
+      *pushed = ring.cnt.pushed;
+      *pres = ring.cnt.presented;
+      *rep = ring.cnt.repeats;
+      CHECK(g.serve_on() && g.latched == CutsceneFallback::None);
+      CHECK(ring.cnt.drop_late == 0);
+      CHECK(ring.cnt.closes(ring.ready_occupancy()));
+      CHECK(std::strcmp(cutscene_why_name(g, true, 1),
+                        "serving") == 0);
+    };
+    // Pior ordem do census + continuacao no ritmo do filme.
+    const bool worst[12] = {false, false, false, true, true,
+                            false, true, false, false, true,
+                            false, false};
+    int64_t prove_at, first_idx;
+    uint64_t pushed, pres, rep, serr_drop, shadow_drop;
+    run_4csu(worst, 12, &prove_at, &pushed, &pres, &rep,
+             &serr_drop, &shadow_drop, &first_idx);
+    std::printf("rt75 log-4csu pior prove_at=%lld pushed=%llu "
+                "pres=%llu rep=%llu serr_drop=%llu "
+                "shadow_drop=%llu first_idx=%lld\n",
+                (long long)prove_at, (unsigned long long)pushed,
+                (unsigned long long)pres, (unsigned long long)rep,
+                (unsigned long long)serr_drop,
+                (unsigned long long)shadow_drop,
+                (long long)first_idx);
+    CHECK(prove_at == 6);       // 4/6: gate_window nao trava
+    CHECK(first_idx == 5);      // quem prova empurra, fresco
+    CHECK(pushed == 5 && pres == 5);  // crescem ja na carga
+    CHECK(serr_drop == 4 && shadow_drop == 3);
+    CHECK(rep > pres);          // serr/gap = repeat, PTS segue
+    // Melhor ordem compativel: prova no 5o exato do census.
+    const bool best[12] = {false, true, false, true, false,
+                           true, false, false, true, false,
+                           false, true};
+    run_4csu(best, 12, &prove_at, &pushed, &pres, &rep,
+             &serr_drop, &shadow_drop, &first_idx);
+    std::printf("rt75 log-4csu melhor prove_at=%lld pushed=%llu "
+                "pres=%llu first_idx=%lld\n",
+                (long long)prove_at, (unsigned long long)pushed,
+                (unsigned long long)pres, (long long)first_idx);
+    CHECK(prove_at == 5 && first_idx == 4);
+    CHECK(pushed == 5 && pres == 5);
+    // Amostra curta nao afrouxa: 2/5 limpos nao prova;
+    // provado 3/5, 2 serr seguidos (3/7 <50%) revogam sem
+    // latch (guest volta); kill/shadow-only/supply intactos.
+    CutsceneGate gbad; gbad.auto_default = true;
+    const bool bad[5] = {false, true, true, false, true};
+    for (uint64_t i = 0; i < 5; ++i)
+      gbad.observe_frame(i, 640, 448, 9 + i, bad[i] ? 1 : 0);
+    CHECK(!gbad.proven && !gbad.serve_on());
+    CutsceneGate grev; grev.auto_default = true;
+    const bool ok5[5] = {false, true, false, true, false};
+    for (uint64_t i = 0; i < 5; ++i)
+      grev.observe_frame(i, 640, 448, 9 + i, ok5[i] ? 1 : 0);
+    CHECK(grev.serve_on());
+    grev.observe_frame(5, 640, 448, 20, 1);  // 3/6 = 50%: fica
+    CHECK(grev.serve_on());
+    grev.observe_frame(6, 640, 448, 21, 1);  // 3/7 <50%: revoga
+    CHECK(!grev.serve_on() && !grev.proven);
+    CHECK(grev.latched == CutsceneFallback::None);
+    CHECK(grev.revoke_events == 1);
+    CHECK(!cutscene_feed_wanted(false, false, true, true));
+    CHECK(cutscene_feed_wanted(false, false, true, false));
+    // Carga sem crash: planos/dims/serr/feed validados antes
+    // de hashear/empurrar/enfileirar.
+    CHECK(cutscene_planes_ok(640, 448, 640 * 448, 320 * 224,
+                             320 * 224));
+    CHECK(cutscene_planes_ok(641, 449, 641 * 449, 321 * 225,
+                             321 * 225));
+    CHECK(!cutscene_planes_ok(640, 448, 640 * 448 - 1,
+                              320 * 224, 320 * 224));
+    CHECK(!cutscene_planes_ok(640, 448, 640 * 448, 320 * 224,
+                              0));
+    CHECK(!cutscene_planes_ok(1920, 1080, 1920 * 1080,
+                              960 * 540, 960 * 540));
+    CHECK(!cutscene_planes_ok(0, 448, 0, 0, 0));
+    CHECK(cutscene_serr_delta(10, 4) == 6);
+    CHECK(cutscene_serr_delta(3, 10) == 3);  // sem underflow
+    CHECK(!cutscene_feed_overflow(100, 100, 200));
+    CHECK(cutscene_feed_overflow(100, 101, 200));
+    CHECK(cutscene_feed_overflow(0, 201, 200));  // chunk sozinho
+    CHECK(cutscene_feed_overflow(201, 0, 200));
   }
   if (!urtest::fails()) std::printf("test_cutscene_ring OK\n");
   return TEST_RESULT();

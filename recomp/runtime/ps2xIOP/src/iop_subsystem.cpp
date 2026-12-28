@@ -167,6 +167,9 @@ namespace ps2x::iop
             g_rt73IopDrainReentrant; // rt73, definidos abaixo
         extern std::atomic<uint64_t> g_rt74IopQueueDepth,
             g_rt74IopQueueMax; // rt74, definidos abaixo
+        extern std::atomic<uint64_t> g_rt75IopDrainReentrant,
+            g_rt75IopDrainCapped, g_rt75IopDrainExcept,
+            g_rt75IopBatchExcept; // rt75, definidos abaixo
         class DeferringHost final : public IopHost
         {
             struct Deferred; // definido abaixo (private)
@@ -187,8 +190,40 @@ namespace ps2x::iop
                 // do EE (vector race, completacao SIF/RPC
                 // perdida/corrompida). Push/swap/hasPending
                 // sob mutex; inner roda fora do lock.
+                // rt75: callback inner (SIF/RPC) chamando
+                // flush/join reentrava aqui (recursao ate
+                // stack overflow no stream ADX da abertura);
+                // posting continuo prendia o EE no loop;
+                // excecao atravessando join() noexcept =
+                // terminate (log termina abrupto, foto 4csu).
+                // Reentrante nao entra (a volta externa
+                // recolhe), voltas limitadas (resto fica na
+                // fila p/ o proximo join, nada se perde),
+                // excecao por item contida e contada.
+                // Espelho de produtor_rt75.hpp (TU IOP sem
+                // o include ur_novo): depth==0 entra, cap 64.
+                if (m_drainDepth != 0u)
+                {
+                    g_rt75IopDrainReentrant.fetch_add(
+                        1u, std::memory_order_relaxed);
+                    return;
+                }
+                struct DrainGuard {
+                    uint32_t &depth;
+                    ~DrainGuard() { depth = 0u; }
+                } guard{m_drainDepth};
+                m_drainDepth = 1u;
+                uint32_t rounds75 = 0u;
                 for (;;)
                 {
+                if (rounds75 >= 64u)
+                {
+                    if (hasPending())
+                        g_rt75IopDrainCapped.fetch_add(
+                            1u, std::memory_order_relaxed);
+                    break;
+                }
+                ++rounds75;
                 std::vector<Deferred> items;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
@@ -202,6 +237,8 @@ namespace ps2x::iop
                                            std::memory_order_relaxed);
                 for (Deferred &item : items)
                 {
+                  try
+                  {
                     switch (item.kind)
                     {
                     case Deferred::Kind::Write:
@@ -217,6 +254,12 @@ namespace ps2x::iop
                         m_inner.completeRpc(static_cast<uint64_t>(item.size));
                         break;
                     }
+                  }
+                  catch (...)
+                  {
+                    g_rt75IopDrainExcept.fetch_add(
+                        1u, std::memory_order_relaxed);
+                  }
                 }
                 if (hasPending())
                     g_rt73IopDrainReentrant.fetch_add(
@@ -324,6 +367,7 @@ namespace ps2x::iop
             };
 
             IopHost &m_inner;
+            uint32_t m_drainDepth = 0u; // rt75 guard reentrancia (thread EE)
             mutable std::mutex m_mutex; // rt74 push worker x swap EE
             std::vector<Deferred> m_queue; // worker appends during a batch; the EE drains after joining it
         };
@@ -381,6 +425,11 @@ namespace ps2x::iop
         // desconhecida; audio intocado).
         std::atomic<uint64_t> g_rt74IopQueueDepth{0},
             g_rt74IopQueueMax{0};
+        // rt75 frente B (crash abertura 4csu): drain
+        // reentrante/sem limite + excecao em join() noexcept.
+        std::atomic<uint64_t> g_rt75IopDrainReentrant{0},
+            g_rt75IopDrainCapped{0}, g_rt75IopDrainExcept{0},
+            g_rt75IopBatchExcept{0};
         std::atomic<uint32_t> g_rt70IopLastSid{0},
             g_rt70IopLastFn{0}, g_rt70IopLastMode{0},
             g_rt70IopBusy{0};
@@ -653,7 +702,16 @@ namespace ps2x::iop
         {
             const auto batchStart = std::chrono::steady_clock::now();
             g_rt70IopBusy.store(1u, std::memory_order_relaxed);
-            emulator.runEeCycles(postedEeCycles);
+            // rt75: excecao no worker (bad_alloc do push
+            // deferido no stream) = terminate sem log.
+            // Contem, conta e limpa busy p/ o EE nao travar
+            // no join; correcao NAO declarada.
+            try { emulator.runEeCycles(postedEeCycles); }
+            catch (...)
+            {
+                g_rt75IopBatchExcept.fetch_add(
+                    1u, std::memory_order_relaxed);
+            }
             g_rt70IopBusy.store(0u, std::memory_order_relaxed);
             g_rt70IopBatches.fetch_add(1u, std::memory_order_relaxed);
             g_rt70IopBatchCycles.fetch_add(postedEeCycles,
@@ -1072,7 +1130,9 @@ namespace ps2x::iop
             "sif_age_ms=%llu) rt73iop(residue_post=%llu "
             "residue_cycles=%llu drained=%llu "
             "drain_reentrant=%llu drain_noworker=%llu) "
-            "rt74iop(queue_depth=%llu queue_max=%llu)",
+            "rt74iop(queue_depth=%llu queue_max=%llu) "
+            "rt75iop(drain_reentrant=%llu drain_capped=%llu "
+            "drain_except=%llu batch_except=%llu)",
             iopThreadEnabled() ? 1 : 0,
             g_rt70IopBusy.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(
@@ -1129,6 +1189,18 @@ namespace ps2x::iop
                     std::memory_order_relaxed)),
             static_cast<unsigned long long>(
                 g_rt74IopQueueMax.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt75IopDrainReentrant.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt75IopDrainCapped.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt75IopDrainExcept.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt75IopBatchExcept.load(
                     std::memory_order_relaxed)));
     }
 

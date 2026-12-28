@@ -1118,7 +1118,7 @@ class GsNovoBackend final : public GSRasterBackend {
         { // P0 encaminhamento: family/eligible/diverted/submit/
           // replay por tier, sempre (survey OFF nao zera mais).
           char fwl[1536]; std::snprintf(fwl,sizeof(fwl),
-            "GS-FWD rt14 present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu rt12_texfmt_unknown=%llu rt12_texfmt_odd_tbw=%llu rt14_dual_cpu=%llu rt14_clut_mat=%llu/%llu rt70_dual_exact=%llu\n",
+            "GS-FWD rt14 present=%llu fam_opflat=%llu fam_opiip=%llu fam_texidx=%llu fam_texct=%llu fam_blend=%llu fam_atest=%llu fam_sprconst=%llu fam_sprtex=%llu fam_sprother=%llu elig_tier=%llu/%llu/%llu div_tier=%llu/%llu/%llu submit_tier=%llu/%llu/%llu submit_prims=%llu/%llu/%llu replay_tier=%llu/%llu/%llu flag_off_tier=%llu/%llu/%llu const_cpu=%llu rej_blendeq=%llu rej_texfmt=%llu rej_feedback=%llu rej_clut=%llu rej_state=%llu rej_fpsm=%llu rej_z=%llu rt12_texfmt_unknown=%llu rt12_texfmt_odd_tbw=%llu rt14_dual_cpu=%llu rt14_clut_mat=%llu/%llu rt70_dual_exact=%llu rt75_sprite_dual_cpu=%llu\n",
             (unsigned long long)stats_.present_count,
             (unsigned long long)gs2.gpu_family_prims[0],
             (unsigned long long)gs2.gpu_family_prims[1],
@@ -1160,7 +1160,8 @@ class GsNovoBackend final : public GSRasterBackend {
             (unsigned long long)gs2.gpu_dual_cpu_prims,
             (unsigned long long)gs2.gpu_clut_mat_flush,
             (unsigned long long)gs2.gpu_clut_mat_skip,
-            (unsigned long long)gs2.gpu_dual_exact_prims);
+            (unsigned long long)gs2.gpu_dual_exact_prims,
+            (unsigned long long)gs2.gpu_rt75_sprite_dual_cpu);
 #ifdef UR_NOVO_HAS_LOG
           urban::log::write(urban::log::Category::Gs, urban::log::Level::Info, fwl);
 #else
@@ -1640,7 +1641,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[2816];  // rt69: token auth no fim nao trunca
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt74 id=rt74-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt75 id=rt75-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "

@@ -1718,6 +1718,8 @@ struct GpuTexAtlasT {
   // nunca ping-pong. Fora do rollback: o veto aconteceu.
   uint64_t hot_blocked = 0;
   uint64_t hot_last_resort = 0;  // rt74 tier final pos-flush
+  uint64_t shelf_materialized_px = 0;  // rt75 unrep->free
+  uint64_t shelf_materialize_calls = 0;
   bool is_hot_large(const Slot& sl) const {
     const uint64_t age = clock >= sl.last_use
         ? clock - sl.last_use : 0;
@@ -1863,28 +1865,30 @@ struct GpuTexAtlasT {
     int x = shelf_x, y = shelf_y, sh = shelf_h;
     if (x + w > w_) { y += sh; x = 0; sh = 0; }
     if (y + h > h_) {
-      // rt74: shelf cheia mas cauda da linha atual + faixa
-      // de baixo podem caber (occ83/free0 do 1qd2). Materializa
-      // como free SO onde nenhum slot existente intersecta
-      // (overlap = double-alloc) e tenta best-fit uma vez.
-      const GpuRect cand[2] = {
-          {shelf_x, shelf_y, w_, shelf_y + shelf_h},
-          {0, shelf_y + shelf_h, w_, h_}};
-      bool added = false;
-      for (const GpuRect& c : cand) {
-        if (c.empty()) continue;
-        bool clash = false;
-        for (const Slot& sl : slots)
-          clash = clash || (c.x0 < sl.x + sl.w &&
-                            sl.x < c.x1 && c.y0 < sl.y + sl.h &&
-                            sl.y < c.y1);
-        if (!clash) {
-          slots.push_back(Slot{0, c.x0, c.y0, c.x1 - c.x0,
-                               c.y1 - c.y0, 0, false});
-          added = true;
-        }
+      // rt75 (log 4csu occ23 free_px=0 largest_free=0,
+      // evict=miss=varevict): a shelf lotava por altura de
+      // linha com 77% do atlas NAO representado (cauda,
+      // fundo e vaos sob slot curto) e o materializa rt74
+      // desistia no 1o clash (candidato inteiro ou nada).
+      // Agora materializa o nao-representado EXATO: atlas
+      // menos todos os slots (gpu_rect_minus_list, disjunto
+      // por construcao, sem double-alloc), vira free real
+      // p/ best-fit antes de qualquer eviction. Invariante
+      // pos-materialize: live_px + free_px == w_*h_.
+      std::vector<GpuRect> have;
+      have.reserve(slots.size());
+      for (const Slot& sl : slots)
+        have.push_back(GpuRect{sl.x, sl.y, sl.x + sl.w,
+                               sl.y + sl.h});
+      const std::vector<GpuRect> pieces = gpu_rect_minus_list(
+          GpuRect{0, 0, w_, h_}, have);
+      if (pieces.empty()) return nullptr;
+      ++shelf_materialize_calls;
+      for (const GpuRect& c : pieces) {
+        slots.push_back(Slot{0, c.x0, c.y0, c.x1 - c.x0,
+                             c.y1 - c.y0, 0, false});
+        shelf_materialized_px += uint64_t(c.area());
       }
-      if (!added) return nullptr;
       shelf_x = w_; shelf_y = h_; shelf_h = 0;
       size_t b2 = slots.size();
       for (size_t i = 0; i < slots.size(); ++i) {

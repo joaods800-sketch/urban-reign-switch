@@ -211,6 +211,7 @@ struct GsStats {
   // cbp x bbox/dirty (skip = TEX0 indexado sem flush).
   uint64_t gpu_dual_cpu_prims=0;
   uint64_t gpu_dual_exact_prims=0;  // rt70 dual C>128 desviado p/ exact
+  uint64_t gpu_rt75_sprite_dual_cpu=0;  // rt75 sprite dual C>128 CPU (rt69)
   uint64_t gpu_clut_mat_flush=0, gpu_clut_mat_skip=0;
 };
 
@@ -1783,6 +1784,19 @@ class GsCore {
     // participa) -- gate rt14 jogava 428113 prims/janela fl7e
     // p/ CPU intercalada (barreira CpuPrim = matpartial).
     // So nao desvia sem dual E sem exact; pixel identico.
+    // rt75: sprite dual C>128 volta ao replay CPU da rt69
+    // (menu/HUD/Capcom integros); exact feedback so tri
+    // (combate suave preservado, sem replay pesado).
+    if (rt75_dual_sprite_cpu(
+            dec.blend_class,
+            dec.family == GpuFamily::SpriteOther ||
+                dec.family == GpuFamily::SpriteConst ||
+                dec.family == GpuFamily::SpriteTexOpaque,
+            gpu_sink_->dual_c128_ok())) {
+      ++st_.gpu_dual_cpu_prims;
+      ++st_.gpu_rt75_sprite_dual_cpu;
+      return false;
+    }
     if (dec.blend_class == 1 &&
         !rt70_dual_divert_ok(dec.blend_class,
                              gpu_sink_->dual_c128_ok(),

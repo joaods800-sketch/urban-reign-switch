@@ -161,6 +161,28 @@ inline constexpr bool rt70_dual_divert_ok(int blend_class,
   if (blend_class != 1) return true;
   return exact_ok != 0 || dual_probe != 0;
 }
+// --- rt75 frente A (log rt74 4csu + video rt73: menu/HUD/
+// Capcom embaralhados desde a rt70; combate suave sem pisca).
+// Causa provada por bisect + codigo: o desvio rt70 mandou o
+// dual C>128 de SPRITE (menu/HUD/Capcom = SpriteOther) p/ o
+// exact feedback, cujo snapshot dst e pre-segmento: prims
+// sobrepostas do mesmo run blendam contra dst velho, nao
+// contra as prims anteriores do run (ordem GS quebrada =
+// embaralhado). Na rt69 sprite dual era replay CPU integro.
+// Tri dual (BlendTri, combate) segue exact rt70 (suave, sem
+// pisca no relato) -- replay pesado NAO volta p/ combate.
+// Sonda dual ok (probe!=0) desvia sprite pelo dual exato.
+inline constexpr bool rt75_dual_sprite_cpu(int blend_class,
+                                           bool is_sprite,
+                                           int dual_probe) {
+  return blend_class == 1 && is_sprite && dual_probe == 0;
+}
+inline constexpr bool rt75_window_ok(
+    uint64_t sprite_exact_segs, uint64_t matpartial,
+    uint64_t hud_refresh, uint64_t live_partial) {
+  return sprite_exact_segs == 0 && matpartial == 0 &&
+         hud_refresh == 0 && live_partial == 0;
+}
 inline constexpr bool rt70_window_ok(
     uint64_t seed_kb, uint64_t rb_kb, uint64_t baseline_kb,
     uint64_t matpartial, uint64_t writeonly_mat,
