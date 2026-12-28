@@ -1,0 +1,6 @@
+# .gitignore
+build/
+*.nro
+*.elf
+*.map
+*.iso
