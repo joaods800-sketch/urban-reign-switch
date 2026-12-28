@@ -165,8 +165,11 @@ namespace ps2x::iop
         // ran inline. Everything else (audio, pad, host files, EE RAM reads) is thread-safe and passes through.
         extern std::atomic<uint64_t> g_rt73IopDrained,
             g_rt73IopDrainReentrant; // rt73, definidos abaixo
+        extern std::atomic<uint64_t> g_rt74IopQueueDepth,
+            g_rt74IopQueueMax; // rt74, definidos abaixo
         class DeferringHost final : public IopHost
         {
+            struct Deferred; // definido abaixo (private)
         public:
             explicit DeferringHost(IopHost &inner) : m_inner(inner) {}
 
@@ -178,10 +181,23 @@ namespace ps2x::iop
                 // iteracao e perdia/corrompia completacao.
                 // Swap-out em loop: reentrante entra na
                 // proxima volta, nada se perde.
-                while (!m_queue.empty())
+                // rt74: m_queue sem mutex -- callback do inner
+                // durante o drain pode postar batch novo e o
+                // worker faz push_back concorrente com o swap
+                // do EE (vector race, completacao SIF/RPC
+                // perdida/corrompida). Push/swap/hasPending
+                // sob mutex; inner roda fora do lock.
+                for (;;)
                 {
                 std::vector<Deferred> items;
-                items.swap(m_queue);
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    items.swap(m_queue);
+                    g_rt74IopQueueDepth.store(
+                        0u, std::memory_order_relaxed);
+                }
+                if (items.empty())
+                    break;
                 g_rt73IopDrained.fetch_add(items.size(),
                                            std::memory_order_relaxed);
                 for (Deferred &item : items)
@@ -202,13 +218,18 @@ namespace ps2x::iop
                         break;
                     }
                 }
-                if (!m_queue.empty())
+                if (hasPending())
                     g_rt73IopDrainReentrant.fetch_add(
                         1u, std::memory_order_relaxed);
                 }
             }
 
-            bool hasPending() const { return !m_queue.empty(); }
+            bool hasPending() const
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                return !m_queue.empty();
+            }
+            void pushDeferred(Deferred item);
             bool readGuest(uint32_t address, void *destination, size_t size) const override { return m_inner.readGuest(address, destination, size); }
             bool writeGuest(uint32_t address, const void *source, size_t size) override
             {
@@ -216,14 +237,14 @@ namespace ps2x::iop
                     return m_inner.writeGuest(address, source, size);
                 Deferred item{Deferred::Kind::Write, address, size, {}};
                 item.data.assign(static_cast<const uint8_t *>(source), static_cast<const uint8_t *>(source) + size);
-                m_queue.push_back(std::move(item));
+                pushDeferred(std::move(item));
                 return true;
             }
             bool zeroGuest(uint32_t address, size_t size) override
             {
                 if (!isOnIopWorker())
                     return m_inner.zeroGuest(address, size);
-                m_queue.push_back({Deferred::Kind::Zero, address, size, {}});
+                pushDeferred({Deferred::Kind::Zero, address, size, {}});
                 return true;
             }
             bool normalizeGuestAddress(uint32_t address, uint32_t &normalized) const override { return m_inner.normalizeGuestAddress(address, normalized); }
@@ -269,14 +290,14 @@ namespace ps2x::iop
                     return m_inner.sendSifCommand(commandId, packet, packetSize);
                 Deferred item{Deferred::Kind::SifCommand, commandId, packetSize, {}};
                 item.data.assign(static_cast<const uint8_t *>(packet), static_cast<const uint8_t *>(packet) + packetSize);
-                m_queue.push_back(std::move(item));
+                pushDeferred(std::move(item));
                 return true;
             }
             void completeRpc(uint64_t callToken) override
             {
                 if (!isOnIopWorker())
                     return m_inner.completeRpc(callToken);
-                m_queue.push_back(Deferred{Deferred::Kind::RpcComplete, 0u, static_cast<size_t>(callToken), {}});
+                pushDeferred(Deferred{Deferred::Kind::RpcComplete, 0u, static_cast<size_t>(callToken), {}});
             }
             bool readPad(uint32_t port, PadInputState &state) override { return m_inner.readPad(port, state); }
             void padVibration(uint32_t port, uint8_t smallMotor, uint8_t largeMotor) override { m_inner.padVibration(port, smallMotor, largeMotor); }
@@ -303,8 +324,25 @@ namespace ps2x::iop
             };
 
             IopHost &m_inner;
+            mutable std::mutex m_mutex; // rt74 push worker x swap EE
             std::vector<Deferred> m_queue; // worker appends during a batch; the EE drains after joining it
         };
+        inline void DeferringHost::pushDeferred(Deferred item)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_queue.push_back(std::move(item));
+            const uint64_t depth = m_queue.size();
+            g_rt74IopQueueDepth.store(
+                depth, std::memory_order_relaxed);
+            uint64_t prev = g_rt74IopQueueMax.load(
+                std::memory_order_relaxed);
+            while (depth > prev &&
+                   !g_rt74IopQueueMax.compare_exchange_weak(
+                       prev, depth,
+                       std::memory_order_relaxed))
+            {
+            }
+        }
 
         // On by default (PS2X_IOP_THREAD=0 runs the IOP inline on the EE thread again). Urban Reign fight: 22 -> 25
         // game frames/s; the IOP may lag the EE by up to kMaxAsyncLagEeCycles, but every interaction catches it up.
@@ -338,6 +376,11 @@ namespace ps2x::iop
         std::atomic<uint64_t> g_rt73IopResiduePost{0},
             g_rt73IopResidueCycles{0}, g_rt73IopDrained{0},
             g_rt73IopDrainReentrant{0}, g_rt73IopDrainNoWorker{0};
+        // rt74 frente B: profundidade da fila deferida
+        // SIF/RPC (hang 1qd2: pending_ee=365864, profundidade
+        // desconhecida; audio intocado).
+        std::atomic<uint64_t> g_rt74IopQueueDepth{0},
+            g_rt74IopQueueMax{0};
         std::atomic<uint32_t> g_rt70IopLastSid{0},
             g_rt70IopLastFn{0}, g_rt70IopLastMode{0},
             g_rt70IopBusy{0};
@@ -1028,7 +1071,8 @@ namespace ps2x::iop
             "rpc_emulated=%llu rpc_hle=%llu sif=%llu "
             "sif_age_ms=%llu) rt73iop(residue_post=%llu "
             "residue_cycles=%llu drained=%llu "
-            "drain_reentrant=%llu drain_noworker=%llu)",
+            "drain_reentrant=%llu drain_noworker=%llu) "
+            "rt74iop(queue_depth=%llu queue_max=%llu)",
             iopThreadEnabled() ? 1 : 0,
             g_rt70IopBusy.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(
@@ -1079,6 +1123,12 @@ namespace ps2x::iop
                     std::memory_order_relaxed)),
             static_cast<unsigned long long>(
                 g_rt73IopDrainNoWorker.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt74IopQueueDepth.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt74IopQueueMax.load(
                     std::memory_order_relaxed)));
     }
 

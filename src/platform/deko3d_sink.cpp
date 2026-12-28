@@ -251,7 +251,7 @@ struct Deko3dSink::Impl {
   GpuTexVariantTracker variant_tracker;
   uint64_t atlas_last_reset_seq = 0;
   bool atlas_reset_seen = false;
-  uint64_t atlas_refuse_key = 0, atlas_refuse_seq = 0;
+  GpuAtlasRefuseCache atlas_refuse_cache;  // rt74 anel 64
   // rt21c: churn do atlas (reupload sem invalidacao).
   GpuTexUploadTracker tex_upload_tracker;
   // rt14: protecao de evict = SO pend_texes. A protecao dos 3
@@ -317,6 +317,9 @@ struct Deko3dSink::Impl {
     uint64_t rt73_fb_skip = 0, rt73_fb_res = 0, rt73_fb_dec = 0;
     uint64_t rt73_prep[gs::kRt73PrepareFails] = {};
     uint64_t rt73_boot = 0, rt73_boot_kb = 0;
+    uint64_t rt74_tier3_ok = 0, rt74_tier3_fail = 0;
+    uint64_t rt74_hot = 0, rt74_cache = 0, rt74_var = 0;
+    uint64_t rt74_zskip = 0, rt74_readskip = 0, rt74_trim = 0;
     uint64_t rt68_wo = 0, rt68_wo_px = 0, rt68_wo_fb = 0;
     uint64_t rt68_wo_skip = 0, rt68_wo_flush = 0;
     uint64_t rt68_clip_full = 0;
@@ -1666,6 +1669,14 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt53_ord_kept = s.rt53_order_kept;
   cur.rt57_coal_saved = s.rt57_mat_coalesce_saved_px;
   cur.rt57_coal_calls = s.rt57_mat_coalesce_calls;
+  cur.rt74_tier3_ok = s.rt74_tier3_ok;
+  cur.rt74_tier3_fail = s.rt74_tier3_fail;
+  cur.rt74_hot = s.rt74_hot_evict;
+  cur.rt74_cache = s.rt74_refuse_cache_hit;
+  cur.rt74_var = s.rt74_variant_evict;
+  cur.rt74_zskip = s.rt74_fb_zskip;
+  cur.rt74_readskip = s.rt74_barrier_read_skip;
+  cur.rt74_trim = s.rt74_fb_trim;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1726,7 +1737,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt73 id=rt73-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt74 id=rt74-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1781,7 +1792,10 @@ int Deko3dSink::format_window(char* buf, int size,
       "rt73_win=matfb%llu/matrefuse%llu/matbarrier%llu/matwo%llu/"
       "fbnohit%llu/fbsnap%llu/fbplane%llu/exactskip%llu/"
       "residentskip%llu/decode%llu/prepfail%llu/noepoch%llu/"
-      "wrongkey%llu/staleempty%llu/bootseed%llu/bootkb%llu",
+      "wrongkey%llu/staleempty%llu/bootseed%llu/bootkb%llu "
+      "rt74_win=tier3ok%llu/tier3fail%llu/hotevict%llu/"
+      "refcache%llu/varevict%llu/fbzskip%llu/readskip%llu/"
+      "fbtrim%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -2051,7 +2065,16 @@ int Deko3dSink::format_window(char* buf, int size,
       (unsigned long long)d(cur.rt73_prep[7], pr.rt73_prep[7]),
       (unsigned long long)d(cur.rt73_prep[11], pr.rt73_prep[11]),
       (unsigned long long)d(cur.rt73_boot, pr.rt73_boot),
-      (unsigned long long)d(cur.rt73_boot_kb, pr.rt73_boot_kb));
+      (unsigned long long)d(cur.rt73_boot_kb, pr.rt73_boot_kb),
+      (unsigned long long)d(cur.rt74_tier3_ok, pr.rt74_tier3_ok),
+      (unsigned long long)d(cur.rt74_tier3_fail,
+                            pr.rt74_tier3_fail),
+      (unsigned long long)d(cur.rt74_hot, pr.rt74_hot),
+      (unsigned long long)d(cur.rt74_cache, pr.rt74_cache),
+      (unsigned long long)d(cur.rt74_var, pr.rt74_var),
+      (unsigned long long)d(cur.rt74_zskip, pr.rt74_zskip),
+      (unsigned long long)d(cur.rt74_readskip, pr.rt74_readskip),
+      (unsigned long long)d(cur.rt74_trim, pr.rt74_trim));
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -2395,12 +2418,25 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
               r, ert.zbp, ert.fbw, ert.zpsm, foot);
         if (!color_ov && !z_ov) continue;
         any_overlap = true;
-        if (z_ov || !gs::rt73_fb_exact_disjoint(
+        // rt74 dois planos: cada plano que cruza o footprint
+        // precisa da sua prova disjunta na geometria dele
+        // (cor via fbp, depth via zbp/familia Z). Plano que
+        // nao cruza nao bloqueia; plano sem prova materializa.
+        const bool color_ok = !color_ov ||
+            gs::rt74_fb_plane_disjoint(
                 plan.texture.tex0.psm, plan.texture.tex0.tbp0,
                 plan.texture.tex0.tbw, sampled, ert.fbp,
                 ert.fbw, ert.frame_psm, dirty_all.data(),
-                dirty_all.size()))
-          all_proven = false;
+                dirty_all.size());
+        const bool z_ok = !z_ov ||
+            gs::rt74_fb_plane_disjoint(
+                plan.texture.tex0.psm, plan.texture.tex0.tbp0,
+                plan.texture.tex0.tbw, sampled, ert.zbp,
+                ert.fbw, ert.zpsm, ert.dirty_z_rects.data(),
+                ert.dirty_z_rects.size());
+        if (z_ov && z_ok && color_ok)
+          ++stats.rt74_fb_zskip;
+        if (!color_ok || !z_ok) all_proven = false;
       }
       rt73_exact_skip = any_overlap && all_proven;
     }
@@ -2699,13 +2735,17 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
           variant_tracker.note(params_key, tkey);
       stats.rt26_variant_tracker_resets = variant_tracker.resets;
       if (!stale_variants.empty()) {
-        std::vector<uint64_t> prot =
-            gpu_tex_protect_union(pend_texes, prev_texes);
-        prot = gpu_tex_protect_union(prot, hot_texes.keys());
+        // rt74: variante velha (superseded por conteudo novo
+        // do mesmo params) nao merece pin hot/prev -- era o
+        // que segurava duplicata no atlas lotado do menu.
+        // So pend (bind nao submetido) + chave nova protegem.
+        std::vector<uint64_t> prot = pend_texes;
         prot.push_back(tkey);
         for (uint64_t old_key : stale_variants)
-          if (atlas.evict_key(old_key, prot))
+          if (atlas.evict_key(old_key, prot)) {
             ++stats.rt26_variant_evict;
+            ++stats.rt74_variant_evict;
+          }
         stats.atlas_evictions = atlas.evictions;
       }
     }
@@ -2716,12 +2756,11 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     else ++stats.rt22_tex_miss;
     stats.rt22_pend_max = std::max<uint64_t>(
         stats.rt22_pend_max, pend_texes.size());
-    if (!slot && atlas_refuse_key == tkey &&
-        seq >= atlas_refuse_seq &&
-        seq - atlas_refuse_seq < 64) {
-      // rt26: recusa recente da mesma chave nao refaz
-      // multi+assemble por draw (spike CPU no cooldown).
+    if (!slot && atlas_refuse_cache.refused_recently(tkey, seq)) {
+      // rt26/rt74: recusa recente da mesma chave (anel de 64,
+      // nao so a ultima) nao refaz multi+assemble por draw.
       ++stats.rt26_refuse_thrash;
+      ++stats.rt74_refuse_cache_hit;
       return GpuSinkRefusal::TexTooBig;
     }
     if (!slot) {
@@ -2756,6 +2795,28 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
             tkey, plan.texture.upload_w(),
             plan.texture.upload_h(), prot, 128);
         if (!slot) ++stats.rt21c_retry_fail;
+        if (!slot) {
+          // rt74 tier final pos-flush: prev/hot sao heuristica
+          // (comentario rt14: so pend e correcao, mesma fila
+          // em ordem). Proteger prev32+hot12 com live20-26
+          // (menu 1qd2) travava TODA alocacao -> textoobig
+          // 33751 -> replay CPU em bloco. Tier final protege
+          // so pend+tkey e libera o veto quente (custo do
+          // assemble segue preferindo fria/barata); recusa so
+          // se nem assim couber (textura > atlas/pend cheio).
+          const uint64_t hlr0 = atlas.hot_last_resort;
+          std::vector<uint64_t> prot3 = pend_texes;
+          prot3.push_back(tkey);
+          slot = atlas.alloc_evict_assemble(
+              tkey, plan.texture.upload_w(),
+              plan.texture.upload_h(), prot3, 128, true);
+          if (slot) {
+            ++stats.rt74_tier3_ok;
+            stats.rt74_hot_evict += atlas.hot_last_resort - hlr0;
+          } else {
+            ++stats.rt74_tier3_fail;
+          }
+        }
       }
       stats.atlas_evictions = atlas.evictions;
       stats.rt22_alloc_ok = atlas.alloc_ok;
@@ -2783,14 +2844,14 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
             gpu_atlas_containment(false, since_reset);
         if (contain == GpuAtlasContainment::RefuseCpu) {
           ++stats.rt26_refuse_thrash;
-          atlas_refuse_key = tkey;
-          atlas_refuse_seq = seq;
+          atlas_refuse_cache.note_refused(tkey, seq);
           error_ring.note(2601);  // rt26 contencao atlas
           return GpuSinkRefusal::TexTooBig;
         }
         atlas.reset();
         hot_texes.clear();       // rt26 pins nao-residentes fora
         variant_tracker.clear();  // rt26 idem variantes
+        atlas_refuse_cache.clear();  // rt74 atlas novo, tenta
         ++stats.atlas_resets;
         ++stats.rt26_reset_defrag;
         atlas_reset_seen = true;
@@ -3677,6 +3738,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
     dkCmdBufDraw(cb, DkPrimitive_Triangles, s.vtx_count, 1, 0, 0);
     if (s.color_mask != 0) rt71_fb.note_color_write(s.cover);
   }
+  stats.rt74_fb_trim += rt71_fb.trimmed;  // rt74 sem clear total
   const DkCmdList list = dkCmdBufFinishList(cb);
   {
     std::unique_lock<std::mutex> lock;
@@ -4727,7 +4789,35 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
         gpu_page_ranges_to_pages(all);
     // Guard cross-epoch A-B-A dentro do helper (revisao rt14).
     int barrier_mats = 0;
-    if (!im.materialize_partial_ordered(
+    // rt74: leitura exata disjunta do dirty (rect, nao pagina)
+    // nao materializa -- falso positivo de pagina era parte
+    // do matbarrier89/janela do 1qd2. So quando nao ha escrita
+    // nao-exata no mesmo touch (all == rd) e todo epoch com
+    // dirty prova; pend do ativo entra como dirty. Sem prova
+    // em qualquer epoch = caminho antigo intacto.
+    bool rt74_read_skip = false;
+    if (!wo68 && wr.empty() && !rd_rects.empty() &&
+        rd_complete68) {
+      rt74_read_skip = true;
+      for (int i = 0; i < im.epochs_ && rt74_read_skip; ++i) {
+        const GpuResidentState& rt = im.rt_[i];
+        if (!rt.key_valid) continue;
+        std::vector<GpuRect> dc = rt.dirty_rects;
+        if (i == im.active_)
+          for (const auto& sg : im.pend_segs)
+            dc.insert(dc.end(), sg.subrects.begin(),
+                      sg.subrects.end());
+        if (!gs::rt74_read_disjoint_dirty(
+                rd_rects.data(), rd_rects.size(), true,
+                rt.fbp, rt.zbp, rt.fbw, rt.frame_psm, rt.zpsm,
+                dc.data(), dc.size(), rt.dirty_z_rects.data(),
+                rt.dirty_z_rects.size()))
+          rt74_read_skip = false;
+      }
+      if (rt74_read_skip) ++im.stats.rt74_barrier_read_skip;
+    }
+    if (!rt74_read_skip &&
+        !im.materialize_partial_ordered(
             pages, &barrier_mats,
             rd_rects.empty() ? nullptr : &rd_rects,
             rd_complete68,

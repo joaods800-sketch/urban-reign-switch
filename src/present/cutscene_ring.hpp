@@ -582,12 +582,84 @@ struct CutsceneGate {
 // pos-gate ser um frame velho (indice ~2 com produtor no ~30,
 // flash fora de sync) e copiar planos a toa (CPU/memcpy contra
 // unique). Shadow observa o gate e descarta contado
-// (shadow_drop); o frame que prova a janela tambem descarta e o
-// proximo limpo e o 1o servido, fresco. Latch pos-serve: volta a
-// descartar sem backpressure (worker nunca trava, guest livre).
+// (shadow_drop). Latch pos-serve: volta a descartar sem
+// backpressure (worker nunca trava, guest livre).
+// rt74: a decisao e DEPOIS de observar o frame corrente, entao
+// o frame limpo que prova o gate ja empurra (e o mais fresco
+// que existe; descartar e esperar o proximo limpo abria a
+// janela do bug do log rt73 1qd2, abaixo).
 inline bool cutscene_should_push(const CutsceneGate& g) {
   return g.serve_on();
 }
+
+// rt74 causa provada (log rt73 urban__30__1_1qd2): prove_at=10
+// win=24/30 pics=91 serr_drop=27, mas pushed=0 pres=0 serve=0
+// why=guest_left_movie. O poll latchava guest_left quando
+// occupancy==0 e mono-last_push>2 s; last_push nasce 0 e so
+// muda num push que, em shadow, nunca acontece -- no 1o poll
+// (60 Hz) apos a prova, antes do proximo frame limpo chegar
+// (~140-190 ms no ritmo real), o serve morria latched p/ o
+// filme inteiro. Guest saiu e verdade do PRODUTOR (chegada de
+// frame decodificado, limpo ou serr), nao do push: 2 s sem
+// frame novo servindo = fallback guest nomeado, mesmo com o
+// slot de repeat ocupado (senao o repeat prendia a tela p/
+// sempre apos o fim/skip do filme e a legenda/gameplay do
+// guest nunca voltava). Frame chegando = guest no filme,
+// occupancy/pushed irrelevantes.
+constexpr uint64_t kCutsceneGuestLeftUs = 2000000;
+inline bool cutscene_guest_left(bool serve_on, bool anchored,
+                                uint64_t mono_us,
+                                uint64_t last_frame_mono_us) {
+  return serve_on && anchored && last_frame_mono_us != 0 &&
+         mono_us > last_frame_mono_us &&
+         mono_us - last_frame_mono_us > kCutsceneGuestLeftUs;
+}
+
+enum class CutsceneFrameAction : uint8_t {
+  Push,        // limpo e servindo (incl. o frame que provou)
+  ShadowDrop,  // limpo sem serve: observa e descarta contado
+  SerrDrop,    // serr: nunca entra no ring, repeat cobre o PTS
+};
+
+// Produtor observe-once: o worker retenta o MESMO frame quando
+// o ring da Full/TooFarAhead (backpressure). Observar de novo
+// no retry contaria 2x e latcharia IndexJump (expect_index ja
+// avancou). pending guarda o indice observado e se era limpo
+// (serr_delta==0; falha dura de integridade aparece no latch
+// do gate e vira ShadowDrop/SerrDrop, nunca Push, porque
+// serve_on cai). last_frame_mono_us marca a 1a chegada de
+// cada indice (retry nao mascara guest que saiu: hold >2 s
+// latcha guest_left no poll e o retry seguinte descarta em
+// shadow, destravando o worker p/ o fallback guest/L2).
+struct CutsceneProducer {
+  int64_t pending_index = -1;
+  bool pending_clean = false;
+  uint64_t last_frame_mono_us = 0;
+
+  void reset() { *this = CutsceneProducer{}; }
+  // true = observou agora; false = retry do mesmo indice.
+  bool observe_once(CutsceneGate& gate, uint64_t index, uint32_t w,
+                    uint32_t h, uint64_t hash, uint64_t serr_delta,
+                    uint64_t mono_us) {
+    if (pending_index == int64_t(index)) return false;
+    pending_index = int64_t(index);
+    pending_clean = serr_delta == 0;
+    last_frame_mono_us = mono_us;
+    gate.observe_frame(index, w, h, hash, serr_delta);
+    return true;
+  }
+  CutsceneFrameAction action(const CutsceneGate& gate) const {
+    if (!pending_clean) return CutsceneFrameAction::SerrDrop;
+    return gate.serve_on() ? CutsceneFrameAction::Push
+                           : CutsceneFrameAction::ShadowDrop;
+  }
+  void commit() { pending_index = -1; pending_clean = false; }
+  bool guest_left(const CutsceneGate& gate, bool anchored,
+                  uint64_t mono_us) const {
+    return cutscene_guest_left(gate.serve_on(), anchored, mono_us,
+                               last_frame_mono_us);
+  }
+};
 
 // rt72 why nomeado, rt73 limiar novo: todo nao-serve nomeado.
 // Ordem: kill > latch > serving > shadow-only > sem feed >

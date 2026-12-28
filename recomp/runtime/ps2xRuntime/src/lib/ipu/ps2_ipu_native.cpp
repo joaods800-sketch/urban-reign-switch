@@ -122,7 +122,11 @@ std::vector<uint8_t> g_movie_planes[ur::present::kCutsceneRingSlots];
 uint64_t g_movie_frame_index = 0;
 uint64_t g_movie_last_serr = 0;
 uint64_t g_movie_present_seq = 0;
-uint64_t g_movie_last_push_mono_us = 0;
+/* rt74: produtor observe-once + chegada do ultimo frame.
+ * Substitui last_push (nascia 0, shadow nunca empurra: o poll
+ * latchava guest_left no 1o vsync pos-prova, log rt73 1qd2
+ * prove_at=10 pushed=0 pres=0 why=guest_left_movie). */
+ur::present::CutsceneProducer g_movie_producer;
 uint64_t g_movie_present_fails = 0;
 bool g_movie_anchored = false;
 bool g_movie_clock_audio = false;
@@ -181,7 +185,6 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
                     uint64_t serr_total) {
     std::lock_guard<std::mutex> lk(g_movie_mu);
     if (fps > 1.0) g_movie_ring.set_frame_rate(fps);
-    const uint64_t serr_delta = serr_total - g_movie_last_serr;
     const int64_t pts = (int64_t)g_movie_frame_index *
                         g_movie_ring.frame_dur_us;
     const uint64_t hash = ur::present::cutscene_frame_hash(
@@ -193,61 +196,53 @@ bool movie_on_frame(const gt3r::video::Frame &f, double fps,
         g_movie_anchored = true;
     }
     const int64_t media = g_movie_clock.media_us(mono);
-    /* rt71: serr nao entra no ring (antes entrava antes do observe
-     * e slice corrompida podia apresentar). Observa 1x, dropa
-     * contado, indice avanca: repeat cobre o PTS, serve nao pausa
-     * por emenda -- so tempestade latcha (gate). */
-    if (serr_delta > 0) {
+    /* rt74: observa 1x (retry de backpressure nao conta 2x nem
+     * latcha IndexJump) e decide DEPOIS: o frame limpo que
+     * prova o gate ja empurra; serr nunca entra no ring
+     * (repeat cobre o PTS, indice avanca, sync/legenda sem
+     * deriva); limpo sem serve descarta contado em shadow
+     * (ring sem consumidor nao guarda frame velho, rt72).
+     * Falha dura no observe (dims/hash/indice/tempestade/kill)
+     * derruba serve_on: a acao vira drop contado, nunca Push. */
+    if (g_movie_producer.observe_once(
+            g_movie_gate, g_movie_frame_index, (uint32_t)f.width,
+            (uint32_t)f.height, hash, serr_total - g_movie_last_serr,
+            mono))
         g_movie_last_serr = serr_total;
-        g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
-                                   (uint32_t)f.height, hash, serr_delta);
+    switch (g_movie_producer.action(g_movie_gate)) {
+    case ur::present::CutsceneFrameAction::SerrDrop:
         ++g_movie_serr_drop;
-        ++g_movie_frame_index;
-        return true;
-    }
-    /* rt72: shadow nao empurra (cutscene_should_push): ring sem
-     * consumidor guardava os 3 primeiros frames e o 1o present
-     * pos-gate era frame velho fora de sync; copiar planos em
-     * shadow tambem custava CPU contra unique. Observa o gate,
-     * descarta contado, proximo limpo pos-prova e o 1o servido
-     * fresco. Latched/shadow-only idem: sem backpressure. */
-    if (!ur::present::cutscene_should_push(g_movie_gate)) {
-        g_movie_last_serr = serr_total;
-        g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
-                                   (uint32_t)f.height, hash, serr_delta);
+        break;
+    case ur::present::CutsceneFrameAction::ShadowDrop:
         ++g_movie_shadow_drop;
-        ++g_movie_frame_index;
-        return true;
+        break;
+    case ur::present::CutsceneFrameAction::Push: {
+        int slot = -1;
+        auto pr = g_movie_ring.push(g_movie_ring.gen,
+                                    g_movie_frame_index, pts,
+                                    (uint32_t)f.width,
+                                    (uint32_t)f.height, hash, media,
+                                    &slot);
+        if (pr == ur::present::CutscenePush::Full ||
+            pr == ur::present::CutscenePush::TooFarAhead)
+            return false;  /* backpressure: segura e retenta o
+                            * mesmo indice sem re-observar; se o
+                            * hold passar de 2 s o poll latcha
+                            * guest_left e o retry descarta em
+                            * shadow (fallback guest destrava) */
+        if (pr == ur::present::CutscenePush::Ok && slot >= 0) {
+            auto &dst = g_movie_planes[slot];
+            dst.clear();
+            dst.insert(dst.end(), f.y.begin(), f.y.end());
+            dst.insert(dst.end(), f.u.begin(), f.u.end());
+            dst.insert(dst.end(), f.v.begin(), f.v.end());
+        } else {
+            ++g_movie_shadow_drop;  /* BadDims/StaleGen: contado */
+        }
+        break;
     }
-    int slot = -1;
-    auto pr = g_movie_ring.push(g_movie_ring.gen, g_movie_frame_index, pts,
-                                (uint32_t)f.width, (uint32_t)f.height, hash,
-                                media, &slot);
-    if (pr == ur::present::CutscenePush::Full ||
-        pr == ur::present::CutscenePush::TooFarAhead) {
-        if (g_movie_gate.serve_on())
-            return false;  /* servindo: backpressure, retenta sem
-                            * observar (retry nao conta 2x) */
-        /* rt72: latch entre o check e o push (corrida rara):
-         * descarta contado, nunca segura o worker. */
-        g_movie_last_serr = serr_total;
-        g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
-                                   (uint32_t)f.height, hash, serr_delta);
-        ++g_movie_shadow_drop;
-        ++g_movie_frame_index;
-        return true;
     }
-    g_movie_last_serr = serr_total;
-    g_movie_gate.observe_frame(g_movie_frame_index, (uint32_t)f.width,
-                               (uint32_t)f.height, hash, serr_delta);
-    if (pr == ur::present::CutscenePush::Ok && slot >= 0) {
-        auto &dst = g_movie_planes[slot];
-        dst.clear();
-        dst.insert(dst.end(), f.y.begin(), f.y.end());
-        dst.insert(dst.end(), f.u.begin(), f.u.end());
-        dst.insert(dst.end(), f.v.begin(), f.v.end());
-        g_movie_last_push_mono_us = mono;
-    }
+    g_movie_producer.commit();
     ++g_movie_frame_index;
     return true;
 }
@@ -259,6 +254,7 @@ void movie_reset_locked() {
     g_movie_clock.reset();
     g_movie_frame_index = 0;
     g_movie_last_serr = 0;
+    g_movie_producer.reset();  /* rt74: pending/chegada por filme */
     g_movie_anchored = false;
     g_movie_present_fails = 0;
 }
@@ -774,7 +770,8 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             "shadow_drop=%llu serr_ev=%llu serr_drop=%llu win=%u/%u "
             "feed_dead=%llu why=%s idx=%llu rt72c=1 "
             "rt73c=1 prewarm=%d seen_tot=%llu clean_tot=%llu "
-            "prove_at=%lld prove_ev=%llu revoke_ev=%llu",
+            "prove_at=%lld prove_ev=%llu revoke_ev=%llu "
+            "rt74c=1 frame_age_ms=%lld",
             g_movie_gate.shadow_on() ? 1 : 0,
             g_movie_gate.serve_flag ? 1 : 0,
             g_movie_gate.auto_default ? 1 : 0,
@@ -825,7 +822,15 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             (unsigned long long)g_movie_gate.total_clean,
             (long long)g_movie_gate.proven_at_total,
             (unsigned long long)g_movie_gate.prove_events,
-            (unsigned long long)g_movie_gate.revoke_events);
+            (unsigned long long)g_movie_gate.revoke_events,
+            /* rt74: idade do ultimo frame do produtor no census:
+             * servindo tem que ficar ~ritmo de chegada (<<2 s);
+             * guest_left so com frame_age_ms>2000. */
+            g_movie_producer.last_frame_mono_us
+                ? (long long)((movie_now_us() -
+                               g_movie_producer.last_frame_mono_us) /
+                              1000)
+                : -1ll);
         if (w4 > 0) w += w4;
     }
     if (g_mm.kind && w > 0 && (size_t)w < n) {
@@ -1060,10 +1065,16 @@ extern "C" int ps2_movie_direct_poll(const uint8_t **y, const uint8_t **u,
     std::lock_guard<std::mutex> lk(g_movie_mu);
     if (!g_movie_gate.serve_on() || !g_movie_anchored) return 0;
     const uint64_t mono = movie_now_us();
-    /* Guest saiu do filme/skip: 2 s sem frame novo e ring vazio =
-     * fallback nomeado; proximo filme rearma shadow via reset. */
-    if (g_movie_ring.occupancy() == 0 &&
-        mono - g_movie_last_push_mono_us > 2000000ull) {
+    /* rt74: guest saiu do filme/skip = 2 s sem frame decodificado
+     * novo (chegada do produtor, limpo ou serr), nao sem push:
+     * last_push nascia 0 e shadow nunca empurra, entao o 1o poll
+     * pos-prova latchava guest_left antes do proximo limpo
+     * chegar (log rt73 1qd2: prove_at=10 win=24/30 pics=91
+     * pushed=0 pres=0). Occupancy fora da conta: o slot de
+     * repeat ocupado mascarava o fim do filme p/ sempre.
+     * Fallback guest nomeado; proximo filme rearma via reset. */
+    if (g_movie_producer.guest_left(g_movie_gate, g_movie_anchored,
+                                    mono)) {
         g_movie_gate.latch(ur::present::CutsceneFallback::GuestLeftMovie);
         return 0;
     }

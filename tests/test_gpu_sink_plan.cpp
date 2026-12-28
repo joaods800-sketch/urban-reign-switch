@@ -4578,6 +4578,111 @@ int main() {
   CHECK(!gpu_rt71_window_ok(100,100,100000,0,1,0,0,10,3));
   CHECK(!gpu_rt71_window_ok(100,100,100000,0,0,0,0,10,11));
   CHECK(!gpu_rt71_window_ok(100,100,0,0,0,0,0,10,3));
+  { // rt74 shelf resto exato (1qd2 occ83 free0): resto <32
+    // representado e reutilizavel, nao descartado.
+    GpuTexAtlasT<256,256> at; at.shelf_mode = true;
+    auto* a = at.alloc(11, 240, 240);
+    CHECK(a != nullptr);
+    CHECK(at.alloc(22, 16, 240) != nullptr);  // cauda shelf
+    CHECK(at.alloc(33, 240, 16) != nullptr);  // linha nova
+    // Shelf cheia: cauda/fundo materializam sem overlap e o
+    // resto <32 (16x16) aloca em vez de textoobig.
+    CHECK(at.alloc(44, 16, 16) != nullptr);
+    auto occ = at.occupancy();
+    CHECK(occ.unrepresented_px == 0);
+    CHECK(occ.free_px == 256*256 - 240*240 - 16*240 -
+                              240*16 - 16*16);
+  }
+  { // rt74 tier final: assemble protegido falha (quente),
+    // allow_hot pos-flush aloca evictando quente; sem a flag
+    // segue contido (rollback, vitima viva).
+    GpuTexAtlasT<512,512> at; at.shelf_mode = true;
+    CHECK(at.alloc(11, 512, 512) != nullptr);
+    at.clock = 10;  // quente/grande
+    CHECK(at.alloc_evict_assemble(22, 256, 256, {}, 128) ==
+          nullptr);
+    CHECK(at.find_peek(11) != nullptr);
+    CHECK(at.hot_last_resort == 0);
+    auto* sl = at.alloc_evict_assemble(22, 256, 256, {}, 128,
+                                       true);
+    CHECK(sl != nullptr && sl->key == 22);
+    CHECK(at.find_peek(11) == nullptr);
+    CHECK(at.hot_last_resort == 1);
+    // Protegido (pend) nunca sai nem no tier final.
+    GpuTexAtlasT<512,512> at2; at2.shelf_mode = true;
+    CHECK(at2.alloc(11, 512, 512) != nullptr);
+    CHECK(at2.alloc_evict_assemble(22, 256, 256, {11}, 128,
+                                   true) == nullptr);
+    CHECK(at2.find_peek(11) != nullptr);
+  }
+  { // rt74 refuse-cache anel: varias chaves, cooldown por chave.
+    GpuAtlasRefuseCache c;
+    c.note_refused(101, 1000);
+    c.note_refused(202, 1001);
+    c.note_refused(303, 1002);
+    CHECK(c.refused_recently(101, 1030));
+    CHECK(c.refused_recently(202, 1030));
+    CHECK(!c.refused_recently(404, 1030));
+    CHECK(!c.refused_recently(101, 1000 + 64));  // cooldown fora
+    CHECK(c.hits == 2);
+    c.clear();
+    CHECK(!c.refused_recently(202, 1030));
+  }
+  { // rt74 planner trim: valid > cap mantem maiores, sem clear.
+    GpuRt71FeedbackPlanner fb;
+    std::vector<GpuRect> cover;
+    for (int i = 0; i < 300; ++i)
+      cover.push_back(GpuRect{i * 4, 0, i * 4 + 2, 2});
+    cover.push_back(GpuRect{0, 100, 640, 448});  // maior
+    auto need = fb.copies_for(cover);
+    CHECK(!need.empty());
+    CHECK(fb.valid.size() == kRt71FeedbackValidCap);
+    CHECK(fb.trimmed > 0);
+    bool big_kept = false;
+    for (const GpuRect& r : fb.valid)
+      big_kept = big_kept || (r.x1 - r.x0 == 640);
+    CHECK(big_kept);
+    // Seg seguinte sobre o maior: sem recopia dele.
+    auto need2 = fb.copies_for({GpuRect{0,100,640,448}});
+    CHECK(need2.empty());
+  }
+  { // rt74 feedback plano Z: familia Z prova, cruzada nao.
+    const GpuRect sampled{0,0,64,32};
+    const GpuRect dirty_far[] = {{64,0,128,32}};
+    CHECK(rt74_fb_plane_disjoint(sw::PSMZ32,210*32,10,sampled,
+                                 210,10,sw::PSMZ24,dirty_far,1));
+    CHECK(!rt74_fb_plane_disjoint(sw::PSMCT32,210*32,10,sampled,
+                                  210,10,sw::PSMZ32,dirty_far,1));
+    CHECK(!rt74_fb_plane_disjoint(sw::PSMZ32,210*32,10,sampled,
+                                  210,10,sw::PSMCT32,dirty_far,1));
+    const GpuRect dirty_hit[] = {{32,0,96,32}};
+    CHECK(!rt74_fb_plane_disjoint(sw::PSMZ32,210*32,10,sampled,
+                                  210,10,sw::PSMZ32,dirty_hit,1));
+    CHECK(rt74_fb_plane_disjoint(sw::PSMCT24,0,10,sampled,
+                                 0,10,sw::PSMCT32,dirty_far,1));
+  }
+  { // rt74 barrier leitura exata disjunta do dirty.
+    GpuWriteRect rd; rd.base = 140; rd.fbw = 10;
+    rd.psm = sw::PSMCT32; rd.rect = GpuRect{0,0,64,32};
+    const GpuRect dc_far[] = {{64,0,128,32}};
+    const GpuRect dc_hit[] = {{63,0,128,32}};
+    CHECK(rt74_read_disjoint_dirty(&rd,1,true,140,210,10,
+          sw::PSMCT32,sw::PSMZ32,dc_far,1,nullptr,0));
+    CHECK(!rt74_read_disjoint_dirty(&rd,1,true,140,210,10,
+          sw::PSMCT32,sw::PSMZ32,dc_hit,1,nullptr,0));
+    CHECK(!rt74_read_disjoint_dirty(&rd,1,false,140,210,10,
+          sw::PSMCT32,sw::PSMZ32,dc_far,1,nullptr,0));
+    GpuWriteRect alias = rd; alias.base = 999;
+    CHECK(!rt74_read_disjoint_dirty(&alias,1,true,140,210,10,
+          sw::PSMCT32,sw::PSMZ32,dc_far,1,nullptr,0));
+    // Leitura do plano Z disjunta do dirty_z prova; hit nao.
+    GpuWriteRect rz; rz.base = 210; rz.fbw = 10;
+    rz.psm = sw::PSMZ32; rz.rect = GpuRect{0,0,64,32};
+    CHECK(rt74_read_disjoint_dirty(&rz,1,true,140,210,10,
+          sw::PSMCT32,sw::PSMZ32,nullptr,0,dc_far,1));
+    CHECK(!rt74_read_disjoint_dirty(&rz,1,true,140,210,10,
+          sw::PSMCT32,sw::PSMZ32,nullptr,0,dc_hit,1));
+  }
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");
   return TEST_RESULT();

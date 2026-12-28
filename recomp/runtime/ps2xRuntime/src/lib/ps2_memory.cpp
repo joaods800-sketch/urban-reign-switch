@@ -13,6 +13,7 @@
 #include "ur_novo/gs/produtor_rt69.hpp" // rt69 frente B logica pura produtor
 #include "ur_novo/gs/produtor_rt70.hpp" // rt70 frente B rastreio produtor
 #include "ur_novo/gs/produtor_rt73.hpp" // rt73 frente B causas quit conjunto
+#include "ur_novo/gs/produtor_rt74.hpp" // rt74 frente B defer claim/gate/unmask
 
 // Defined in gs/gs_frontend.cpp: replays GIF data deferred at a stalled GS SIGNAL.
 void ps2xGsReleaseStall();
@@ -460,7 +461,18 @@ namespace
     std::atomic<uint64_t> g_rt69EeSigLastRead64{0}, g_rt69EeSigMerge{0},
         g_rt69DeferSet{0}, g_rt69DeferFlush{0}, g_rt69DlChainDone{0};
     std::atomic<uint32_t> g_rt69DeferPending{0}; // bit0 VIF1 bit1 GIF bit2 VIF0 (rt73)
-    uint32_t g_rt69DeferCount[3] = {0u, 0u, 0u}; // so thread EE/present
+    // rt74 causa defer duplicado/perdido (log 1qd2:
+    // defer_flush=24328 > defer_set=24321): count era plain
+    // e flush roda na thread EE (IO) E no present -- dois
+    // flush liam o mesmo n e emitiam a conclusao 2x; set
+    // entre leitura e zero perdia a nova; pending limpo
+    // apos o set encalhava count com pending=0. Count
+    // atomico + claim por exchange + emissao serializada.
+    std::atomic<uint32_t> g_rt69DeferCount[3] = {{0u}, {0u}, {0u}};
+    std::mutex g_rt74DeferEmitMutex;
+    std::atomic<uint64_t> g_rt74DeferClaim{0},
+        g_rt74DeferStranded{0}, g_rt74GateRecheckHeld{0},
+        g_rt74DstatUnmaskDispatch{0};
     // rt73 frente B contadores por causa (hang-diag rt73quit):
     // SIGNAL sobrescrito metade alta, STR/TADR defer segurado
     // por fila/handler, VIF0 adiado, freeze ring precoce.
@@ -555,6 +567,16 @@ namespace
             g_rt73SigHalfPreserved.fetch_add(
                 1u, std::memory_order_relaxed);
         g_rt69EeSigWrite.fetch_add(1u, std::memory_order_relaxed);
+        // rt74: rt73 nao atualizava ee_w_before/after/busy
+        // neste caminho -- diag podia mostrar escrita velha
+        // (1qd2 ee_w 3->0 sem garantia de ser a ultima).
+        g_rt69EeSigWriteBefore.store(static_cast<uint32_t>(before),
+                                     std::memory_order_relaxed);
+        g_rt69EeSigWriteAfter.store(static_cast<uint32_t>(merged),
+                                    std::memory_order_relaxed);
+        g_rt69EeSigWriteBusy.store(
+            g_gsHandlerBusy.load(std::memory_order_acquire) ? 1u : 0u,
+            std::memory_order_relaxed);
         rt70Push(ur::gs::rt70::kEeSigWrite,
                  static_cast<uint32_t>(before),
                  static_cast<uint32_t>(merged),
@@ -1480,9 +1502,20 @@ uint32_t PS2Memory::read32(uint32_t address)
         uint64_t *reg = gsRegPtr(gs_regs, address);
         if (!reg)
             return 0;
-        uint64_t val = *reg;
-        if (regOff == 0x1080u && off == 0u)
-            rt69LatchEeSigRead(val); // rt69 RMW handler
+        // rt74: leitura+latch SIGLBLID sob o mutex da
+        // aplicacao -- val/latch fora do lock podiam cruzar
+        // com SIGNAL aplicado no worker e o merge da escrita
+        // preservar/apagar bit errado.
+        uint64_t val;
+        if (regOff == 0x1080u)
+        {
+            std::lock_guard<std::mutex> lock(g_gsSignalMutex);
+            val = *reg;
+            if (off == 0u)
+                rt69LatchEeSigRead(val); // rt69 RMW handler
+        }
+        else
+            val = *reg;
         return (uint32_t)(val >> (off * 8));
     }
 
@@ -1847,7 +1880,12 @@ uint64_t PS2Memory::read64(uint32_t address)
         }
         uint64_t *reg = gsRegPtr(gs_regs, address);
         if (reg && regOff == 0x1080u)
-            rt69LatchEeSigRead(*reg); // rt69 RMW handler
+        {
+            std::lock_guard<std::mutex> lock(g_gsSignalMutex);
+            const uint64_t val74 = *reg;
+            rt69LatchEeSigRead(val74); // rt69 RMW handler
+            return val74;
+        }
         return reg ? *reg : 0;
     }
 
@@ -2448,6 +2486,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         if ((status & mask) != 0u)
             next |= (1u << 31);
         m_ioRegisters[address] = next;
+        // rt74 causa DMAC nivel no unmask: status pendente +
+        // mascara recem-ligada afirma a causa na hora no
+        // hardware (nivel); rt73 nao re-disparava e o handler
+        // produtor nunca rodava p/ aquela conclusao real.
+        {
+            const uint32_t dispatch =
+                ur::gs::rt74::dstat_unmask_dispatch(
+                    (current >> 16) & 0x3FFu, mask, status);
+            for (uint32_t cause = 0; cause < 10u; ++cause)
+                if ((dispatch & (1u << cause)) != 0u)
+                {
+                    queueCompletedDmacCause(cause);
+                    g_rt74DstatUnmaskDispatch.fetch_add(
+                        1u, std::memory_order_relaxed);
+                }
+        }
 
         // Clearing a channel's status also clears a completion the scheduler latched while that channel's cause was
         // disabled (DisableDmac): on hardware it is the same status bit, so EnableDmac after the clear raises nothing.
@@ -3653,7 +3707,7 @@ void PS2Memory::processPendingTransfers()
         // read/write e no present). PS2X_RT69_DEFER_DMAC=0 volta.
         if (asyncVif && rt69DeferOn())
         {
-            ++g_rt69DeferCount[1];
+            g_rt69DeferCount[1].fetch_add(1u, std::memory_order_acq_rel); // rt74 claim atomico
             g_rt69DeferPending.fetch_or(0x2u, std::memory_order_relaxed);
             g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -3673,7 +3727,7 @@ void PS2Memory::processPendingTransfers()
         // VU0 consumir. Mesmo defer, bit2.
         if (asyncVif && rt69DeferOn())
         {
-            ++g_rt69DeferCount[2];
+            g_rt69DeferCount[2].fetch_add(1u, std::memory_order_acq_rel); // rt74 claim atomico
             g_rt69DeferPending.fetch_or(0x4u, std::memory_order_relaxed);
             g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
             g_rt73DeferVif0.fetch_add(1u, std::memory_order_relaxed);
@@ -3690,7 +3744,7 @@ void PS2Memory::processPendingTransfers()
     {
         if (asyncVif && rt69DeferOn())
         {
-            ++g_rt69DeferCount[0];
+            g_rt69DeferCount[0].fetch_add(1u, std::memory_order_acq_rel); // rt74 claim atomico
             g_rt69DeferPending.fetch_or(0x1u, std::memory_order_relaxed);
             g_rt69DeferSet.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -3710,9 +3764,15 @@ void PS2Memory::processPendingTransfers()
 // DMA que o guest iniciou, quando o dado foi consumido.
 void ps2xRt69FlushDeferredDmac(PS2Memory &memory)
 {
-    const uint32_t pending =
-        g_rt69DeferPending.load(std::memory_order_relaxed);
-    if (pending == 0u)
+    // rt74: trabalho = pending OU count (encalhado com
+    // pending=0 entra; rt73 early-return so em pending).
+    const uint32_t pending0 =
+        g_rt69DeferPending.load(std::memory_order_acquire);
+    uint32_t counts0[3];
+    for (int i = 0; i < 3; ++i)
+        counts0[i] = g_rt69DeferCount[i].load(
+            std::memory_order_acquire);
+    if (!ur::gs::rt74::defer_any_work(pending0, counts0))
         return;
     // rt73 causa STR/TADR cedo: alem do worker ocioso, a
     // conclusao espera fila SIGNAL vazia e handler livre --
@@ -3720,58 +3780,93 @@ void ps2xRt69FlushDeferredDmac(PS2Memory &memory)
     // canal p/ outro produtor sobrescrever TADR antes do
     // handler consumir. CSR pendente nao segura (deadlock).
     // PS2X_RT73_DEFER_GATE=0 volta ao gate rt72.
-    bool sigQueued = false, handlerBusy = false;
-    if (rt73DeferGateOn())
-    {
+    // rt74 causa gate check-then-act: amostra 1x p/ os 3
+    // canais soltava cedo se handler/SIGNAL chegasse entre
+    // a amostra e a conclusao. Recheck por canal colado no
+    // claim (gate_recheck_held conta o que a rt73 soltaria).
+    auto sampleGate = [&](bool &sigQueued, bool &handlerBusy) {
+        sigQueued = false;
+        handlerBusy = false;
+        if (!rt73DeferGateOn())
+            return;
         {
             std::lock_guard<std::mutex> lock(g_gsSignalMutex);
             sigQueued = !g_gsSignalQueue.empty();
         }
         handlerBusy =
             g_gsHandlerBusy.load(std::memory_order_acquire);
-    }
-    auto holdFor = [&](bool workerBusy) {
+    };
+    bool sigQueued0 = false, handlerBusy0 = false;
+    sampleGate(sigQueued0, handlerBusy0);
+    // Busy so com count>0: vu1Busy tem pacing/efeito
+    // colateral e flush roda a cada present/IO.
+    struct Chan { uint32_t bit; int idx; uint32_t base;
+                  uint32_t cause; };
+    const Chan chans[3] = {
+        {0x1u, 0, 0x10009000u, 1u},
+        {0x2u, 1, 0x1000A000u, 2u},
+        {0x4u, 2, 0x10008000u, 0u},
+    };
+    for (const Chan &ch : chans)
+    {
+        const uint32_t countNow = g_rt69DeferCount[ch.idx].load(
+            std::memory_order_acquire);
+        if (countNow == 0u)
+        {
+            // Bit pending sem count = outro flush ja levou.
+            if ((pending0 & ch.bit) != 0u)
+                g_rt69DeferPending.fetch_and(
+                    ~ch.bit, std::memory_order_acq_rel);
+            continue;
+        }
+        const bool workerBusy = ch.idx == 0
+            ? ps2x::asyncvif::vu1Busy(memory)
+            : ps2x::asyncvif::pipelineBusy(memory);
         const auto hold = ur::gs::rt73::defer_hold(
-            workerBusy, sigQueued, handlerBusy);
+            workerBusy, sigQueued0, handlerBusy0);
         if (hold == ur::gs::rt73::DeferHold::kSignalQueued)
-            g_rt73DeferHeldSig.fetch_add(1u,
-                                         std::memory_order_relaxed);
-        else if (hold == ur::gs::rt73::DeferHold::kHandlerBusy)
+            g_rt73DeferHeldSig.fetch_add(
+                1u, std::memory_order_relaxed);
+        else if (hold ==
+                 ur::gs::rt73::DeferHold::kHandlerBusy)
             g_rt73DeferHeldHandler.fetch_add(
                 1u, std::memory_order_relaxed);
-        return hold == ur::gs::rt73::DeferHold::kFlush;
-    };
-    if ((pending & 0x1u) != 0u &&
-        holdFor(ps2x::asyncvif::vu1Busy(memory)))
-    {
-        const uint32_t n = g_rt69DeferCount[0];
-        g_rt69DeferCount[0] = 0u;
-        g_rt69DeferPending.fetch_and(~0x1u, std::memory_order_relaxed);
-        for (uint32_t i = 0; i < n; ++i)
-            memory.completeDmacChannel(0x10009000u, 1u);
-        memory.m_ioRegisters[0x10009020u] = 0u;
-        g_rt69DeferFlush.fetch_add(n, std::memory_order_relaxed);
-    }
-    if ((pending & 0x2u) != 0u &&
-        holdFor(ps2x::asyncvif::pipelineBusy(memory)))
-    {
-        const uint32_t n = g_rt69DeferCount[1];
-        g_rt69DeferCount[1] = 0u;
-        g_rt69DeferPending.fetch_and(~0x2u, std::memory_order_relaxed);
-        for (uint32_t i = 0; i < n; ++i)
-            memory.completeDmacChannel(0x1000A000u, 2u);
-        memory.m_ioRegisters[0x1000A020u] = 0u;
-        g_rt69DeferFlush.fetch_add(n, std::memory_order_relaxed);
-    }
-    if ((pending & 0x4u) != 0u &&
-        holdFor(ps2x::asyncvif::pipelineBusy(memory)))
-    {
-        const uint32_t n = g_rt69DeferCount[2];
-        g_rt69DeferCount[2] = 0u;
-        g_rt69DeferPending.fetch_and(~0x4u, std::memory_order_relaxed);
-        for (uint32_t i = 0; i < n; ++i)
-            memory.completeDmacChannel(0x10008000u, 0u);
-        memory.m_ioRegisters[0x10008020u] = 0u;
+        if (hold != ur::gs::rt73::DeferHold::kFlush)
+            continue;
+        bool sigNow = false, handlerNow = false;
+        sampleGate(sigNow, handlerNow);
+        if (ur::gs::rt74::gate_recheck_hold(true, sigNow,
+                                            handlerNow))
+        {
+            g_rt74GateRecheckHeld.fetch_add(
+                1u, std::memory_order_relaxed);
+            continue;
+        }
+        // rt74 claim atomico: exchange leva n, concorrente
+        // leva 0 -- flush nunca passa de set. Encalhado
+        // (count sem pending) contado na recuperacao.
+        const bool stranded = ur::gs::rt74::defer_stranded(
+            g_rt69DeferPending.load(std::memory_order_acquire),
+            ch.bit, countNow);
+        const uint32_t n = g_rt69DeferCount[ch.idx].exchange(
+            0u, std::memory_order_acq_rel);
+        if (n == 0u)
+            continue;
+        if (stranded)
+            g_rt74DeferStranded.fetch_add(
+                1u, std::memory_order_relaxed);
+        g_rt69DeferPending.fetch_and(~ch.bit,
+                                     std::memory_order_acq_rel);
+        g_rt74DeferClaim.fetch_add(n, std::memory_order_relaxed);
+        {
+            // Emissao serializada EE x present: complete
+            // mexe em m_ioRegisters (map) e na fila de causas.
+            std::lock_guard<std::mutex> emit(
+                g_rt74DeferEmitMutex);
+            for (uint32_t i = 0; i < n; ++i)
+                memory.completeDmacChannel(ch.base, ch.cause);
+            memory.m_ioRegisters[ch.base + 0x20u] = 0u;
+        }
         g_rt69DeferFlush.fetch_add(n, std::memory_order_relaxed);
     }
 }
@@ -5018,6 +5113,31 @@ void ps2xRt73QuitDiag(char *out, size_t outSize)
         g_rt69DeferPending.load(std::memory_order_relaxed),
         static_cast<unsigned long long>(
             g_rt73FreezeEarly.load(std::memory_order_relaxed)));
+}
+// rt74 contadores por causa p/ hang-diag (so leitura):
+// claim/stranded do defer, recheck do gate, unmask DMAC.
+// Invariante no log novo: defer_flush <= defer_set.
+void ps2xRt74QuitDiag(char *out, size_t outSize)
+{
+    std::snprintf(
+        out, outSize,
+        "rt74quit(defer_claim=%llu defer_stranded=%llu "
+        "gate_recheck_held=%llu dstat_unmask_dispatch=%llu "
+        "defer_set=%llu defer_flush=%llu)",
+        static_cast<unsigned long long>(
+            g_rt74DeferClaim.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt74DeferStranded.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt74GateRecheckHeld.load(
+                std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt74DstatUnmaskDispatch.load(
+                std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt69DeferSet.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+            g_rt69DeferFlush.load(std::memory_order_relaxed)));
 }
 void ps2xRt71ClearFreezeRing()
 {

@@ -1717,6 +1717,7 @@ struct GpuTexAtlasT {
   // contencao (reset defrag cooldown ou recusa CPU),
   // nunca ping-pong. Fora do rollback: o veto aconteceu.
   uint64_t hot_blocked = 0;
+  uint64_t hot_last_resort = 0;  // rt74 tier final pos-flush
   bool is_hot_large(const Slot& sl) const {
     const uint64_t age = clock >= sl.last_use
         ? clock - sl.last_use : 0;
@@ -1822,15 +1823,21 @@ struct GpuTexAtlasT {
     slots.swap(out);
   }
   void split_rest_shelf(Slot& sl, int w, int h) {
+    // rt74 (log 1qd2 menu occ83-86 free0 frag0): o teto32
+    // descartava os restos <32 e o atlas "lotava" com ~17%
+    // nao representado -- alloc_fail/textoobig com espaco
+    // real sobrando. Resto exato sempre representado (mesma
+    // origem shelf rt34, so o resto vira free reutilizavel;
+    // colocacao shelf nao muda).
     const size_t idx = size_t(&sl - slots.data());
     const int rx = sl.x + w, rw = sl.w - w;
     const int by = sl.y + h, bh = sl.h - h;
     const int ox = sl.x, oy = sl.y, ow = sl.w;
-    if (rw >= 32 && h >= 32) {
+    if (rw > 0 && h > 0) {
       slots.push_back(Slot{0, rx, oy, rw, h, 0, false});
       ++splits;
     }
-    if (bh >= 32 && ow >= 32) {
+    if (bh > 0 && ow > 0) {
       slots.push_back(Slot{0, ox, by, ow, bh, 0, false});
       ++splits;
     }
@@ -1855,7 +1862,46 @@ struct GpuTexAtlasT {
     }
     int x = shelf_x, y = shelf_y, sh = shelf_h;
     if (x + w > w_) { y += sh; x = 0; sh = 0; }
-    if (y + h > h_) return nullptr;
+    if (y + h > h_) {
+      // rt74: shelf cheia mas cauda da linha atual + faixa
+      // de baixo podem caber (occ83/free0 do 1qd2). Materializa
+      // como free SO onde nenhum slot existente intersecta
+      // (overlap = double-alloc) e tenta best-fit uma vez.
+      const GpuRect cand[2] = {
+          {shelf_x, shelf_y, w_, shelf_y + shelf_h},
+          {0, shelf_y + shelf_h, w_, h_}};
+      bool added = false;
+      for (const GpuRect& c : cand) {
+        if (c.empty()) continue;
+        bool clash = false;
+        for (const Slot& sl : slots)
+          clash = clash || (c.x0 < sl.x + sl.w &&
+                            sl.x < c.x1 && c.y0 < sl.y + sl.h &&
+                            sl.y < c.y1);
+        if (!clash) {
+          slots.push_back(Slot{0, c.x0, c.y0, c.x1 - c.x0,
+                               c.y1 - c.y0, 0, false});
+          added = true;
+        }
+      }
+      if (!added) return nullptr;
+      shelf_x = w_; shelf_y = h_; shelf_h = 0;
+      size_t b2 = slots.size();
+      for (size_t i = 0; i < slots.size(); ++i) {
+        const Slot& sl = slots[i];
+        if (sl.key != 0 || sl.w < w || sl.h < h) continue;
+        if (b2 == slots.size() ||
+            int64_t(sl.w) * sl.h <
+                int64_t(slots[b2].w) * slots[b2].h)
+          b2 = i;
+      }
+      if (b2 == slots.size()) return nullptr;
+      split_rest_shelf(slots[b2], w, h);
+      Slot& sl = slots[b2];
+      sl.key = key; sl.uploaded = false;
+      sl.last_use = ++clock; ++alloc_ok;
+      return &sl;
+    }
     slots.push_back(Slot{key, x, y, w, h, ++clock, false});
     shelf_x = x + w; shelf_y = y;
     shelf_h = std::max(sh, h);
@@ -2053,7 +2099,8 @@ struct GpuTexAtlasT {
   Slot* alloc_evict_assemble(
       uint64_t key, int w, int h,
       const std::vector<uint64_t>& protect,
-      uint64_t victim_budget = 128) {
+      uint64_t victim_budget = 128,
+      bool allow_hot_last_resort = false) {
     if (w <= 0 || h <= 0 || w > w_ || h > h_) return nullptr;
     ++assemble_calls;
     if (Slot* sl = alloc(key, w, h)) { ++assemble_ok; return sl; }
@@ -2070,6 +2117,7 @@ struct GpuTexAtlasT {
     const uint64_t snap_vhl = victim_hot_large;
     const uint64_t snap_vam = victim_age_min;
     const int snap_vw = last_victim_w, snap_vh = last_victim_h;
+    const uint64_t snap_hlr = hot_last_resort;
     uint64_t victims = 0;
     for (;;) {
       coalesce_free();
@@ -2126,7 +2174,13 @@ struct GpuTexAtlasT {
       if (!victim) break;
       // rt26: so vitima quente/grande resta = contem
       // (rollback -> reset defrag/recusa), nunca ping-pong.
-      if (victim_hot) break;
+      // rt74 tier final: chamador pos-flush protegendo SO o
+      // pend (bind real) pode liberar o veto -- recusar
+      // textoobig (replay CPU = bloco menu/HUD/Capcom no
+      // 1qd2, 33751 recusas) e pior que re-upload futuro da
+      // vitima quente; custo segue preferindo fria/barata.
+      if (victim_hot && !allow_hot_last_resort) break;
+      if (victim_hot) ++hot_last_resort;
       if (victim_rank < 2) ++adj_victims;
       note_victim(*victim);
       victim->key = 0; victim->uploaded = false;
@@ -2140,6 +2194,7 @@ struct GpuTexAtlasT {
     last_victim_key = snap_vk; last_victim_age = snap_va;
     victim_hot_large = snap_vhl; victim_age_min = snap_vam;
     last_victim_w = snap_vw; last_victim_h = snap_vh;
+    hot_last_resort = snap_hlr;
     return nullptr;
   }
   void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
@@ -2765,6 +2820,41 @@ struct GpuTexVariantTracker {
     return evict;
   }
 };
+// rt74 negative-cache do atlas (log 1qd2: alloc_fail10703 e
+// textoobig33751 numa janela, miss33755): o cooldown rt26 era
+// de UMA chave; com dezenas de chaves recusadas alternando,
+// cada draw refazia multi+assemble O(slots^2) antes de
+// recusar -- CPU queimada no thrash, unique 2-8 e zero.
+// Anel das ultimas recusas com cooldown por chave: recusa
+// recente da MESMA chave nao refaz a busca; chave nova ou
+// cooldown vencido tenta de verdade (atlas pode ter liberado).
+struct GpuAtlasRefuseCache {
+  static constexpr size_t kCap = 64;
+  static constexpr uint64_t kCooldownSubmits = 64;
+  struct Entry { uint64_t key = 0, seq = 0; };
+  Entry entries[kCap] = {};
+  size_t next = 0;
+  uint64_t hits = 0;
+  void clear() { for (Entry& e : entries) e = Entry{}; next = 0; }
+  bool refused_recently(uint64_t key, uint64_t seq) {
+    if (key == 0) return false;
+    for (const Entry& e : entries)
+      if (e.key == key && seq >= e.seq &&
+          seq - e.seq < kCooldownSubmits) {
+        ++hits;
+        return true;
+      }
+    return false;
+  }
+  void note_refused(uint64_t key, uint64_t seq) {
+    if (key == 0) return;
+    for (Entry& e : entries)
+      if (e.key == key) { e.seq = seq; return; }
+    entries[next] = Entry{key, seq};
+    next = (next + 1) % kCap;
+  }
+};
+
 // HUD held rt26: fresh = valid novo UNION redraw desde o
 // snapshot. So valid novo era cego por construcao (snapshot
 // nasce valid fullscreen via seed; HUD de dano redesenhado
@@ -4610,6 +4700,87 @@ inline bool rt73_fb_exact_disjoint(
   return true;
 }
 
+// --- rt74 frente A (log rt73 1qd2) ------------------------------
+// Menu/HUD/Capcom em bloco + atlas thrash + matpartial combate
+// med236 (fb131/barrier89/wo16 na janela960) + exact42639/
+// copy212MB + unique2-8/zero + prepare_fail161. Contencao sem
+// replay CPU pesado e sem tocar pisca rt69 (held180/grace3/
+// Live bloqueado/black guard fbw/HUD vida/contador unique).
+//
+// Feedback dois planos: a rt73 so provava o plano de cor e
+// qualquer dirty_z cruzando o footprint bloqueava o skip.
+// Textura na geometria do plano Z (tbp==zbp*32, tbw==fbw,
+// familia palavra-cheia CT32/CT24 ou Z32/Z24 -- zx=0x18
+// permuta blocos dentro da pagina, familia cruzada NAO
+// prova) com amostrado
+// disjunto do dirty_z prova o lado depth igual ao de cor.
+// CT16/Z16 identico idem. Qualquer outra geometria nao prova.
+inline bool rt74_fb_plane_disjoint(
+    uint32_t tex_psm, uint32_t tex_tbp0, uint32_t tex_tbw,
+    GpuRect sampled, uint32_t plane_base, uint32_t plane_fbw,
+    uint32_t plane_psm, const GpuRect* dirty, size_t n_dirty) {
+  if (sampled.empty() || tex_tbp0 != plane_base * 32u ||
+      tex_tbw != plane_fbw || plane_fbw == 0)
+    return false;
+  const auto fam_ct = [](uint32_t psm) {
+    return psm == sw::PSMCT32 || psm == sw::PSMCT24;
+  };
+  const auto fam_z = [](uint32_t psm) {
+    return psm == sw::PSMZ32 || psm == sw::PSMZ24;
+  };
+  const bool ok = (fam_ct(tex_psm) && fam_ct(plane_psm)) ||
+      (fam_z(tex_psm) && fam_z(plane_psm)) ||
+      (tex_psm == plane_psm &&
+       (tex_psm == sw::PSMCT16 || tex_psm == sw::PSMCT16S ||
+        tex_psm == sw::PSMZ16 || tex_psm == sw::PSMZ16S));
+  if (!ok) return false;
+  for (size_t i = 0; i < n_dirty; ++i) {
+    const GpuRect& r = dirty[i];
+    if (r.empty()) continue;
+    if (sampled.x0 < r.x1 && r.x0 < sampled.x1 &&
+        sampled.y0 < r.y1 && r.y0 < sampled.y1)
+      return false;
+  }
+  return true;
+}
+// Barreira de leitura exata disjunta: touch de leitura com
+// rects completos, todo rect casando exato um plano do epoch
+// (cor e/ou depth, ciclo sem alias) e disjunto dos dirty
+// rects DESSE plano = CPU nao le nenhum texel sujo; o
+// matpartial por pagina era falso positivo. Rect que nao
+// casa nenhum plano (alias/T8/outra base) nao prova nada.
+// dirty_c/dirty_z incluem o pend do epoch ativo (chamador).
+inline bool rt74_read_disjoint_dirty(
+    const GpuWriteRect* reads, size_t n_reads, bool complete,
+    uint32_t fbp, uint32_t zbp, uint32_t fbw,
+    uint32_t frame_psm, uint32_t zpsm,
+    const GpuRect* dirty_c, size_t n_dirty_c,
+    const GpuRect* dirty_z, size_t n_dirty_z) {
+  if (!complete || n_reads == 0) return false;
+  const auto disjoint = [](GpuRect r, const GpuRect* d,
+                           size_t n) {
+    for (size_t i = 0; i < n; ++i)
+      if (!d[i].empty() && r.x0 < d[i].x1 && d[i].x0 < r.x1 &&
+          r.y0 < d[i].y1 && d[i].y0 < r.y1)
+        return false;
+    return true;
+  };
+  for (size_t i = 0; i < n_reads; ++i) {
+    const GpuWriteRect& wr = reads[i];
+    if (wr.rect.empty()) continue;
+    const bool mc = gpu_write_rect_exact_for_plane(
+        wr, fbp, fbw, frame_psm);
+    const bool mz = gpu_write_rect_exact_for_plane(
+        wr, zbp, fbw, zpsm);
+    if (!mc && !mz) return false;
+    if (mc && !disjoint(wr.rect, dirty_c, n_dirty_c))
+      return false;
+    if (mz && !disjoint(wr.rect, dirty_z, n_dirty_z))
+      return false;
+  }
+  return true;
+}
+
 // --- Anel de fence de 3 frames ----------------------------------
 // Slot s=seq%3 (staging+cmd+fence) so e reescrito depois do fence
 // do submit seq-3, ultimo uso do slot (mesma quarentena do
@@ -4899,6 +5070,7 @@ inline constexpr size_t kRt71FeedbackValidCap = 256;
 struct GpuRt71FeedbackPlanner {
   std::vector<GpuRect> valid;  // feedback == RT nestes rects
   uint64_t copies = 0, copy_px = 0, skipped_segs = 0;
+  uint64_t trimmed = 0;  // rt74 valid trim (sem clear total)
   // Copies necessarias p/ o seg exact ler dst em `cover`.
   // Marca cover como valido (a copia precede o draw no cmdbuf).
   std::vector<GpuRect> copies_for(
@@ -4921,7 +5093,19 @@ struct GpuRt71FeedbackPlanner {
     }
     for (const GpuRect& r : cover) gpu_rects_add(valid, r);
     valid = gpu_rects_coalesce(valid);
-    if (valid.size() > kRt71FeedbackValidCap) valid.clear();
+    if (valid.size() > kRt71FeedbackValidCap) {
+      // rt74 (1qd2 exact42639 copy212MB/janela): limpar o
+      // valid inteiro no cap forcava recopia de tudo no seg
+      // seguinte. Trim mantem os maiores rects (area) ate o
+      // cap; descartado so custa recopia dele, nunca errado
+      // (valid menor = copia a mais, nunca dst velho lido).
+      std::sort(valid.begin(), valid.end(),
+                [](const GpuRect& a, const GpuRect& b) {
+                  return a.area() > b.area();
+                });
+      trimmed += valid.size() - kRt71FeedbackValidCap;
+      valid.resize(kRt71FeedbackValidCap);
+    }
     return need;
   }
   // Draw (exact ou nao) escreveu cor em `cover`: feedback

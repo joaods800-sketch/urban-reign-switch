@@ -1640,7 +1640,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[2816];  // rt69: token auth no fim nao trunca
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt73 id=rt73-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt74 id=rt74-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "

@@ -403,6 +403,14 @@ struct Deko3dSinkStats {
   uint64_t rt73_boot_seed = 0;       // bootstrap epoch semeado
   uint64_t rt73_boot_seed_kb = 0;
   uint64_t rt73_boot_matall = 0;     // dirty mergeado antes
+  // rt74 frente A (log 1qd2): contencao atlas/exact/feedback.
+  uint64_t rt74_tier3_ok = 0, rt74_tier3_fail = 0;
+  uint64_t rt74_hot_evict = 0;       // vitima quente tier final
+  uint64_t rt74_refuse_cache_hit = 0;
+  uint64_t rt74_variant_evict = 0;   // variante velha sem pin
+  uint64_t rt74_fb_zskip = 0;        // feedback dois planos
+  uint64_t rt74_barrier_read_skip = 0;
+  uint64_t rt74_fb_trim = 0;         // planner valid trim
   int rt73_last_prepfail = 0;        // Rt73PrepareFail
   uint32_t rt73_last_prepfail_fbp = 0, rt73_last_prepfail_psm = 0;
   bool ready = false, dead = false;
