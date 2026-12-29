@@ -8,6 +8,7 @@
 #include "ps2_log.h"
 #include "ur_novo/gs/produtor_rt70.hpp" // rt70 frente B rastreio produtor
 #include "ur_novo/platform/audio_out_pool.hpp" // rt71 saida audio
+#include "ur_novo/gs/telemetria_rt76.hpp" // rt76 so telemetria
 #include "ur_novo/present/cutscene_ring.hpp" // rt72 frente C: agenda census
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -138,6 +139,14 @@ struct Rt71AudioOut {
     // padded + underrun observado no diag.
     uint64_t last_submit_ms = 0, stale_flush = 0,
              underrun_diag = 0, first_nonzero_ms = 0;
+    // rt76 SO telemetria audio: peak/contagem ANTES do pool
+    // (amostra entregue pelo IOP) x depois (pool aceito);
+    // origem real do submitAudio e o mix SPU2 do IOP, ADX
+    // separado nao e acessivel aqui (unknown nomeado).
+    uint64_t pre_submitted = 0, pre_nonzero = 0, pre_silent = 0;
+    uint32_t pre_peak = 0;
+    uint64_t first_submit_ms = 0, first_nonzero_rel_ms = 0;
+    char first_nonzero_fase[16] = "unknown";
 #if defined(__SWITCH__)
     // audout exige buffer alinhado 0x1000 e tamanho multiplo
     // de 0x1000: pool 4x4096 frames stereo int16 = 16 KiB.
@@ -252,10 +261,39 @@ struct Rt71AudioOut {
         if (!ready) { dropped_notready += frames; return false; }
         collect_released_locked();
         const bool hadNonzero = pool.ever_nonzero;
+        for (size_t i = 0; i < frames; ++i) {
+            const int32_t l = samples[i * 2], r = samples[i * 2 + 1];
+            if (l == 0 && r == 0) { ++pre_silent; continue; }
+            ++pre_nonzero;
+            const uint32_t al = uint32_t(l < 0 ? -l : l);
+            const uint32_t ar = uint32_t(r < 0 ? -r : r);
+            if (al > pre_peak) pre_peak = al;
+            if (ar > pre_peak) pre_peak = ar;
+        }
+        pre_submitted += frames;
         pool.write(samples, frames);
         last_submit_ms = rt69NowMs();
-        if (!hadNonzero && pool.ever_nonzero)
+        if (first_submit_ms == 0) first_submit_ms = last_submit_ms;
+        if (!hadNonzero && pool.ever_nonzero) {
             first_nonzero_ms = last_submit_ms;
+            first_nonzero_rel_ms =
+                last_submit_ms >= first_submit_ms
+                    ? last_submit_ms - first_submit_ms : 0;
+            // Fase declarada no momento do primeiro nonzero.
+            std::snprintf(first_nonzero_fase,
+                          sizeof(first_nonzero_fase), "unknown");
+            if (FILE *f = std::fopen(
+                    "sdmc:/switch/urban-reign/rt76_fase.txt",
+                    "rb")) {
+                char b[32] = {};
+                const size_t n = std::fread(b, 1, sizeof(b) - 1, f);
+                std::fclose(f); b[n] = '\0';
+                std::snprintf(
+                    first_nonzero_fase, sizeof(first_nonzero_fase),
+                    "%s", ur::gs::rt76::phase_name(
+                        ur::gs::rt76::phase_from_text(b)));
+            }
+        }
         append_ready_locked();
         return true;
 #else
@@ -350,7 +388,16 @@ extern "C" void ps2xRt71AudioDiag(char *out, size_t outSize) {
                   "nonzero_win=%llu silent_win=%llu padded=%llu "
                   "stale_flush=%llu partial=%zu "
                   "submit_age_ms=%llu first_nonzero_ms=%llu "
-                  "underrun_diag=%llu)",
+                  "underrun_diag=%llu) "
+                  "rt76audio(origem=iop_spu2_mix adx=unknown "
+                  "vozes_ativas=unknown pre_peak=%u "
+                  "pre_nonzero=%llu pre_silent=%llu "
+                  "pre_submitted=%llu post_peak=%u "
+                  "post_nonzero=%llu post_silent=%llu "
+                  "first_nonzero_rel_ms=%llu "
+                  "first_nonzero_fase=%s "
+                  "submitted=%llu silent=%llu nonzero=%llu "
+                  "coherent=1)",
                   g_rt71AudioOut.ready ? 1 : 0, g_rt71AudioOut.init_rc,
                   g_rt71AudioOut.start_rc, g_rt71AudioOut.append_rc,
                   static_cast<unsigned long long>(g_rt71AudioOut.append_fail),
@@ -378,7 +425,28 @@ extern "C" void ps2xRt71AudioDiag(char *out, size_t outSize) {
                   static_cast<unsigned long long>(
                       g_rt71AudioOut.first_nonzero_ms),
                   static_cast<unsigned long long>(
-                      g_rt71AudioOut.underrun_diag));
+                      g_rt71AudioOut.underrun_diag),
+                  g_rt71AudioOut.pre_peak,
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pre_nonzero),
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pre_silent),
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pre_submitted),
+                  g_rt71AudioOut.pool.peak_abs,
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pool.nonzero_frames),
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pool.silent_frames),
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.first_nonzero_rel_ms),
+                  g_rt71AudioOut.first_nonzero_fase,
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pool.submitted_frames),
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pool.silent_frames),
+                  static_cast<unsigned long long>(
+                      g_rt71AudioOut.pool.nonzero_frames));
 }
 #if !defined(PLATFORM_SWITCH)
 #include <rlgl.h> // raylib low-level GL (screenshots); no raylib on Switch
@@ -3851,7 +3919,7 @@ void PS2Runtime::run()
             uint64_t hbAudioPlay = m_audioBackend.playCalls();
             (void)ps2xRt72AudioCounters(&hbAudioSub, &hbAudioDrop,
                                         &hbAudioPlay);
-            char hbLine[4608]; // rt73 +rt73audio // rt72 +rt72audio // rt71 +rt71audio // rt22 +mem/temp // v27 gs_q27 // v18.0 censo; v18.2 clock/applet/vu; v18.4 GIF/EE/contencao; v20 present
+            char hbLine[6144]; // rt76 folga // rt73 +rt73audio // rt72 +rt72audio // rt71 +rt71audio // rt22 +mem/temp // v27 gs_q27 // v18.0 censo; v18.2 clock/applet/vu; v18.4 GIF/EE/contencao; v20 present
             std::snprintf(hbLine, sizeof(hbLine),
                           "heartbeat tick=%llu vsync=%llu vsync_d=%llu vsync_rate=%llu.%llu/s pc=0x%x ra=0x%x sp=0x%x gp=0x%x gameFinished=%d threads=%llu dma=%llu gif=%llu gsw=%llu vif=%llu dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx pmode=0x%llx gsThreaded=%d gsWorker=%d gsQueue=%llu/%llu cd=%llu/%llu prof wait=%llu.%llu up=%llu.%llu blit=%llu.%llu ms/loop n=%llu gsw=%llu%% bandwait=%llu.%llu bandidle=%llu.%llu mtvu=%d vu=%llu%% gif=%llu%% eesync=%llu%% fmac_ld=%llu cpu_mhz=%u mem_mhz=%u gpu_mhz=%u applet=%d vu_core=%u vu_sampler=%d vu_sched=%s vu_lazy=%d vu_gate=%d wall_ms=%llu main_tick_ms=%llu main_core=%u vu_tick_ms=%llu idle0_ms=%llu idle1_ms=%llu idle2_ms=%llu ee_tick_ms=%llu ee_core=%u gif_tick_ms=%llu gif_core=%u gif_q=%llu/%llu gif_qkb=%llu vu_q=%llu/%llu gif_age_us=%llu gif_age_max_us=%llu gif_block_vu_ms=%llu ee_enq_block_ms=%llu ee_sync_vu_ms=%llu ee_sync_gif_ms=%llu d_chunks=%llu d_jobs=%llu gif_wait_to=%llu gif_replays=%llu idle_rc=0x%x/0x%x/0x%x idle_pct=%lld/%lld/%lld/%lld present_async=%d/%llu/%llu/%llu publish_kb=%u publish_wait_ms=%llu/%llu published_kb=%llu chunks_pub=%llu gs_q27=%llu/%llu age_us=%llu/%llu exec_max_us=%llu gs_idle_ms=%llu pubwait_max_ms=%llu mem_mb=%llu/%llu temp_c=%d/%d temp_rc=0x%x/0x%x audio ready=%d sub_frames=%llu dropped_nostream=%llu play_calls=%llu %s",
                           static_cast<unsigned long long>(heartbeatTick),
@@ -3999,11 +4067,61 @@ void PS2Runtime::run()
                           static_cast<unsigned long long>(hbAudioDrop),
                           static_cast<unsigned long long>(hbAudioPlay),
                           [] {
-                            static thread_local char rt71Buf[1024]; // rt73 +rt73audio
+                            static thread_local char rt71Buf[1536]; // rt76 +rt76audio
                             ps2xRt71AudioDiag(rt71Buf, sizeof(rt71Buf));
                             return rt71Buf;
                           }());
             urban::log::write(urban::log::Category::Run, urban::log::Level::Info, hbLine);
+            {
+                // rt76 SO telemetria: clock EFETIVO (clkrst) +
+                // dock/applet + folhas por thread + breadcrumb.
+                // Tentativa pcv fica no boot (main.cpp rt76).
+                int opMode = -1;
+#if defined(__SWITCH__)
+                opMode = static_cast<int>(appletGetOperationMode());
+#endif
+                char rt76Line[1024];
+                std::snprintf(
+                    rt76Line, sizeof(rt76Line),
+                    "RT76-CLOCK id=rt76-telemetria "
+                    "clock_efetivo_cpu_mhz=%u clock_efetivo_mem_mhz=%u "
+                    "clock_efetivo_gpu_mhz=%u fonte=clkrstGetClockRate "
+                    "applet=%d operation_mode=%d dock=%s "
+                    "ee_tick_ms=%llu gif_tick_ms=%llu "
+                    "vu_tick_ms=%llu main_tick_ms=%llu "
+                    "gsw_pct=%llu vu_pct=%llu gif_pct=%llu "
+                    "eesync_pct=%llu gif_block_vu_ms=%llu "
+                    "ee_enq_block_ms=%llu ee_sync_vu_ms=%llu "
+                    "ee_sync_gif_ms=%llu "
+                    "breadcrumb=dma%llu/gif%llu/cd%llu/%llu/"
+                    "vsync%llu/clock_%u_%u_%u",
+                    hbCpuMhz, hbMemMhz, hbGpuMhz, hbAppletType,
+                    opMode,
+                    opMode == 1 ? "console"
+                    : opMode == 0 ? "portatil" : "unknown",
+                    static_cast<unsigned long long>(hbEeTickMs),
+                    static_cast<unsigned long long>(hbGifTickMs),
+                    static_cast<unsigned long long>(hbVuTickMs),
+                    static_cast<unsigned long long>(hbMainTickMs),
+                    static_cast<unsigned long long>(hbGswPct),
+                    static_cast<unsigned long long>(hbVuPct),
+                    static_cast<unsigned long long>(hbGifPct),
+                    static_cast<unsigned long long>(hbEeSyncPct),
+                    static_cast<unsigned long long>(hbGifBlockMs),
+                    static_cast<unsigned long long>(hbEnqBlockMs),
+                    static_cast<unsigned long long>(hbSyncVuMs),
+                    static_cast<unsigned long long>(hbSyncGifMs),
+                    static_cast<unsigned long long>(
+                        m_memory.dmaStartCount()),
+                    static_cast<unsigned long long>(
+                        m_memory.gifCopyCount()),
+                    static_cast<unsigned long long>(cdReadOkCount()),
+                    static_cast<unsigned long long>(cdReadFailCount()),
+                    static_cast<unsigned long long>(hbVsyncNow),
+                    hbCpuMhz, hbMemMhz, hbGpuMhz);
+                urban::log::write(urban::log::Category::Run,
+                                  urban::log::Level::Info, rt76Line);
+            }
         }
         // v10: FPS overlay rate — push 1x/s (two-slot ~2s window). Checked
         // every loop iteration, so in practice it fires once per host-loop

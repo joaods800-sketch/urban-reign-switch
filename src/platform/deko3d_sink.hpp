@@ -416,6 +416,23 @@ struct Deko3dSinkStats {
   uint64_t rt75_sprite_exact_refused = 0;  // defesa sink
   uint64_t rt75_varev_blocked_pend = 0;
   uint64_t rt75_shelf_mat_px = 0, rt75_shelf_mat_calls = 0;
+  // rt76 SO telemetria (log dwyc): coerencia fina separada
+  // de barreira GPU. barrier_skips antigo = skip_disjoint+
+  // skip_writeonly+skip_read_disjoint (conferir no log).
+  uint64_t rt76_barrier_calls = 0, rt76_barrier_touch = 0;
+  uint64_t rt76_barrier_no_touch = 0, rt76_barrier_not_real = 0;
+  uint64_t rt76_skip_disjoint = 0, rt76_skip_writeonly = 0;
+  uint64_t rt76_skip_read_disjoint = 0;
+  uint64_t rt76_mat_partial_calls = 0, rt76_mat_full_calls = 0;
+  uint64_t rt76_mat_partial_pages = 0;
+  uint64_t rt76_mat_full_reason[4] = {};  // cpu/xfer/mat/outro
+  // Readback dividido (folhas; readback_us antigo inclusivo
+  // = encode+submit+fence_wait+copy+residuo, sem merge).
+  uint64_t rt76_rb_encode_us = 0, rt76_rb_submit_us = 0;
+  uint64_t rt76_rb_fence_wait_us = 0, rt76_rb_copy_us = 0;
+  uint64_t rt76_rb_chunks = 0, rt76_merge_calls = 0;
+  uint64_t rt76_merge_max_us = 0, rt76_rb_max_us = 0;
+  uint64_t rt76_fence_wait_n = 0, rt76_fence_wait_max_us = 0;
   int rt73_last_prepfail = 0;        // Rt73PrepareFail
   uint32_t rt73_last_prepfail_fbp = 0, rt73_last_prepfail_psm = 0;
   bool ready = false, dead = false;

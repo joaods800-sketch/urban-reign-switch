@@ -6,9 +6,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <unordered_set>
 #include "gs/psm_sink.hpp"
 #include "gs/rt_authority.hpp"
+#include "gs/telemetria_rt76.hpp"
 #include "gs/swizzle.hpp"
 #include "platform/deko3d_sink_shaders.hpp"
 
@@ -27,6 +29,23 @@ struct Rt17Timer {
                          .count());
   }
 };
+// rt76: barreiras GPU reais emitidas (dkCmdBufBarrier) e
+// submits da fila do sink, contados na chamada. Inclui o
+// bringup isolado (mesma TU); present conta a parte dele.
+std::atomic<uint64_t> g_rt76_dk_full{0}, g_rt76_dk_frag{0};
+std::atomic<uint64_t> g_rt76_dk_submit{0};
+void rt76_dk_barrier(DkCmdBuf cb, DkBarrier type,
+                     uint32_t flags) {
+  if (type == DkBarrier_Fragments)
+    g_rt76_dk_frag.fetch_add(1, std::memory_order_relaxed);
+  else
+    g_rt76_dk_full.fetch_add(1, std::memory_order_relaxed);
+  dkCmdBufBarrier(cb, type, flags);
+}
+void rt76_dk_submit(DkQueue q, DkCmdList list) {
+  g_rt76_dk_submit.fetch_add(1, std::memory_order_relaxed);
+  dkQueueSubmitCommands(q, list);
+}
 uint64_t us_since(Clock::time_point t0) {
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                       Clock::now() - t0)
@@ -322,6 +341,12 @@ struct Deko3dSink::Impl {
     uint64_t rt74_zskip = 0, rt74_readskip = 0, rt74_trim = 0;
     uint64_t rt75_spr_ref = 0, rt75_varev_blk = 0;
     uint64_t rt75_shelf_px = 0, rt75_shelf_calls = 0;
+    uint64_t rt76_barrier_calls = 0, rt76_touch = 0;
+    uint64_t rt76_no_touch = 0, rt76_not_real = 0;
+    uint64_t rt76_skip_d = 0, rt76_skip_wo = 0;
+    uint64_t rt76_skip_rd = 0, rt76_mat_p = 0;
+    uint64_t rt76_mat_f = 0, rt76_dk_full = 0;
+    uint64_t rt76_dk_frag = 0, rt76_dk_submit = 0;
     uint64_t rt68_wo = 0, rt68_wo_px = 0, rt68_wo_fb = 0;
     uint64_t rt68_wo_skip = 0, rt68_wo_flush = 0;
     uint64_t rt68_clip_full = 0;
@@ -496,6 +521,9 @@ struct Deko3dSink::Impl {
     const uint64_t us = us_since(t0);
     stats.wait_us += us;
     ++stats.wait_n;
+    ++stats.rt76_fence_wait_n;
+    stats.rt76_fence_wait_max_us =
+        std::max(stats.rt76_fence_wait_max_us, us);
     if (r == DkResult_Success) {
       // rt12: ts so de slot sinalizado, delta capado no timeout
       // (log tpv6 estourou 1,4e16 com slot sem submit).
@@ -788,7 +816,7 @@ bool Deko3dSink::init() {
         std::unique_lock<std::mutex> lock;
         if (!im.own_queue_created && im.submit_mutex)
           lock = std::unique_lock<std::mutex>(*im.submit_mutex);
-        dkQueueSubmitCommands(im.queue, list);
+        rt76_dk_submit(im.queue, list);
         dkQueueSignalFence(im.queue, &im.fences[slot], true);
         im.fence_used[slot] = true;
         im.fence_ts[slot] = Clock::now();
@@ -837,7 +865,7 @@ bool Deko3dSink::init() {
     ds0.depthTestEnable = false; ds0.depthWriteEnable = false;
     dkCmdBufBindDepthStencilState(im.cmdbuf, &ds0);
     dkCmdBufClearColorFloat(im.cmdbuf, 0, DkColorMask_RGBA, 1, 0, 1, 1);
-    dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+    rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
                         DkInvalidateFlags_Descriptors |
@@ -865,7 +893,7 @@ bool Deko3dSink::init() {
     dkCmdBufClear(im.cmdbuf);
     dkCmdBufAddMemory(im.cmdbuf, im.cmd_mem, 2 * kCmdSlotBytes,
                       kCmdSlotBytes);
-    dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+    rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
                         DkInvalidateFlags_Descriptors |
@@ -904,7 +932,7 @@ bool Deko3dSink::init() {
     dkCmdBufBindVtxBufferState(im.cmdbuf, &vtx_state, 1);
     dkCmdBufBindVtxBuffer(im.cmdbuf, 0, staging_gpu + kOffVertex, 256);
     dkCmdBufDraw(im.cmdbuf, DkPrimitive_Triangles, 6, 1, 0, 0);
-    dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+    rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
                         DkInvalidateFlags_Descriptors |
@@ -930,7 +958,7 @@ bool Deko3dSink::init() {
       const DkCopyBuf tex_buf{staging_gpu + kOffTex, 0, 0};
       dkCmdBufClear(im.cmdbuf);
       dkCmdBufAddMemory(im.cmdbuf, im.cmd_mem, 0, kCmdSlotBytes);
-      dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+      rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                       DkInvalidateFlags_L2Cache |
                           DkInvalidateFlags_Shader |
                           DkInvalidateFlags_Image |
@@ -962,7 +990,7 @@ bool Deko3dSink::init() {
       dkCmdBufClear(im.cmdbuf);
       dkCmdBufAddMemory(im.cmdbuf, im.cmd_mem, kCmdSlotBytes,
                         kCmdSlotBytes);
-      dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+      rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                       DkInvalidateFlags_L2Cache |
                           DkInvalidateFlags_Shader |
                           DkInvalidateFlags_Image |
@@ -991,7 +1019,7 @@ bool Deko3dSink::init() {
       dkCmdBufBindVtxBuffer(im.cmdbuf, 0, staging_gpu + kOffVertex,
                             256);
       dkCmdBufDraw(im.cmdbuf, DkPrimitive_Triangles, 6, 1, 0, 0);
-      dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+      rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                       DkInvalidateFlags_L2Cache |
                           DkInvalidateFlags_Shader |
                           DkInvalidateFlags_Image |
@@ -1038,7 +1066,7 @@ bool Deko3dSink::init() {
       dkCmdBufClear(im.cmdbuf);
       dkCmdBufAddMemory(im.cmdbuf, im.cmd_mem, 2 * kCmdSlotBytes,
                         kCmdSlotBytes);
-      dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+      rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                       DkInvalidateFlags_L2Cache |
                           DkInvalidateFlags_Shader |
                           DkInvalidateFlags_Image |
@@ -1078,7 +1106,7 @@ bool Deko3dSink::init() {
       dkCmdBufClearColorFloat(im.cmdbuf, 0, DkColorMask_RGBA,
                               clear_v, clear_v, clear_v, clear_v);
       dkCmdBufDraw(im.cmdbuf, DkPrimitive_Triangles, 6, 1, 0, 0);
-      dkCmdBufBarrier(im.cmdbuf, DkBarrier_Full,
+      rt76_dk_barrier(im.cmdbuf, DkBarrier_Full,
                       DkInvalidateFlags_L2Cache |
                           DkInvalidateFlags_Shader |
                           DkInvalidateFlags_Image |
@@ -1683,6 +1711,21 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt75_varev_blk = s.rt75_varev_blocked_pend;
   cur.rt75_shelf_px = s.rt75_shelf_mat_px;
   cur.rt75_shelf_calls = s.rt75_shelf_mat_calls;
+  cur.rt76_barrier_calls = s.rt76_barrier_calls;
+  cur.rt76_touch = s.rt76_barrier_touch;
+  cur.rt76_no_touch = s.rt76_barrier_no_touch;
+  cur.rt76_not_real = s.rt76_barrier_not_real;
+  cur.rt76_skip_d = s.rt76_skip_disjoint;
+  cur.rt76_skip_wo = s.rt76_skip_writeonly;
+  cur.rt76_skip_rd = s.rt76_skip_read_disjoint;
+  cur.rt76_mat_p = s.rt76_mat_partial_calls;
+  cur.rt76_mat_f = s.rt76_mat_full_calls;
+  cur.rt76_dk_full = g_rt76_dk_full.load(
+      std::memory_order_relaxed);
+  cur.rt76_dk_frag = g_rt76_dk_frag.load(
+      std::memory_order_relaxed);
+  cur.rt76_dk_submit = g_rt76_dk_submit.load(
+      std::memory_order_relaxed);
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1696,8 +1739,7 @@ int Deko3dSink::format_window(char* buf, int size,
   const uint64_t wall_ms = pr.valid && now_us > pr.wall_us
       ? (now_us - pr.wall_us) / 1000 : 0;
   const uint64_t busy_d = d(cur.busy_us, pr.busy_us);
-  const uint64_t gpu_proxy = wall_ms
-      ? gpu_pct_of(busy_d / 1000, wall_ms) : 0;
+  // rt76: sem gpu_proxy_pct (idade de fence nao e % GPU).
   const auto occ = im.atlas.occupancy();
   const uint64_t atlas_px = uint64_t(im.atlas.w_) *
                             uint64_t(im.atlas.h_);
@@ -1741,10 +1783,30 @@ int Deko3dSink::format_window(char* buf, int size,
     if (eoff >= sizeof(err_buf) - 64) break;
   }
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
+  // rt76 atlas: maior retangulo nao representado (bounded:
+  // so calcula com <=512 slots; -1 = nao calculado).
+  int64_t rt76_largest_unrep = -1;
+  if (im.atlas.slots.size() <= 512) {
+    std::vector<GpuRect> have;
+    have.reserve(im.atlas.slots.size());
+    for (const auto& sl : im.atlas.slots)
+      have.push_back(GpuRect{sl.x, sl.y, sl.x + sl.w,
+                             sl.y + sl.h});
+    rt76_largest_unrep = 0;
+    for (const GpuRect& c : gpu_rect_minus_list(
+             GpuRect{0, 0, im.atlas.w_, im.atlas.h_}, have))
+      rt76_largest_unrep =
+          std::max<int64_t>(rt76_largest_unrep, c.area());
+  }
+  const char* rt76_shelf_motivo =
+      occ.unrepresented_px == 0 ? "representado"
+      : s.rt75_shelf_mat_calls > 0 ? "materializou_e_sobrou"
+                                   : "shelf_nao_lotou_altura";
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt75 id=rt75-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
-      "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
+      "GS-LOGFULL rt76 id=rt76-telemetria win presents=%llu/%llu wall_ms=%llu "
+      "wall_valid=%d wall_start_us=%llu wall_end_us=%llu "
+      "gpu_fence_age_est_ms=%llu wait_ms_subset=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
       "verts=%llu batches=%llu direct=%llu/%llu cum=%llu/%llu "
@@ -1804,11 +1866,35 @@ int Deko3dSink::format_window(char* buf, int size,
       "fbtrim%llu "
       "rt75_win=sprite_exact_refused%llu/varev_blocked_pend%llu/"
       "shelf_mat_px%llu/shelf_mat_calls%llu/unrep_px%llu/"
-      "crash_watch_seq%llu/crash_watch_submits%llu",
+      "crash_watch_seq%llu/crash_watch_submits%llu "
+      "rt76=barrier_calls%llu/touch%llu/no_touch%llu/"
+      "not_real%llu/skip_disjoint%llu/skip_writeonly%llu/"
+      "skip_read_disjoint%llu/mat_partial%llu/mat_full%llu/"
+      "mat_partial_pages%llu/mat_full_reason%llu,%llu,%llu,%llu/"
+      "dk_barrier_full_cum%llu/dk_barrier_fragments_cum%llu/"
+      "dk_submit_cum%llu/dk_barrier_full_win%llu/"
+      "dk_barrier_fragments_win%llu/dk_submit_win%llu/"
+      "mat_count%llu/mat_total_us%llu/mat_avg_us%llu/"
+      "mat_max_us%llu/merge_calls%llu/merge_total_us%llu/"
+      "merge_avg_us%llu/merge_max_us%llu/"
+      "rb_total_us_incl%llu/rb_encode_us%llu/rb_submit_us%llu/"
+      "rb_fence_wait_us%llu/rb_copy_us%llu/rb_chunks%llu/"
+      "rb_max_us%llu/fence_wait_us_subset%llu/"
+      "fence_wait_n%llu/fence_wait_max_us%llu/"
+      "gpu_fence_age_est_us_cum%llu/submit_us_incl%llu/"
+      "seed_us_subset%llu/texcopy_us_subset%llu/"
+      "atlas_live_px%llu/atlas_free_rep_px%llu/"
+      "atlas_unrep_px%llu/atlas_total_px%llu/atlas_sum_ok%llu/"
+      "atlas_largest_free_rep_px%llu/"
+      "atlas_largest_unrep_px%lld/shelf_x%d/shelf_y%d/"
+      "shelf_h%d/shelf_mat_calls%llu/shelf_mat_px%llu/"
+      "shelf_nao_mat_motivo%s",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
-      (unsigned long long)gpu_proxy,
+      pr.valid ? 1 : 0,
+      (unsigned long long)(pr.valid ? pr.wall_us : 0),
+      (unsigned long long)now_us,
       (unsigned long long)(busy_d / 1000),
       (unsigned long long)(d(cur.wait_us, pr.wait_us) / 1000),
       (unsigned long long)(s.wait_max_us / 1000),
@@ -2092,7 +2178,72 @@ int Deko3dSink::format_window(char* buf, int size,
                             pr.rt75_shelf_calls),
       (unsigned long long)occ.unrepresented_px,
       (unsigned long long)im.seq,
-      (unsigned long long)s.submits);
+      (unsigned long long)s.submits,
+      (unsigned long long)d(cur.rt76_barrier_calls,
+                            pr.rt76_barrier_calls),
+      (unsigned long long)d(cur.rt76_touch, pr.rt76_touch),
+      (unsigned long long)d(cur.rt76_no_touch,
+                            pr.rt76_no_touch),
+      (unsigned long long)d(cur.rt76_not_real,
+                            pr.rt76_not_real),
+      (unsigned long long)d(cur.rt76_skip_d, pr.rt76_skip_d),
+      (unsigned long long)d(cur.rt76_skip_wo,
+                            pr.rt76_skip_wo),
+      (unsigned long long)d(cur.rt76_skip_rd,
+                            pr.rt76_skip_rd),
+      (unsigned long long)d(cur.rt76_mat_p, pr.rt76_mat_p),
+      (unsigned long long)d(cur.rt76_mat_f, pr.rt76_mat_f),
+      (unsigned long long)s.rt76_mat_partial_pages,
+      (unsigned long long)s.rt76_mat_full_reason[0],
+      (unsigned long long)s.rt76_mat_full_reason[1],
+      (unsigned long long)s.rt76_mat_full_reason[2],
+      (unsigned long long)s.rt76_mat_full_reason[3],
+      (unsigned long long)cur.rt76_dk_full,
+      (unsigned long long)cur.rt76_dk_frag,
+      (unsigned long long)cur.rt76_dk_submit,
+      (unsigned long long)d(cur.rt76_dk_full,
+                            pr.rt76_dk_full),
+      (unsigned long long)d(cur.rt76_dk_frag,
+                            pr.rt76_dk_frag),
+      (unsigned long long)d(cur.rt76_dk_submit,
+                            pr.rt76_dk_submit),
+      (unsigned long long)s.materializes,
+      (unsigned long long)s.materialize_us,
+      (unsigned long long)(s.materializes
+          ? s.materialize_us / s.materializes : 0),
+      (unsigned long long)s.materialize_max_us,
+      (unsigned long long)s.rt76_merge_calls,
+      (unsigned long long)s.merge_us,
+      (unsigned long long)(s.rt76_merge_calls
+          ? s.merge_us / s.rt76_merge_calls : 0),
+      (unsigned long long)s.rt76_merge_max_us,
+      (unsigned long long)s.readback_us,
+      (unsigned long long)s.rt76_rb_encode_us,
+      (unsigned long long)s.rt76_rb_submit_us,
+      (unsigned long long)s.rt76_rb_fence_wait_us,
+      (unsigned long long)s.rt76_rb_copy_us,
+      (unsigned long long)s.rt76_rb_chunks,
+      (unsigned long long)s.rt76_rb_max_us,
+      (unsigned long long)s.wait_us,
+      (unsigned long long)s.rt76_fence_wait_n,
+      (unsigned long long)s.rt76_fence_wait_max_us,
+      (unsigned long long)s.rt11_gpu_busy_us_est,
+      (unsigned long long)s.submit_us,
+      (unsigned long long)s.seed_us,
+      (unsigned long long)s.rt15_tex_copy_us,
+      (unsigned long long)occ.live_px,
+      (unsigned long long)occ.free_px,
+      (unsigned long long)occ.unrepresented_px,
+      (unsigned long long)atlas_px,
+      (unsigned long long)(rt76::atlas_sum_closed(
+          occ.live_px, occ.free_px, occ.unrepresented_px,
+          atlas_px) ? 1 : 0),
+      (unsigned long long)occ.largest_free_px,
+      (long long)rt76_largest_unrep,
+      im.atlas.shelf_x, im.atlas.shelf_y, im.atlas.shelf_h,
+      (unsigned long long)s.rt75_shelf_mat_calls,
+      (unsigned long long)s.rt75_shelf_mat_px,
+      rt76_shelf_motivo);
   cur.valid = true;
   im.win_snap = cur;
   return n;
@@ -3584,7 +3735,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
                     uint32_t(up.w), uint32_t(up.h), 1},
         staging_gpu + kOffTex + up.off * 4});
   auto barrier_full = [](DkCmdBuf cb) {
-    dkCmdBufBarrier(cb, DkBarrier_Full,
+    rt76_dk_barrier(cb, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache |
                         DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
@@ -3624,7 +3775,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
         std::unique_lock<std::mutex> lock;
         if (!own_queue_created && submit_mutex)
           lock = std::unique_lock<std::mutex>(*submit_mutex);
-        dkQueueSubmitCommands(queue, plist);
+        rt76_dk_submit(queue, plist);
         dkQueueSignalFence(queue, &fences[cslot], true);
         fence_used[cslot] = true;
         fence_ts[cslot] = Clock::now();
@@ -3790,7 +3941,7 @@ bool Deko3dSink::Impl::flush_aggregate() {
     std::unique_lock<std::mutex> lock;
     if (!own_queue_created && submit_mutex)
       lock = std::unique_lock<std::mutex>(*submit_mutex);
-    dkQueueSubmitCommands(queue, list);
+    rt76_dk_submit(queue, list);
     dkQueueSignalFence(queue, &fences[main_slot], true);
     fence_used[main_slot] = true;
     fence_ts[main_slot] = Clock::now();
@@ -4063,11 +4214,13 @@ bool Deko3dSink::Impl::materialize_slot(
         static_cast<uint8_t*>(dkMemBlockGetCpuAddr(this->staging[slot]));
     const DkGpuAddr staging_gpu =
         dkMemBlockGetGpuAddr(this->staging[slot]);
+    const auto t_rb_encode = Clock::now();  // rt76 folha
+    ++stats.rt76_rb_chunks;
     DkCmdBuf cb = cmdbuf;
     dkCmdBufClear(cb);
     dkCmdBufAddMemory(cb, cmd_mem, slot * kCmdSlotBytes,
                       kCmdSlotBytes);
-    dkCmdBufBarrier(cb, DkBarrier_Full,
+    rt76_dk_barrier(cb, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache |
                         DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
@@ -4111,27 +4264,35 @@ bool Deko3dSink::Impl::materialize_slot(
     stats.max_rects_chunk = std::max<uint64_t>(
         stats.max_rects_chunk, (ic - ic0) + (iz - iz0));
     const DkCmdList list = dkCmdBufFinishList(cb);
+    stats.rt76_rb_encode_us += us_since(t_rb_encode);
+    const auto t_rb_submit = Clock::now();  // rt76 folha
     {
       std::unique_lock<std::mutex> lock;
       if (!own_queue_created && submit_mutex)
         lock = std::unique_lock<std::mutex>(*submit_mutex);
-      dkQueueSubmitCommands(queue, list);
+      rt76_dk_submit(queue, list);
       dkQueueSignalFence(queue, &fences[slot], true);
       fence_used[slot] = true;
       fence_ts[slot] = Clock::now();
       fence_ts_valid[slot] = true;
       dkQueueFlush(queue);
     }
+    stats.rt76_rb_submit_us += us_since(t_rb_submit);
     ++seq;
+    const auto t_rb_fence = Clock::now();  // rt76 folha
     if (!wait_fence(slot)) {
+      stats.rt76_rb_fence_wait_us += us_since(t_rb_fence);
       kill("deko3d sink fence timeout (materialize)");
       return false;
     }
+    stats.rt76_rb_fence_wait_us += us_since(t_rb_fence);
     stats.readback_bytes += uint64_t(run_c + run_z) * 4;
     const auto t_merge = Clock::now();
+    const auto t_rb_copy = Clock::now();  // rt76 folha
     std::memcpy(scratch.data(), staging + kOffColor, run_c * 4);
     std::memcpy(scratch.data() + kRegionBytes / 4,
                 staging + kOffDepth, run_z * 4);
+    stats.rt76_rb_copy_us += us_since(t_rb_copy);
     const uint32_t* out_color = scratch.data();
     const float* out_depth = reinterpret_cast<const float*>(
         scratch.data() + kRegionBytes / 4);
@@ -4180,11 +4341,18 @@ bool Deko3dSink::Impl::materialize_slot(
           }
       }
     }
-    stats.merge_us += us_since(t_merge);
+    const uint64_t merge_chunk_us = us_since(t_merge);
+    stats.merge_us += merge_chunk_us;
+    ++stats.rt76_merge_calls;
+    stats.rt76_merge_max_us =
+        std::max(stats.rt76_merge_max_us, merge_chunk_us);
   }
   // rt63 ms: rb exclui merge (antes conta dupla no log).
-  stats.readback_us += gpu_rt63_rb_excl_merge_us(
+  const uint64_t rb_this_us = gpu_rt63_rb_excl_merge_us(
       us_since(t_mat), stats.merge_us - merge_us0);
+  stats.readback_us += rb_this_us;
+  stats.rt76_rb_max_us =
+      std::max(stats.rt76_rb_max_us, rb_this_us);
   ++stats.materializes;
   if (partial) ++stats.feedback_partial;
   stats.materialize_us += us_since(t_mat);
@@ -4790,13 +4958,17 @@ int Deko3dSink::blend_exact_ok() const {
 bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
   Impl& im = *impl_;
   Rt17Timer t17_barrier(&im.stats.rt17_barrier_us);
+  ++im.stats.rt76_barrier_calls;
   if (!im.stats.ready) return true;
-  if (!gs::gpu_flush_is_real_barrier(reason))
+  if (!gs::gpu_flush_is_real_barrier(reason)) {
+    ++im.stats.rt76_barrier_not_real;
     return !im.stats.dead;  // StateChange/BatchFull: agrega segue
+  }
   if (im.touch_hint_set &&
       (reason == gs::GpuFlushReason::CpuPrim ||
        reason == gs::GpuFlushReason::Xfer ||
        reason == gs::GpuFlushReason::Materialize)) {
+    ++im.stats.rt76_barrier_touch;
     // rt68: move (barrier_skip598k no log rt67 pagava copia
     // de 4 vetores por barreira; touch e consumido aqui).
     const auto wr = std::move(im.touch_write);
@@ -5091,9 +5263,27 @@ bool Deko3dSink::barrier(gs::GpuFlushReason reason) {
     im.stats.rt14_barrier_pages +=
         pages.size() * uint64_t(barrier_mats);
     im.subtract_valid_all(wr, wr_rects);
-    if (!any_mat) ++im.stats.barrier_skips;
+    if (!any_mat) {
+      ++im.stats.barrier_skips;
+      // rt76: motivo do skip nomeado (soma == barrier_skips
+      // do caminho touch; wo/read-disjoint tem prioridade).
+      if (wo68) ++im.stats.rt76_skip_writeonly;
+      else if (rt74_read_skip)
+        ++im.stats.rt76_skip_read_disjoint;
+      else ++im.stats.rt76_skip_disjoint;
+    } else {
+      ++im.stats.rt76_mat_partial_calls;
+      im.stats.rt76_mat_partial_pages +=
+          pages.size() * uint64_t(barrier_mats);
+    }
     return !im.stats.dead;
   }
+  ++im.stats.rt76_barrier_no_touch;
+  ++im.stats.rt76_mat_full_calls;
+  ++im.stats.rt76_mat_full_reason[
+      reason == gs::GpuFlushReason::CpuPrim ? 0
+      : reason == gs::GpuFlushReason::Xfer ? 1
+      : reason == gs::GpuFlushReason::Materialize ? 2 : 3];
   im.touch_hint_set = false;
   im.touch_write.clear();
   im.touch_read.clear();
@@ -5352,7 +5542,7 @@ bool Deko3dSink::direct_present_prepare5(
                             slot * kCmdSlotBytes,
                             kCmdSlotBytes);
           auto barrier24b = [](DkCmdBuf c) {
-            dkCmdBufBarrier(c, DkBarrier_Full,
+            rt76_dk_barrier(c, DkBarrier_Full,
                             DkInvalidateFlags_L2Cache |
                                 DkInvalidateFlags_Shader |
                                 DkInvalidateFlags_Image |
@@ -5395,7 +5585,7 @@ bool Deko3dSink::direct_present_prepare5(
             if (!im.own_queue_created && im.submit_mutex)
               lock = std::unique_lock<std::mutex>(
                   *im.submit_mutex);
-            dkQueueSubmitCommands(im.queue, list);
+            rt76_dk_submit(im.queue, list);
             dkQueueSignalFence(im.queue, &im.fences[slot],
                                true);
             im.fence_used[slot] = true;
@@ -5576,7 +5766,7 @@ bool Deko3dSink::direct_present_prepare5(
                             hslot * kCmdSlotBytes,
                             kCmdSlotBytes);
           auto barrier24 = [](DkCmdBuf c) {
-            dkCmdBufBarrier(c, DkBarrier_Full,
+            rt76_dk_barrier(c, DkBarrier_Full,
                             DkInvalidateFlags_L2Cache |
                                 DkInvalidateFlags_Shader |
                                 DkInvalidateFlags_Image |
@@ -5603,7 +5793,7 @@ bool Deko3dSink::direct_present_prepare5(
             if (!im.own_queue_created && im.submit_mutex)
               lock = std::unique_lock<std::mutex>(
                   *im.submit_mutex);
-            dkQueueSubmitCommands(im.queue, hlist);
+            rt76_dk_submit(im.queue, hlist);
             dkQueueSignalFence(im.queue, &im.fences[hslot],
                                true);
             im.fence_used[hslot] = true;
@@ -5639,7 +5829,7 @@ bool Deko3dSink::direct_present_prepare5(
     dkCmdBufClear(cb);
     dkCmdBufAddMemory(cb, im.cmd_mem, slot * kCmdSlotBytes,
                       kCmdSlotBytes);
-    dkCmdBufBarrier(cb, DkBarrier_Full,
+    rt76_dk_barrier(cb, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache |
                         DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
@@ -5650,7 +5840,7 @@ bool Deko3dSink::direct_present_prepare5(
       std::unique_lock<std::mutex> lock;
       if (!im.own_queue_created && im.submit_mutex)
         lock = std::unique_lock<std::mutex>(*im.submit_mutex);
-      dkQueueSubmitCommands(im.queue, list);
+      rt76_dk_submit(im.queue, list);
       dkQueueSignalFence(im.queue, &im.fences[slot], true);
       im.fence_used[slot] = true;
       im.fence_ts[slot] = Clock::now();
@@ -5934,7 +6124,7 @@ bool Deko3dSink::direct_present_prepare5(
         dkCmdBufAddMemory(cb, im.cmd_mem, slot * kCmdSlotBytes,
                           kCmdSlotBytes);
         auto barrier_full = [](DkCmdBuf c) {
-          dkCmdBufBarrier(c, DkBarrier_Full,
+          rt76_dk_barrier(c, DkBarrier_Full,
                           DkInvalidateFlags_L2Cache |
                               DkInvalidateFlags_Shader |
                               DkInvalidateFlags_Image |
@@ -5958,7 +6148,7 @@ bool Deko3dSink::direct_present_prepare5(
           std::unique_lock<std::mutex> lock;
           if (!im.own_queue_created && im.submit_mutex)
             lock = std::unique_lock<std::mutex>(*im.submit_mutex);
-          dkQueueSubmitCommands(im.queue, list);
+          rt76_dk_submit(im.queue, list);
           dkQueueSignalFence(im.queue, &im.fences[slot], true);
           im.fence_used[slot] = true;
           im.fence_ts[slot] = Clock::now();
@@ -5998,7 +6188,7 @@ bool Deko3dSink::direct_present_prepare5(
     dkCmdBufClear(cb);
     dkCmdBufAddMemory(cb, im.cmd_mem, slot * kCmdSlotBytes,
                       kCmdSlotBytes);
-    dkCmdBufBarrier(cb, DkBarrier_Full,
+    rt76_dk_barrier(cb, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache |
                         DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
@@ -6009,7 +6199,7 @@ bool Deko3dSink::direct_present_prepare5(
       std::unique_lock<std::mutex> lock;
       if (!im.own_queue_created && im.submit_mutex)
         lock = std::unique_lock<std::mutex>(*im.submit_mutex);
-      dkQueueSubmitCommands(im.queue, list);
+      rt76_dk_submit(im.queue, list);
       dkQueueSignalFence(im.queue, &im.fences[slot], true);
       im.fence_used[slot] = true;
       im.fence_ts[slot] = Clock::now();
@@ -6046,7 +6236,7 @@ bool Deko3dSink::direct_present_prepare5(
       const DkImageRect rect{0, 0, 0, uint32_t(w), uint32_t(h), 1};
       const DkCopyBuf buf{staging_gpu + kOffColor, 0, 0};
       auto barrier_full = [](DkCmdBuf c2) {
-        dkCmdBufBarrier(c2, DkBarrier_Full,
+        rt76_dk_barrier(c2, DkBarrier_Full,
                         DkInvalidateFlags_L2Cache |
                             DkInvalidateFlags_Shader |
                             DkInvalidateFlags_Image |
@@ -6095,7 +6285,7 @@ bool Deko3dSink::direct_present_prepare5(
         std::unique_lock<std::mutex> lock;
         if (!im.own_queue_created && im.submit_mutex)
           lock = std::unique_lock<std::mutex>(*im.submit_mutex);
-        dkQueueSubmitCommands(im.queue, l2);
+        rt76_dk_submit(im.queue, l2);
         dkQueueSignalFence(im.queue, &im.fences[slot], true);
         im.fence_used[slot] = true;
         im.fence_ts[slot] = Clock::now();
@@ -6379,7 +6569,7 @@ int run_isolated_gpu_bringup(DkDevice device, DkQueue queue,
     {
       std::unique_lock<std::mutex> lock;
       if (submit_mutex) lock = std::unique_lock<std::mutex>(*submit_mutex);
-      dkQueueSubmitCommands(queue, list);
+      rt76_dk_submit(queue, list);
       dkQueueSignalFence(queue, &fences[slot], true);
       dkQueueFlush(queue);
     }
@@ -6406,7 +6596,7 @@ int run_isolated_gpu_bringup(DkDevice device, DkQueue queue,
     dkCmdBufBindDepthStencilState(cmdbuf, &ds);
   };
   auto barrier = [&]() {
-    dkCmdBufBarrier(cmdbuf, DkBarrier_Full,
+    rt76_dk_barrier(cmdbuf, DkBarrier_Full,
                     DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
                         DkInvalidateFlags_Image |
                         DkInvalidateFlags_Descriptors |

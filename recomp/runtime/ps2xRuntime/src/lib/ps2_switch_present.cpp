@@ -32,6 +32,7 @@ extern "C" int ps2_movie_direct_poll(const uint8_t **y, const uint8_t **u,
                                      uint32_t *h, int *is_new);
 extern "C" void ps2_movie_direct_present_done(int ok);
 #include "ur_novo/gs/gpu_sink_plan.hpp" // rt24 acquire gate puro
+#include "ur_novo/gs/telemetria_rt76.hpp" // rt76 so telemetria
 #include "urban/log.h" // v7: diagnostics go through urban::log::write (the one
                         // persistent FILE* that reaches urban.log).
 #if defined(__SWITCH__) || defined(PLATFORM_SWITCH)
@@ -100,6 +101,45 @@ namespace ps2_switch_present
         // rt68: FPS apresentado (direct+software ok), janela
         // 500 ms. Meter tocado sob g_presentMutex nos dois
         // caminhos de sucesso; atomico so p/ desenho/upload.
+        // rt76 SO telemetria: intervalos present/unique em
+        // anel limitado (percentil exato sobre retido),
+        // fase declarada por arquivo ou estimada, barreiras
+        // dk do present contadas na chamada.
+        ur::gs::rt76::IntervalRing<1024> g_rt76PresentRing;
+        ur::gs::rt76::IntervalRing<1024> g_rt76UniqueRing;
+        uint64_t g_rt76LastPresentUs = 0, g_rt76LastUniqueUs = 0;
+        uint64_t g_rt76LastMovieUs = 0;
+        std::atomic<uint64_t> g_rt76DkFull{0}, g_rt76DkFrag{0};
+        void rt76PresentDkBarrier(DkCmdBuf cb, DkBarrier mode,
+                                  uint32_t flags)
+        {
+            if (mode == DkBarrier_Fragments)
+                g_rt76DkFrag.fetch_add(1, std::memory_order_relaxed);
+            else
+                g_rt76DkFull.fetch_add(1, std::memory_order_relaxed);
+            dkCmdBufBarrier(cb, mode, flags);
+        }
+        ur::gs::rt76::Phase g_rt76DeclaredPhase =
+            ur::gs::rt76::Phase::Unknown;
+        void rt76ReadDeclaredPhase()
+        {
+            // Declaracao do pai/Joao: arquivo com uma palavra
+            // (boot/logo/menu/filme/combate/pause/quit/missao).
+            // Sem arquivo valido, fase e estimada/unknown --
+            // combate nunca e inventado pelo codigo.
+            if (FILE *f = std::fopen(
+                    "sdmc:/switch/urban-reign/rt76_fase.txt", "rb"))
+            {
+                char buf[32] = {};
+                const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                std::fclose(f);
+                buf[n] = '\0';
+                g_rt76DeclaredPhase =
+                    ur::gs::rt76::phase_from_text(buf);
+            }
+            else
+                g_rt76DeclaredPhase = ur::gs::rt76::Phase::Unknown;
+        }
         ur::gs::GpuPresentedFpsMeter g_presentedFpsMeter;
         std::atomic<uint32_t> g_presentedFps{0u};  // rt68 unico
         std::atomic<bool> g_latchedNewFrame{false};
@@ -109,6 +149,18 @@ namespace ps2_switch_present
             const uint64_t nowUs = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
+            if (g_rt76LastPresentUs != 0 && nowUs > g_rt76LastPresentUs)
+                g_rt76PresentRing.push(static_cast<uint32_t>(
+                    (nowUs - g_rt76LastPresentUs) / 1000u));
+            g_rt76LastPresentUs = nowUs;
+            if (newFrame)
+            {
+                if (g_rt76LastUniqueUs != 0 &&
+                    nowUs > g_rt76LastUniqueUs)
+                    g_rt76UniqueRing.push(static_cast<uint32_t>(
+                        (nowUs - g_rt76LastUniqueUs) / 1000u));
+                g_rt76LastUniqueUs = nowUs;
+            }
             if (!g_presentedFpsMeter.note_present(nowUs, newFrame))
                 return;
             g_presentedFps.store(g_presentedFpsMeter.unique_fps,
@@ -117,19 +169,80 @@ namespace ps2_switch_present
                 nowUs - g_presentedFpsLogUs >= 1000000u)
             {
                 g_presentedFpsLogUs = nowUs;
-                char buf[224];
-                std::snprintf(buf, sizeof(buf),
-                              "GS-RT75 id=rt75-tudo-combinada presented_fps=%u "
-                              "unique_fps=%u presented_total=%llu "
-                              "unique_total=%llu repeat_total=%llu window_ms=500",
-                              g_presentedFpsMeter.fps,
-                              g_presentedFpsMeter.unique_fps,
-                              (unsigned long long)g_presentedFpsMeter.total,
-                              (unsigned long long)g_presentedFpsMeter.unique_total,
-                              (unsigned long long)(g_presentedFpsMeter.total -
-                                                   g_presentedFpsMeter.unique_total));
+                rt76ReadDeclaredPhase();
+                const bool movieRecent =
+                    g_rt76LastMovieUs != 0 &&
+                    nowUs >= g_rt76LastMovieUs &&
+                    nowUs - g_rt76LastMovieUs <= 2000000u;
+                const auto estimada = ur::gs::rt76::phase_estimated(
+                    g_presentedFpsMeter.total, movieRecent);
+                const bool declarada =
+                    g_rt76DeclaredPhase !=
+                    ur::gs::rt76::Phase::Unknown;
+                const auto fase = declarada ? g_rt76DeclaredPhase
+                                            : estimada;
+                char buf[768];
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "GS-RT76 id=rt76-telemetria presented_fps=%u "
+                    "unique_fps=%u presented_total=%llu "
+                    "unique_total=%llu repeat_total=%llu window_ms=500 "
+                    "fase=%s fase_fonte=%s fase_estimada=%s "
+                    "present_int_p50_ms=%u present_int_p95_ms=%u "
+                    "present_int_p99_ms=%u unique_int_p50_ms=%u "
+                    "unique_int_p95_ms=%u unique_int_p99_ms=%u "
+                    "present_n_retido=%d unique_n_retido=%d "
+                    "dk_barrier_present_full_cum=%llu "
+                    "dk_barrier_present_fragments_cum=%llu "
+                    "breadcrumb=present%llu/unique%llu/repeat%llu/"
+                    "fase_%s",
+                    g_presentedFpsMeter.fps,
+                    g_presentedFpsMeter.unique_fps,
+                    (unsigned long long)g_presentedFpsMeter.total,
+                    (unsigned long long)g_presentedFpsMeter.unique_total,
+                    (unsigned long long)(g_presentedFpsMeter.total -
+                                         g_presentedFpsMeter.unique_total),
+                    ur::gs::rt76::phase_name(fase),
+                    declarada ? "arquivo" : "estimada",
+                    ur::gs::rt76::phase_name(estimada),
+                    g_rt76PresentRing.percentile(50),
+                    g_rt76PresentRing.percentile(95),
+                    g_rt76PresentRing.percentile(99),
+                    g_rt76UniqueRing.percentile(50),
+                    g_rt76UniqueRing.percentile(95),
+                    g_rt76UniqueRing.percentile(99),
+                    g_rt76PresentRing.kept, g_rt76UniqueRing.kept,
+                    (unsigned long long)g_rt76DkFull.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)g_rt76DkFrag.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)g_presentedFpsMeter.total,
+                    (unsigned long long)g_presentedFpsMeter.unique_total,
+                    (unsigned long long)(g_presentedFpsMeter.total -
+                                         g_presentedFpsMeter.unique_total),
+                    ur::gs::rt76::phase_name(fase));
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, buf);
+                // Breadcrumb bounded 1/s em stage.txt (fsync
+                // do writeStageFile; nunca por evento/frame).
+                char stage[256];
+                std::snprintf(
+                    stage, sizeof(stage),
+                    "rt76-breadcrumb fase=%s fase_fonte=%s "
+                    "presented=%llu unique=%llu repeat=%llu "
+                    "dk_barrier_present_full=%llu "
+                    "dk_barrier_present_fragments=%llu",
+                    ur::gs::rt76::phase_name(fase),
+                    declarada ? "arquivo" : "estimada",
+                    (unsigned long long)g_presentedFpsMeter.total,
+                    (unsigned long long)g_presentedFpsMeter.unique_total,
+                    (unsigned long long)(g_presentedFpsMeter.total -
+                                         g_presentedFpsMeter.unique_total),
+                    (unsigned long long)g_rt76DkFull.load(
+                        std::memory_order_relaxed),
+                    (unsigned long long)g_rt76DkFrag.load(
+                        std::memory_order_relaxed));
+                urban::log::writeStageFile(stage);
             }
         }
 
@@ -1005,7 +1118,7 @@ namespace ps2_switch_present
             // cena/clock (docs/AUDITORIA-DEKO3D-VCSNX.md).
             if (!g_artifactBarrier && !forceDirect)
                 return;
-            dkCmdBufBarrier(g_cmdbuf,
+            rt76PresentDkBarrier(g_cmdbuf,
                             forceDirect ? DkBarrier_Fragments : DkBarrier_Full,
                             DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader |
                                 DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors |
@@ -1015,7 +1128,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT75 id=rt75-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT76 id=rt76-telemetria barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1737,7 +1850,7 @@ namespace ps2_switch_present
                 const DkImageRect rect{0u, 0u, 0u, planeW[i], planeH[i], 1u};
                 dkCmdBufCopyBufferToImage(g_cmdbuf, &src, &view, &rect, 0u);
             }
-            dkCmdBufBarrier(g_cmdbuf, DkBarrier_Full,
+            rt76PresentDkBarrier(g_cmdbuf, DkBarrier_Full,
                             DkInvalidateFlags_L2Cache |
                                 DkInvalidateFlags_Shader |
                                 DkInvalidateFlags_Image |
@@ -1792,6 +1905,10 @@ namespace ps2_switch_present
                 dkQueuePresentImage(g_queue, g_swapchain, slot);
             }
             ++g_moviePresents;
+            g_rt76LastMovieUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()
+                        .time_since_epoch()).count());
             notePresentedFrame(isNew);
             latency_hist::inputPresentTracker().notePresentNow();
             return true;
