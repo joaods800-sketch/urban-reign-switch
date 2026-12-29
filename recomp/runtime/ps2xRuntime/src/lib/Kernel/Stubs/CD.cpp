@@ -36,6 +36,12 @@ namespace ps2_stubs
         struct CdReqRing { uint32_t id=0,lbn=0,sectors=0,buf=0,ra=0; int ok=0; };
         CdReqRing g_cdReqRing[16]; uint32_t g_cdReqRingPos=0;
         uint64_t g_cdReqTotal=0, g_cdReqFail=0;
+        // rt76c missao2: progresso de carga nomeado (so
+        // leitura/contagem, semantica CD intacta): maior fim
+        // de leitura (lbn+sectors) e arquivos resolvidos.
+        // Gate exige exercicio alem da abertura (4csu cd=64)
+        // ou nomeia nao-exercitada e reprova entrega completa.
+        uint32_t g_rt76CdMaxEnd=0; uint64_t g_rt76CdFiles=0;
         uint32_t g_cdCallbackAddr=0, g_cdCallbackRa=0, g_cdCallbackGp=0;
         uint64_t g_cdCallbackRegs=0, g_cdCallbackCalls=0;
         uint64_t g_cdStatusCalls=0, g_cdSyncCalls=0; uint32_t g_cdSyncRa=0;
@@ -457,6 +463,8 @@ namespace ps2_stubs
         {
             g_cdReqRing[g_cdReqRingPos++ & 15u] = {cdReqId, selected.lbn, selected.sectors, selected.buf, getRegU32(ctx, 31), ok ? 1 : 0};
             ++g_cdReqTotal; if (!ok) ++g_cdReqFail;
+            if (ok && selected.lbn + selected.sectors > g_rt76CdMaxEnd)
+                g_rt76CdMaxEnd = selected.lbn + selected.sectors;
             if (!ok || cdReqId <= 128u || (cdReqId & 15u) == 0u)  // rt68: cd pos-freeze visivel (era 512, invisivel no hang)
             {
                 char line[256];
@@ -856,6 +864,7 @@ namespace ps2_stubs
             return;
         }
 
+        ++g_rt76CdFiles;  // rt76c arquivo resolvido (missao2)
         g_cdStreamingLbn = resolvedEntry.baseLbn;
         g_cdStreamingEndLbn = resolvedEntry.baseLbn + resolvedEntry.sectors;
         if (shouldTrace)
@@ -1246,7 +1255,13 @@ void ps2xCdHangDiag(char *out, size_t outSize)
 {
     using namespace ps2_stubs;
     int used = std::snprintf(out, outSize,
+                             "rt76c(cd_max=%u cd_files=%llu cd_req=%llu missao2=%s) "
                              "cdReq(total=%llu fail=%llu cb=0x%x cbRa=0x%x cbRegs=%llu cbCalls=%llu rt70cdcb(last=%u r1=%llu r7=%llu r8=%llu) cbOn=%d stCalls=%llu stPause=%d syncCalls=%llu syncRa=0x%x rt68cd(status_pause=%llu status_read=%llu cdwake=%llu stream_init=%d stream_active=%d stream_paused=%d produced=%llu consumed=%llu lbn=%u end=%u) last16:",
+                             g_rt76CdMaxEnd,
+                             static_cast<unsigned long long>(g_rt76CdFiles),
+                             static_cast<unsigned long long>(g_cdReqTotal),
+                             g_cdReqTotal >= 200u ? "exercised_proxy"
+                                                  : "not_exercised",
                              static_cast<unsigned long long>(g_cdReqTotal),
                              static_cast<unsigned long long>(g_cdReqFail),
                              g_cdCallbackAddr, g_cdCallbackRa,

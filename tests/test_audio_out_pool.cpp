@@ -31,6 +31,7 @@ static void test_write_ready_play_release() {
   CHECK(pool.release(a));
   CHECK(!pool.release(a));
   CHECK(pool.released == 1);
+  CHECK(pool.played_frames > 0);  // rt76c relogio audio
   CHECK(pool.playing_count() == 2);
 }
 

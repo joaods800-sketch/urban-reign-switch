@@ -20,12 +20,22 @@
 
 namespace ur::present {
 
-constexpr uint32_t kCutsceneRingSlots = 3;
+// rt76c: anel 8 pictures YUV (RECVX MIT: filme thread propria,
+// anel 8 YUV, PCM 0,5 s a frente, relogio audio, planos sobem
+// 1x, conversao GPU; un5/vcs GPL so ideia: thread decode +
+// anel + presenter direto, jogo mantem ritmo/skip/legenda).
+// Era 3: burst de decode batia Full e o worker segurava o
+// frame (backpressure no decode, nao no present).
+constexpr uint32_t kCutsceneRingSlots = 8;
 constexpr uint32_t kCutsceneMaxWidth = 720;
 constexpr uint32_t kCutsceneMaxHeight = 480;
-// Janela de avanco do decode: nao produzir frame >120 ms a frente do
-// relogio (limita latencia/memoria e custo de skip).
-constexpr int64_t kCutsceneLeadWindowUs = 120000;
+// Janela de avanco do decode rt76c: 240 ms (~7 frames 29,97,
+// dentro do anel 8; PCM do RECVX vai 0,5 s a frente). Decode
+// adiantado de verdade: quem prova empurra e o burst enche o
+// anel sem Full; presenter consome por PTS x relogio (audio
+// quando ha produtor, mono nomeado sem), repeat/drop nomeados
+// nos contadores. Serr fora do ring (repeat cobre o PTS).
+constexpr int64_t kCutsceneLeadWindowUs = 240000;
 // Frame mais de 2 duracoes atrasado dropa em vez de exibir fora de
 // sync (politica provada no prototipo de 24/12).
 constexpr int64_t kCutsceneLateDropFrames = 2;
@@ -199,6 +209,7 @@ struct CutsceneAudioClock {
   uint64_t last_note_mono_us = 0;
   uint64_t stale_fallbacks = 0;
   bool stale_counted = false;
+  uint64_t notes = 0;  // rt76c: produtor de audio ligado (census)
 
   void reset() { *this = CutsceneAudioClock{}; }
   // Ancora o tempo de midia (1o frame apresentado / inicio do filme).
@@ -210,9 +221,17 @@ struct CutsceneAudioClock {
   }
   void note_samples(uint64_t played, uint32_t rate, uint64_t mono_us) {
     if (!rate) return;
+    ++notes;
     if (!have_audio || rate != rate_hz) {
-      // Primeira leitura (ou troca de taxa): reancora sem salto --
-      // o tempo de midia corrente vira a ancora das amostras.
+      // rt76c primeira leitura/troca de taxa: reancora SEM salto
+      // de verdade -- o tempo de midia corrente (mono ate aqui)
+      // vira a ancora; antes anchor_media ficava no 1o frame e
+      // a 1a nota tardia puxava a midia p/ tras (repeat/drop
+      // espurio no presenter). Produtor real: frames liberados
+      // pelo audout (pool.played_frames), so leitura.
+      if (anchor_mono_us_ != 0 && mono_us > anchor_mono_us_)
+        anchor_media_us += int64_t(mono_us - anchor_mono_us_);
+      anchor_mono_us_ = mono_us;
       anchor_samples = played;
       rate_hz = rate;
       have_audio = true;
@@ -288,6 +307,7 @@ struct CutsceneCounters {
   uint64_t drop_late = 0;      // >2 frames atrasado
   uint64_t drop_gen = 0;       // descartado por troca de geracao
   uint64_t push_full = 0, push_ahead = 0;
+  uint32_t ahead_max = 0;  // rt76c: ocupacao maxima do anel 8
   int64_t last_late_us = 0, max_late_us = 0;
   // Invariante de fechamento (census): todo frame empurrado ou foi
   // apresentado (incl. o que ainda ocupa slot Presenting p/ repeat),
@@ -351,6 +371,7 @@ struct CutsceneRing {
       slots[i] = CutsceneSlot{CutsceneSlotState::Ready, gen, index,
                               pts_us, w, h, hash, 0};
       ++cnt.pushed;
+      if (occupancy() > cnt.ahead_max) cnt.ahead_max = occupancy();
       if (out_slot) *out_slot = int(i);
       return CutscenePush::Ok;
     }

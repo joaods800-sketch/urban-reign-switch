@@ -3622,6 +3622,12 @@ static void test_rt28_pure() {
       CHECK(!m.note_present(1000000+i*30000, i%4==0));
     CHECK(m.note_present(1500000,false));
     CHECK(m.fps==32); CHECK(m.unique_fps==8);
+    // rt76c census janela: 16 pres, 4 novos, 12 repeat,
+    // gap novo-a-novo 120ms (a cada 4o x 30ms)
+    CHECK(m.win_presented==16); CHECK(m.win_unique==4);
+    CHECK(m.win_repeat==12);
+    CHECK(m.snap_max_unique_gap_us==120000);
+    CHECK(m.snap_mean_unique_gap_us==120000);
     CHECK(m.total==16); CHECK(m.unique_total==4);
     CHECK(!m.note_present(1750000,false));
     CHECK(m.note_present(2000000,false));
@@ -4708,6 +4714,113 @@ int main() {
           sw::PSMCT32,sw::PSMZ32,nullptr,0,dc_far,1));
     CHECK(!rt74_read_disjoint_dirty(&rz,1,true,140,210,10,
           sw::PSMCT32,sw::PSMZ32,nullptr,0,dc_hit,1));
+  }
+  { // rt76 pools kept x transiente + batch (CTTR MIT).
+    GpuTexAtlasT<256, 256> at;
+    at.shelf_mode = true;
+    at.next_alloc_kept = true;
+    CHECK(at.alloc(1, 128, 128) != nullptr);  // menu kept
+    CHECK(at.find_peek(1)->kept);
+    CHECK(at.alloc(2, 128, 128) != nullptr);
+    CHECK(at.alloc(3, 128, 128) != nullptr);
+    CHECK(at.alloc(4, 128, 128) != nullptr);  // atlas cheio
+    // Transiente expulsa transiente LRU, nunca o kept.
+    CHECK(at.alloc_evict(5, 128, 128, {}) != nullptr);
+    CHECK(at.find_peek(1) != nullptr);
+    CHECK(at.find_peek(2) == nullptr);
+    // Batch corrente protegido: 3/4/5 no batch, so kept resta
+    // p/ transiente -> falha limpa, kept vivo, contadores >0.
+    at.note_batch_key(3); at.note_batch_key(4);
+    at.note_batch_key(5);
+    CHECK(at.alloc_evict(6, 128, 128, {}) == nullptr);
+    CHECK(at.find_peek(1) != nullptr);
+    CHECK(at.rt76_kept_blocked > 0);
+    CHECK(at.rt76_batch_blocked > 0);
+    // Alloc kept pode expulsar transiente (pool interno).
+    at.clear_batch();
+    at.next_alloc_kept = true;
+    CHECK(at.alloc_evict(7, 128, 128, {}) != nullptr);
+    CHECK(at.find_peek(1) != nullptr);
+    CHECK(at.find_peek(7)->kept);
+    // reset_keep_kept: kept sobrevive ao defrag, resto sai.
+    at.reset_keep_kept();
+    CHECK(at.find_peek(1) != nullptr);
+    CHECK(at.find_peek(7) != nullptr);
+    CHECK(at.find_peek(3) == nullptr);
+    CHECK(at.occupancy().kept_slots == 2);
+    // mark_kept respeita teto 1/4 (256x256/4=16384px).
+    GpuTexAtlasT<256, 256> at2;
+    at2.shelf_mode = true;
+    CHECK(at2.alloc(1, 128, 128) != nullptr);
+    CHECK(at2.alloc(2, 128, 128) != nullptr);
+    CHECK(at2.mark_kept(1));
+    CHECK(!at2.mark_kept(2));  // teto cheio
+    std::printf("rt76 pools kept/batch OK\n");
+  }
+  { // rt76 quarentena fence+3 presents (GT4 MIT + serial CTTR).
+    GpuTexAtlasT<128, 128> at;
+    at.shelf_mode = true;
+    CHECK(at.alloc(1, 128, 128) != nullptr);
+    at.note_present(10);
+    at.note_submit({1}, 5);
+    CHECK(at.evict_key(1, {}));
+    // Sem fence e sem 3 presents: reuso bloqueado contado.
+    CHECK(at.alloc(2, 128, 128) == nullptr);
+    CHECK(at.rt76_quar_blocked > 0);
+    at.note_fence_done(5);
+    CHECK(at.alloc(2, 128, 128) == nullptr);  // falta presents
+    at.note_present(12);
+    CHECK(at.alloc(2, 128, 128) == nullptr);  // 10+3=13
+    at.note_present(13);
+    CHECK(at.alloc(2, 128, 128) != nullptr);
+    CHECK(at.rt76_quar_reused > 0);
+    // Escape contencao: reusa antes, contado.
+    GpuTexAtlasT<128, 128> at2;
+    at2.shelf_mode = true;
+    CHECK(at2.alloc(1, 128, 128) != nullptr);
+    at2.note_present(10);
+    at2.note_submit({1}, 5);
+    CHECK(at2.evict_key(1, {}));
+    CHECK(at2.alloc_escape_quarantine(2, 128, 128) != nullptr);
+    CHECK(at2.rt76_quar_escape > 0);
+    // Vitima fria (uso ha >3 presents, fence passou): reuso
+    // imediato no alloc_evict shelf, sem bloqueio.
+    GpuTexAtlasT<128, 128> at3;
+    at3.shelf_mode = true;
+    CHECK(at3.alloc(1, 128, 128) != nullptr);
+    at3.note_present(10);
+    at3.note_submit({1}, 5);
+    at3.note_fence_done(5);
+    at3.note_present(20);
+    CHECK(at3.alloc_evict(2, 128, 128, {}) != nullptr);
+    CHECK(at3.find_peek(2) != nullptr);
+    std::printf("rt76 quarentena fence+3p OK\n");
+  }
+  { // rt76 intersecao + word-set do exact (CTTR MIT).
+    GpuRt71FeedbackPlanner fb;
+    // Cover alem do frame: copia so intersecao.
+    auto need = fb.copies_for({GpuRect{-50, 0, 2000, 100}});
+    CHECK(need.size() == 1);
+    CHECK(need[0].x0 == 0 && need[0].x1 == kGpuRtMaxW);
+    CHECK(fb.rt76_isect_saved_px > 0);
+    // Reuso do valido conta economia, sem copia nova.
+    const uint64_t saved0 = fb.rt76_isect_saved_px;
+    auto need2 = fb.copies_for({GpuRect{0, 0, 512, 100}});
+    CHECK(need2.empty());
+    CHECK(fb.rt76_isect_saved_px > saved0);
+    // Word-set: mesma faixa y, gap 32<=64 funde numa copia.
+    GpuRt71FeedbackPlanner fb2;
+    auto need3 = fb2.copies_for({GpuRect{0, 200, 64, 232},
+                                 GpuRect{96, 200, 160, 232}});
+    CHECK(need3.size() == 1);
+    CHECK(need3[0].x0 == 0 && need3[0].x1 == 160);
+    CHECK(fb2.rt76_word_merged > 0);
+    // Gap grande nao funde.
+    GpuRt71FeedbackPlanner fb3;
+    auto need4 = fb3.copies_for({GpuRect{0, 200, 64, 232},
+                                 GpuRect{512, 200, 576, 232}});
+    CHECK(need4.size() == 2);
+    std::printf("rt76 intersecao/word-set OK\n");
   }
   std::printf("test_gpu_sink_plan: %s\n",
               urtest::fails() ? "FALHOU" : "OK");

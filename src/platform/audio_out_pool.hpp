@@ -37,6 +37,10 @@ struct AudioOutPool {
   uint64_t dropped_overflow = 0;  // frames descartados sem vaga
   uint64_t play_calls = 0;        // buffers entregues a saida
   uint64_t released = 0;          // buffers liberados pela saida
+  // rt76c: frames efetivamente tocados (liberados pela
+  // saida) = relogio de audio mestre do filme (RECVX/un5
+  // ideia). So leitura p/ o presenter; submit intocado.
+  uint64_t played_frames = 0;
   // rt72: play/released nao provam som (log rt71 play101
   // released100 submitted413696 sem dizer se era silencio).
   // peak/nonzero/silent nomeiam a amostra aceita; audivel
@@ -60,6 +64,7 @@ struct AudioOutPool {
     }
     filling = -1;
     submitted_frames = dropped_overflow = play_calls = released = 0;
+    played_frames = 0;
     nonzero_frames = silent_frames = discarded = 0;
     nonzero_win = silent_win = padded_frames = 0;
     peak_abs = peak_win = 0;
@@ -170,6 +175,7 @@ struct AudioOutPool {
     if (idx < 0 || static_cast<size_t>(idx) >= Buffers) return false;
     if (state[idx] != State::kPlaying) return false;
     state[idx] = State::kFree;
+    played_frames += fill_frames[idx];  // rt76c tocado de verdade
     fill_frames[idx] = 0;
     ++released;
     return true;

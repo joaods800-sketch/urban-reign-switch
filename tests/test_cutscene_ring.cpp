@@ -100,18 +100,17 @@ int main() {
           CutscenePush::Ok);
     CHECK(ring.push(ring.gen, 2, 2 * dur, 640, 448, 3, 120000) ==
           CutscenePush::Ok);
-    CHECK(ring.push(ring.gen, 3, 3 * dur, 640, 448, 4, 120000) ==
-          CutscenePush::Full);  // ultimo apresentado segura slot p/ repeat
-    CHECK(ring.poll(120000, 20, &slot) == CutscenePoll::PresentNew);
-    CHECK(ring.slots[slot].index == 2);
-    ring.fence_ack(20);
+    // rt76c anel 8: burst nao bate Full (era 3, segurava decode)
     CHECK(ring.push(ring.gen, 3, 3 * dur, 640, 448, 4, 120000) ==
           CutscenePush::Ok);
+    CHECK(ring.poll(120000, 20, &slot) == CutscenePoll::PresentNew);
+    CHECK(ring.slots[slot].index == 3);  // due mais novo
+    ring.fence_ack(20);
     CHECK(ring.push(ring.gen, 4, 4 * dur, 640, 448, 5, 120000) ==
           CutscenePush::Ok);
     CHECK(ring.poll(120000, 21, &slot) == CutscenePoll::PresentNew);
     CHECK(ring.slots[slot].index == 4);
-    CHECK(ring.cnt.drop_due_old == 2);
+    CHECK(ring.cnt.drop_due_old == 2);  // 1,2 preteridos
     CHECK(ring.cnt.closes(ring.ready_occupancy()));
   }
   // --- rt72 overload: mais novo atrasado APRESENTA (nao congela);
@@ -155,19 +154,26 @@ int main() {
     // s0 segue Presenting (fence 10 nao ack): push usa o 3o slot.
     ring.push(ring.gen, 2, 2 * dur2997(), 640, 448, 3, dur2997(), &s2);
     CHECK(s2 != s0 && s2 != s1);
-    // Ring cheio: backpressure, nunca sobrescreve.
-    CHECK(ring.push(ring.gen, 3, 3 * dur2997(), 640, 448, 4,
+    // rt76c anel 8 cheio: backpressure, nunca sobrescreve.
+    for (uint64_t i = 3; i < 8; ++i)
+      CHECK(ring.push(ring.gen, i, int64_t(i) * dur2997(), 640,
+                      448, 4 + i, 2 * dur2997()) ==
+            CutscenePush::Ok);
+    CHECK(ring.cnt.ahead_max == 8);
+    CHECK(ring.push(ring.gen, 8, 8 * dur2997(), 640, 448, 12,
                     2 * dur2997()) == CutscenePush::Full);
     ring.fence_ack(10);  // fence do submit de s0 sinalizou
     CHECK(ring.slots[s0].state == CutsceneSlotState::Free);
-    CHECK(ring.push(ring.gen, 3, 3 * dur2997(), 640, 448, 4,
+    CHECK(ring.push(ring.gen, 8, 8 * dur2997(), 640, 448, 12,
                     2 * dur2997(), &sx) == CutscenePush::Ok);
     CHECK(sx == s0);
   }
   // --- Janela de avanco + dims + geracao ---
   {
     CutsceneRing ring;
-    CHECK(ring.push(ring.gen, 0, 200000, 640, 448, 1, 0) ==
+    CHECK(ring.push(ring.gen, 0, 240000, 640, 448, 1, 0) ==
+          CutscenePush::Ok);  // rt76c lead 240ms adiantado
+    CHECK(ring.push(ring.gen, 1, 300000, 640, 448, 1, 0) ==
           CutscenePush::TooFarAhead);
     CHECK(ring.push(ring.gen, 0, 0, 1920, 1080, 1, 0) ==
           CutscenePush::BadDims);
@@ -177,7 +183,7 @@ int main() {
     ring.push(ring.gen, 1, dur2997(), 640, 448, 2, 0);
     ring.bump_generation();  // skip do filme
     CHECK(ring.occupancy() == 0);
-    CHECK(ring.cnt.drop_gen == 2);
+    CHECK(ring.cnt.drop_gen == 3);  // incl. lead 240ms
     int slot = -1;
     CHECK(ring.poll(0, 0, &slot) == CutscenePoll::Starved);
     CHECK(ring.cnt.closes(ring.ready_occupancy()));
@@ -190,9 +196,11 @@ int main() {
     // Sem produtor de audio: mono ancorado.
     CHECK(clk.media_us(1000000, &from_audio) == 0 && !from_audio);
     CHECK(clk.media_us(1033333) == 33333);
-    // Audio comeca: 48000Hz, ancora sem salto no tempo corrente.
+    // rt76c audio comeca tarde: reancora sem salto sozinho
+    // (sem anchor manual; midia nao volta p/ 0).
     clk.note_samples(48000, 48000, 1033333);
-    clk.anchor(33333, 1033333);
+    CHECK(clk.media_us(1033333, &from_audio) == 33333 && from_audio);
+    CHECK(clk.notes == 1);
     clk.note_samples(48000 + 1600, 48000, 1066666);  // +33,3ms de audio
     int64_t m = clk.media_us(1066666, &from_audio);
     CHECK(from_audio && m >= 66600 && m <= 66700);
@@ -338,7 +346,9 @@ int main() {
       g6.observe_frame(i, 640, 448, 0x9000 + i, 0);
       if (i == kCutsceneGateFrames - 1) CHECK(g6.serve_on());
     }
-    CHECK(g6.proven && shadow_drop > 0);
+    // rt76c anel 8: prova (5) antes de encher, shadow_drop=0
+    CHECK(g6.proven && shadow_drop == 0 &&
+          ring.cnt.pushed == 8);
     std::printf("rt70 shadow_drop=%llu pushed=%llu\n",
                 (unsigned long long)shadow_drop,
                 (unsigned long long)ring.cnt.pushed);
@@ -892,6 +902,85 @@ int main() {
     CHECK(cutscene_feed_overflow(100, 101, 200));
     CHECK(cutscene_feed_overflow(0, 201, 200));  // chunk sozinho
     CHECK(cutscene_feed_overflow(201, 0, 200));
+  }
+  // --- rt76c desacoplada: burst decode adiantado (anel 8,
+  // lead 240ms) + presenter por relogio de audio (produtor
+  // 48kHz), serr fora, repeat/drop nomeados. Ritmo chegada
+  // 114ms/pic do log 4csu apos prova, depois burst de 8. ---
+  {
+    CutsceneRing ring; CutsceneGate g; g.auto_default = true;
+    CutsceneProducer prod; CutsceneAudioClock clk;
+    ring.set_frame_rate(30000.0 / 1001.0);
+    const int64_t dur = ring.frame_dur_us;
+    const uint64_t mono0 = 200000000ull;
+    clk.anchor(0, mono0);
+    uint64_t seq = 0; int64_t first_idx = -1;
+    // 12 pics ritmo 4csu (pior ordem), poll 60Hz, audio tocando
+    const bool seqserr[12] = {false,false,false,true,true,false,
+                              true,false,false,true,false,false};
+    int i = 0; int64_t next_arr = 0;
+    for (int64_t t = 0; i < 12; t += 16667) {
+      clk.note_samples(uint64_t(t) * 48ull / 1000ull, 48000,
+                       mono0 + uint64_t(t));
+      if (t >= next_arr) {
+        prod.observe_once(g, uint64_t(i), 640, 448,
+                          0x9000 + uint64_t(i), seqserr[i] ? 1 : 0,
+                          mono0 + uint64_t(t));
+        if (prod.action(g) == CutsceneFrameAction::Push)
+          CHECK(ring.push(ring.gen, uint64_t(i), int64_t(i) * dur,
+                          640, 448, 0x9000 + uint64_t(i),
+                          clk.media_us(mono0 + uint64_t(t))) ==
+                CutscenePush::Ok);
+        prod.commit(); ++i; next_arr += 114000;
+      }
+      if (g.serve_on()) {
+        int slot = -1;
+        auto pol = ring.poll(clk.media_us(mono0 + uint64_t(t)),
+                             seq, &slot);
+        if (pol == CutscenePoll::PresentNew && first_idx < 0)
+          first_idx = int64_t(ring.slots[slot].index);
+        ring.fence_ack(seq);
+      }
+      ++seq;
+    }
+    bool fa = false;
+    clk.note_samples(1400000ull * 48ull / 1000ull, 48000,
+                     mono0 + 1400000);
+    clk.media_us(mono0 + 1400000, &fa);
+    std::printf("rt76c log-4csu+audio prove_at=%lld pushed=%llu "
+                "pres=%llu rep=%llu ahead_max=%u audio_notes=%llu "
+                "clock_audio=%d first_idx=%lld\n",
+                (long long)g.proven_at_total,
+                (unsigned long long)ring.cnt.pushed,
+                (unsigned long long)ring.cnt.presented,
+                (unsigned long long)ring.cnt.repeats,
+                ring.cnt.ahead_max,
+                (unsigned long long)clk.notes, fa ? 1 : 0,
+                (long long)first_idx);
+    CHECK(g.serve_on() && g.proven_at_total == 6);
+    CHECK(ring.cnt.pushed >= ring.cnt.presented &&
+          ring.cnt.presented > 0);
+    CHECK(fa && clk.notes > 10);
+    CHECK(ring.cnt.closes(ring.ready_occupancy()));
+    // Burst: 7 frames adiantados de uma vez sem Full (anel 8)
+    CutsceneRing burst; burst.set_frame_rate(30000.0 / 1001.0);
+    for (uint64_t k = 0; k < 7; ++k)
+      CHECK(burst.push(burst.gen, k, int64_t(k) * dur, 640, 448,
+                       0xa000 + k, 0) == CutscenePush::Ok);
+    CHECK(burst.cnt.ahead_max == 7 && burst.cnt.push_full == 0);
+    int slot = -1; uint64_t bseq = 0;
+    for (int64_t t = 0; t <= 7 * dur; t += 16667) {
+      burst.poll(t, bseq, &slot); burst.fence_ack(bseq); ++bseq;
+    }
+    std::printf("rt76c burst pushed=%llu pres=%llu rep=%llu "
+                "ahead_max=%u drop_late=%llu\n",
+                (unsigned long long)burst.cnt.pushed,
+                (unsigned long long)burst.cnt.presented,
+                (unsigned long long)burst.cnt.repeats,
+                burst.cnt.ahead_max,
+                (unsigned long long)burst.cnt.drop_late);
+    CHECK(burst.cnt.presented == 7 && burst.cnt.drop_late == 0);
+    CHECK(burst.cnt.closes(burst.ready_occupancy()));
   }
   if (!urtest::fails()) std::printf("test_cutscene_ring OK\n");
   return TEST_RESULT();

@@ -217,6 +217,8 @@ class GsNovoBackend final : public GSRasterBackend {
     // ser dropada pela do frame seguinte -- ganho falso. Flush apos
     // o batch (que pode criar a pendente), antes de qualquer leitura.
     ++stats_.present_count;
+    if (gpu_sink_owned_)  // rt76 quarentena fence+3 presents
+      gpu_sink_owned_->note_present(stats_.present_count);
     rt22_note_present_pacing();  // rt22 log completo janela
     if (stats_.present_count == 1) {  // marcador: prova qual binario rodou
       const char* marker = "GS-BUILD zplane+psm_sink skipped_by_reason nz_diag=1 presented_fbp_fallback=1 nz_buf=1 sprite_fast=1 diag_light=1 tfx_fix=1 tri_tex=1 prim_diag=1\n";
@@ -1641,7 +1643,7 @@ class GsNovoBackend final : public GSRasterBackend {
     rt42_prev_barrier_ = barrier_cum41;
     char line[2816];  // rt69: token auth no fim nao trunca
     std::snprintf(line, sizeof(line),
-      "GS-PRESENT rt75 id=rt75-tudo-combinada win presents=%llu direct_win=%llu "
+      "GS-PRESENT rt76 id=rt76-tudo-combinada win presents=%llu direct_win=%llu "
       "barrier_blit_count=%llu "
       "prepare_fail_win=%llu gated_win=%llu switches_win=%llu "
       "held_win=%llu cache_win=%llu parity_win=%llu "

@@ -117,17 +117,56 @@ namespace ps2_switch_present
                 nowUs - g_presentedFpsLogUs >= 1000000u)
             {
                 g_presentedFpsLogUs = nowUs;
-                char buf[224];
+                // rt76c unique census: clock junto do unique
+                // (vcs/celosia ideia; leitura clkrst 1x/s so p/
+                // log, nunca muda clock), janela apresentada/
+                // unica/repetida + pior/media gap de quadro
+                // novo. So quadro novo conta (sem interpolar).
+                static uint32_t rt76CpuMhz = 0;
+#if defined(__SWITCH__)
+                {
+                    static ClkrstSession rt76CpuSession;
+                    static bool rt76ClkrstReady = false;
+                    static bool rt76CpuOpen = false;
+                    if (!rt76ClkrstReady) {
+                        rt76ClkrstReady =
+                            R_SUCCEEDED(clkrstInitialize());
+                        if (rt76ClkrstReady)
+                            rt76CpuOpen = R_SUCCEEDED(
+                                clkrstOpenSession(&rt76CpuSession,
+                                                  PcvModuleId_CpuBus,
+                                                  3u));
+                    }
+                    uint32_t hz = 0;
+                    if (rt76CpuOpen &&
+                        R_SUCCEEDED(clkrstGetClockRate(
+                            &rt76CpuSession, &hz)))
+                        rt76CpuMhz = hz / 1000000u;
+                }
+#endif
+                char buf[384];
                 std::snprintf(buf, sizeof(buf),
-                              "GS-RT75 id=rt75-tudo-combinada presented_fps=%u "
+                              "GS-RT76 id=rt76-tudo-combinada presented_fps=%u "
                               "unique_fps=%u presented_total=%llu "
-                              "unique_total=%llu repeat_total=%llu window_ms=500",
+                              "unique_total=%llu repeat_total=%llu window_ms=500 "
+                              "rt76c(cpu_mhz=%u win_pres=%u win_unique=%u "
+                              "win_repeat=%u maxgap_ms=%llu meangap_ms=%llu)",
                               g_presentedFpsMeter.fps,
                               g_presentedFpsMeter.unique_fps,
                               (unsigned long long)g_presentedFpsMeter.total,
                               (unsigned long long)g_presentedFpsMeter.unique_total,
                               (unsigned long long)(g_presentedFpsMeter.total -
-                                                   g_presentedFpsMeter.unique_total));
+                                                   g_presentedFpsMeter.unique_total),
+                              rt76CpuMhz,
+                              g_presentedFpsMeter.win_presented,
+                              g_presentedFpsMeter.win_unique,
+                              g_presentedFpsMeter.win_repeat,
+                              (unsigned long long)(
+                                  g_presentedFpsMeter
+                                      .snap_max_unique_gap_us / 1000u),
+                              (unsigned long long)(
+                                  g_presentedFpsMeter
+                                      .snap_mean_unique_gap_us / 1000u));
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, buf);
             }
@@ -1015,7 +1054,7 @@ namespace ps2_switch_present
             {
                 char b41[128];
                 std::snprintf(b41, sizeof(b41),
-                              "GS-RT75 id=rt75-tudo-combinada barrier_blit_cum=%llu mode=fragments",
+                              "GS-RT76 id=rt76-tudo-combinada barrier_blit_cum=%llu mode=fragments",
                               (unsigned long long)g_artifactStats.barrierPresents);
                 urban::log::write(urban::log::Category::Gs,
                                   urban::log::Level::Info, b41);
@@ -1674,7 +1713,7 @@ namespace ps2_switch_present
             g_movieReady = true;
             urban::log::write(urban::log::Category::Gs,
                               urban::log::Level::Info,
-                              "MOVIE-DIRECT present ready: ring3 CSC shader "
+                              "MOVIE-DIRECT present ready: ring8 CSC shader "
                               "R8x3 aspect-fit (L2, fallback guest livre)");
             return true;
         }

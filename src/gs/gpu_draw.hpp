@@ -1100,6 +1100,10 @@ struct GpuDrawSink {
   // prepare_fail (enum Rt73PrepareFail em gpu_sink_plan.hpp,
   // int aqui p/ nao acoplar); backend conta por candidato.
   virtual int last_prepare_fail_reason() const { return 0; }
+  // rt76 (append-only, fim da vtable): serial de present p/
+  // quarentena fence+3 presents do atlas (GT4 MIT). Default
+  // ignora (host/modelo sem present real).
+  virtual void note_present(uint64_t /*presents_total*/) {}
 };
 
 }  // namespace ur::gs

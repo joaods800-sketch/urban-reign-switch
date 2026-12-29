@@ -794,7 +794,8 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
             "feed_dead=%llu why=%s idx=%llu rt72c=1 "
             "rt73c=1 prewarm=%d seen_tot=%llu clean_tot=%llu "
             "prove_at=%lld prove_ev=%llu revoke_ev=%llu "
-            "rt74c=1 frame_age_ms=%lld rt75c=1",
+            "rt74c=1 frame_age_ms=%lld rt75c=1 "
+            "rt76c=1 ring=%u ahead_max=%u audio_notes=%llu",
             g_movie_gate.shadow_on() ? 1 : 0,
             g_movie_gate.serve_flag ? 1 : 0,
             g_movie_gate.auto_default ? 1 : 0,
@@ -853,7 +854,10 @@ extern "C" void ps2_ipu_native_census(char *buf, size_t n) {
                 ? (long long)((movie_now_us() -
                                g_movie_producer.last_frame_mono_us) /
                               1000)
-                : -1ll);
+                : -1ll,
+            ur::present::kCutsceneRingSlots,
+            c.ahead_max,
+            (unsigned long long)g_movie_clock.notes);
         if (w4 > 0) w += w4;
     }
     if (g_mm.kind && w > 0 && (size_t)w < n) {

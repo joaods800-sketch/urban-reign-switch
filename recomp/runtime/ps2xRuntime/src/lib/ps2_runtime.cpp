@@ -7,6 +7,7 @@
 #include "runtime/ps2_display_options.h"
 #include "ps2_log.h"
 #include "ur_novo/gs/produtor_rt70.hpp" // rt70 frente B rastreio produtor
+#include "ur_novo/gs/produtor_rt76.hpp" // rt76 frente B CTTR/RECVX/un5-ideia
 #include "ur_novo/platform/audio_out_pool.hpp" // rt71 saida audio
 #include "ur_novo/present/cutscene_ring.hpp" // rt72 frente C: agenda census
 #include "ps2_stubs.h"
@@ -61,9 +62,12 @@ uint64_t ps2xRt73FreezeRingEarly(); // rt73 freeze >=1s
 void ps2xRt73QuitDiag(char *out, size_t outSize); // rt73 causas
 void ps2xRt74QuitDiag(char *out, size_t outSize); // rt74 causas
 void ps2xRt75QuitDiag(char *out, size_t outSize); // rt75 causas
+uint32_t ps2xRt76DeferPending(); // rt76 produtor esperado
 namespace ps2x::iop { // rt70 SIF/IOP/ADX sem flush
 uint64_t rt70IopRunAgeMs();
 void rt70IopDiag(char *out, size_t outSize);
+uint64_t rt76NoHandlerTotal(); // rt76 CTTR sem handler
+uint64_t rt76IopQueueDepth();  // rt76 wait produtor
 }
 bool ps2xGsSignalQueuePending2();
 uint32_t ps2xGsSignalSerial() noexcept;            // ps2_memory.cpp rt40b
@@ -76,6 +80,8 @@ bool ps2xGsStallNeedsRelease();                    // gs/gs_frontend.cpp rt68
 void ps2xGsReleaseStall();                         // gs/gs_frontend.cpp rt68
 void ps2xSifDmaHangDiag(char *out, size_t outSize); // Kernel/Stubs/SIF.cpp
 void ps2xCdHangDiag(char *out, size_t outSize);     // Kernel/Stubs/CD.cpp
+extern "C" void ps2_movie_direct_note_audio_samples(uint64_t played,
+    uint32_t rate_hz);  // rt76c relogio audio do filme (leitura)
 uint64_t ps2xCdQuitWake();                          // Kernel/Stubs/CD.cpp rt68 quit/title
 uint64_t ps2xCdQuitWakeState();                     // Kernel/Stubs/CD.cpp rt68 quit5 CD
 void ps2xSyncHangDiag(char *out, size_t outSize);   // Kernel/Syscalls/Sync.cpp
@@ -107,6 +113,81 @@ uint64_t rt69NowMs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<
         std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// rt76 frente B: ultimo produtor conhecido (quem deveria
+// completar a chamada que seta flagB/ABA) + anel breadcrumb
+// de transicao (crash pos-Capcom rt74 corta meio linha;
+// ultimo ponto nomeado antes do corte). So observacao:
+// nunca escreve ABA, nunca fabrica SIGNAL/FINISH/vsync.
+std::atomic<uint32_t> g_rt76LastProducer{0};
+std::atomic<uint64_t> g_rt76LastProducerMs{0};
+std::mutex g_rt76CrumbMutex;
+ur::gs::rt76::CrumbRing<16> g_rt76Crumbs;
+void rt76NoteProducer(ur::gs::rt76::Producer p) {
+    g_rt76LastProducer.store(static_cast<uint32_t>(p),
+                             std::memory_order_relaxed);
+    g_rt76LastProducerMs.store(rt69NowMs(),
+                               std::memory_order_relaxed);
+}
+// Empurra breadcrumb; evento critico emite linha imediata
+// (flush do log) p/ sobreviver ao corte abrupto.
+void rt76Crumb(ur::gs::rt76::Crumb kind, uint32_t a,
+               uint32_t b, bool gifFrozen) {
+    const uint64_t now = rt69NowMs();
+    uint64_t total = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_rt76CrumbMutex);
+        g_rt76Crumbs.push(kind, now, a, b);
+        total = g_rt76Crumbs.total;
+    }
+    if (!ur::gs::rt76::crumb_is_critical(kind, gifFrozen))
+        return;
+    char line[256];
+    std::snprintf(
+        line, sizeof(line),
+        "rt76crumb(event=%s a=0x%x b=%u total=%llu "
+        "last_producer=%s)",
+        ur::gs::rt76::crumb_name(kind), a, b,
+        static_cast<unsigned long long>(total),
+        ur::gs::rt76::producer_name(
+            static_cast<ur::gs::rt76::Producer>(
+                g_rt76LastProducer.load(
+                    std::memory_order_relaxed))));
+#if defined(PLATFORM_SWITCH)
+    urban::log::write(urban::log::Category::Run,
+                      urban::log::Level::Info, line);
+#else
+    std::fprintf(stderr, "%s\n", line);
+    std::fflush(stderr);
+#endif
+}
+// rt76 (un5 GPL so ideia): ordem de shutdown fechar GS
+// antes de sair, breadcrumb por etapa com ordem conferida
+// (etapa fora de ordem nomeada, nunca silenciosa).
+void rt76ShutdownCrumb(ur::gs::rt76::ShutdownStep step) {
+    static std::atomic<uint32_t> prev76{
+        static_cast<uint32_t>(
+            ur::gs::rt76::ShutdownStep::RequestStop)};
+    const auto prev = static_cast<ur::gs::rt76::ShutdownStep>(
+        prev76.load(std::memory_order_relaxed));
+    const bool ok = step ==
+                        ur::gs::rt76::ShutdownStep::RequestStop ||
+                    ur::gs::rt76::shutdown_step_ok(prev, step);
+    prev76.store(static_cast<uint32_t>(step),
+                 std::memory_order_relaxed);
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "rt76shutdown(step=%s order_ok=%u)",
+                  ur::gs::rt76::shutdown_step_name(step),
+                  ok ? 1u : 0u);
+#if defined(PLATFORM_SWITCH)
+    urban::log::write(urban::log::Category::Run,
+                      urban::log::Level::Info, line);
+#else
+    std::fprintf(stderr, "%s\n", line);
+    std::fflush(stderr);
+#endif
 }
 
 // rt71 frente B (audio mudo estrutural): saida de audio do
@@ -170,6 +251,20 @@ struct Rt71AudioOut {
         audoutStopAudioOut();
         audoutExit();
         pool.reset();
+#endif
+    }
+    uint64_t rt76NotedPlayed = 0;  // rt76c ultimo played avisado
+    // rt76c: avisa o relogio do filme quando a saida liberou
+    // frames tocados (mutex audio -> g_movie_mu; caminho do
+    // filme nunca pega o mutex de audio: sem inversao).
+    // Submit/append/pool intocados, so leitura do contador.
+    void rt76NoteAudioClockLocked() {
+#if defined(__SWITCH__)
+        if (pool.played_frames != rt76NotedPlayed) {
+            rt76NotedPlayed = pool.played_frames;
+            ps2_movie_direct_note_audio_samples(pool.played_frames,
+                                               48000u);
+        }
 #endif
     }
     // Entrega buffers prontos ao audout (mutex ja travado).
@@ -251,6 +346,7 @@ struct Rt71AudioOut {
         std::lock_guard<std::mutex> lock(mutex);
         if (!ready) { dropped_notready += frames; return false; }
         collect_released_locked();
+        rt76NoteAudioClockLocked();
         const bool hadNonzero = pool.ever_nonzero;
         pool.write(samples, frames);
         last_submit_ms = rt69NowMs();
@@ -271,6 +367,7 @@ struct Rt71AudioOut {
         std::lock_guard<std::mutex> lock(mutex);
         if (!ready) return;
         collect_released_locked();
+        rt76NoteAudioClockLocked();
         // rt73: padded (data_size multiplo de 0x1000).
         if (pool.flush_partial_padded()) append_ready_locked();
 #endif
@@ -288,6 +385,7 @@ struct Rt71AudioOut {
             ? now - last_submit_ms : 0u;
         if (pool.partial_frames() != 0u && age >= 150u) {
             collect_released_locked();
+        rt76NoteAudioClockLocked();
             if (pool.flush_partial_padded()) {
                 ++stale_flush;
                 append_ready_locked();
@@ -1193,8 +1291,13 @@ PS2Runtime::~PS2Runtime()
 {
     try
     {
+        // rt76 shutdown: IOP joinado/drenado primeiro, GS
+        // fechado antes do present (breadcrumb por etapa).
+        rt76ShutdownCrumb(
+            ur::gs::rt76::ShutdownStep::RequestStop);
         requestStop();
-        m_iopSubsystem.reset();
+        m_iopSubsystem.reset(); // join do worker no destrutor
+        rt76ShutdownCrumb(ur::gs::rt76::ShutdownStep::IopJoin);
         m_iopHost.reset();
 #if defined(PLATFORM_VITA) || defined(PLATFORM_SWITCH)
         g_rt71AudioOut.shutdown(); // rt71 audout
@@ -1219,14 +1322,20 @@ PS2Runtime::~PS2Runtime()
         // do present — o destrutor do card destrói objetos deko3d e precisa
         // do `DkDevice` vivo.
         m_gs.releaseRasterBackend();
+        rt76ShutdownCrumb(ur::gs::rt76::ShutdownStep::GsClose);
         ps2_switch_present::shutdown();
+        rt76ShutdownCrumb(
+            ur::gs::rt76::ShutdownStep::PresentClose);
 #else
+        rt76ShutdownCrumb(ur::gs::rt76::ShutdownStep::GsClose);
         if (IsWindowReady())
         {
             CloseWindow();
         }
+        rt76ShutdownCrumb(
+            ur::gs::rt76::ShutdownStep::PresentClose);
 #endif
-
+        rt76ShutdownCrumb(ur::gs::rt76::ShutdownStep::Done);
         m_loadedModules.clear();
     }
     catch (const std::exception &e)
@@ -1279,6 +1388,7 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
         g_rt69RpcNowait.fetch_add(1u, std::memory_order_relaxed);
     g_rt69Rpc.fetch_add(1u, std::memory_order_relaxed);
     g_rt69RpcMs.store(rt69NowMs(), std::memory_order_relaxed);
+    rt76NoteProducer(ur::gs::rt76::Producer::SifRpcIop);
     ps2xRt70TracePush(ur::gs::rt70::kRpc, request.callToken,
                       static_cast<uint32_t>(
                           g_rt69Rpc.load(std::memory_order_relaxed)),
@@ -1290,6 +1400,7 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
 {
     g_rt69SifNotify.fetch_add(1u, std::memory_order_relaxed);
     g_rt69SifNotifyMs.store(rt69NowMs(), std::memory_order_relaxed);
+    rt76NoteProducer(ur::gs::rt76::Producer::SifRpcIop);
     ps2xRt70TracePush(ur::gs::rt70::kSifNotify,
                       static_cast<uint32_t>(g_rt69SifNotify.load(
                           std::memory_order_relaxed)),
@@ -4157,6 +4268,19 @@ void PS2Runtime::run()
                     { ++rt37AbaSets; rt37SetPc = rt37Pc; rt37SetRa = rt37Ra; rt37SetThread = rt37Snap.runningThreadId; }
                     if (rt37AbaPrev != 0 && rt37Aba == 0)
                     { ++rt37AbaClears; rt37ClearPc = rt37Pc; rt37ClearRa = rt37Ra; rt37ClearThread = rt37Snap.runningThreadId; }
+                    // rt76: quem setou/limpou ABA amostrado no
+                    // anel breadcrumb + ledger do produtor
+                    // (leitura; ABA nunca escrita aqui).
+                    rt76Crumb(rt37Aba != 0
+                                  ? ur::gs::rt76::Crumb::AbaSet
+                                  : ur::gs::rt76::Crumb::AbaClear,
+                              rt37Pc,
+                              static_cast<uint32_t>(
+                                  rt37Snap.runningThreadId),
+                              false);
+                    if (rt37Aba != 0)
+                        rt76NoteProducer(
+                            ur::gs::rt76::Producer::GsHandlerFlagB);
                 }
                 if (rt37Aba >= 0) rt37AbaPrev = rt37Aba;
             }
@@ -4231,6 +4355,14 @@ void PS2Runtime::run()
                     rt70Hist.reset();
                     rt70Watch.reset();
                     ps2xRt71ClearFreezeRing(); // rt71
+                    // rt76 breadcrumb critico: GIF voltou
+                    // (transicao filme/menu/quit nomeada).
+                    rt76Crumb(ur::gs::rt76::Crumb::GifResume,
+                              static_cast<uint32_t>(rt32Gif),
+                              m_memory.getRDRAM()
+                                  ? m_memory.getRDRAM()[0x35A27Au]
+                                  : 0u,
+                              false);
                 }
             }
             if (rt32AgeS >= 2 &&
@@ -4241,6 +4373,14 @@ void PS2Runtime::run()
                 if (!rt70Episode)
                 {
                     rt70Episode = true;
+                    // rt76 breadcrumb critico: GIF congelou
+                    // >=2 s (ultimo ponto antes de corte).
+                    rt76Crumb(ur::gs::rt76::Crumb::GifFreeze,
+                              static_cast<uint32_t>(rt32AgeS),
+                              m_memory.getRDRAM()
+                                  ? m_memory.getRDRAM()[0x35A27Au]
+                                  : 0u,
+                              true);
                     ps2xRt71FreezeRing(); // rt71 snapshot transicao
                     ps2xRt70TracePush(ur::gs::rt70::kFreezeMark,
                                       uint32_t(rt32AgeS), (m_memory.getRDRAM() ? m_memory.getRDRAM()[0x35A27Au] : 0u),
@@ -4429,10 +4569,11 @@ void PS2Runtime::run()
                 char gsDiag[4096], audioDiag[1024]; // rt70 audio idades
                 char stallDiag[256], cdDiag[1024], schedDiag[512];
                 char ioDiag[512], ringDiag[2048];
-                char sifDiag70[1024], rt70Diag[8192], iopDiag70[1536]; // rt73 +rt73iop
+                char sifDiag70[1024], rt70Diag[8192], iopDiag70[2048]; // rt76 +rt76sif/iop
                 char rt73QuitDiag[512]; // rt73 causas
                 char rt74QuitDiag[512]; // rt74 causas
                 char rt75QuitDiag[512]; // rt75 causas
+                char rt76QuitDiag[1024]; // rt76 produtor/orfao
                 char freezeDiag[4096] = "";
                 ps2xGsHangDiag(gsDiag, sizeof(gsDiag));
                 ps2xRt68TraceDiag(ringDiag, sizeof(ringDiag));
@@ -4635,6 +4776,95 @@ void PS2Runtime::run()
                             ? rt69NowMs() - g_rt69RpcMs.load(
                                                 std::memory_order_relaxed)
                             : 999999ull)); // rt71 rpc stale
+                {
+                    // rt76 RECVX (MIT): wait orfao reportado
+                    // com produtor esperado + ultimo produtor
+                    // conhecido; orfao nunca libera sinal.
+                    ur::gs::rt76::WaitInputs wi76;
+                    wi76.flag_b = flagB;
+                    wi76.gif_age_s = rt32AgeS;
+                    wi76.sif_age_ms = rt70SifAgeMs;
+                    wi76.rpc_age_ms =
+                        g_rt69Rpc.load(std::memory_order_relaxed)
+                            ? rt69NowMs() - g_rt69RpcMs.load(
+                                                std::memory_order_relaxed)
+                            : 999999ull;
+                    wi76.iop_run_age_ms =
+                        ps2x::iop::rt70IopRunAgeMs();
+                    wi76.iop_queue_depth =
+                        ps2x::iop::rt76IopQueueDepth();
+                    wi76.defer_pending = ps2xRt76DeferPending();
+                    wi76.nohandler_total =
+                        ps2x::iop::rt76NoHandlerTotal();
+                    wi76.aba_age_s = rt40AbaAgeS;
+                    const auto verdict76 =
+                        ur::gs::rt76::classify_wait(wi76);
+                    const uint64_t lastProdMs76 =
+                        g_rt76LastProducerMs.load(
+                            std::memory_order_relaxed);
+                    const char *crumbKind76 = "none";
+                    uint32_t crumbA76 = 0, crumbB76 = 0;
+                    uint64_t crumbTotal76 = 0, crumbAge76 = 999999;
+                    {
+                        std::lock_guard<std::mutex> lock76(
+                            g_rt76CrumbMutex);
+                        if (const auto *last76 =
+                                g_rt76Crumbs.last())
+                        {
+                            crumbKind76 =
+                                ur::gs::rt76::crumb_name(
+                                    last76->kind);
+                            crumbA76 = last76->a;
+                            crumbB76 = last76->b;
+                            crumbAge76 =
+                                rt69NowMs() >= last76->ms
+                                    ? rt69NowMs() - last76->ms
+                                    : 0u;
+                        }
+                        crumbTotal76 = g_rt76Crumbs.total;
+                    }
+                    std::snprintf(
+                        rt76QuitDiag, sizeof(rt76QuitDiag),
+                        "rt76quit(expected_producer=%s "
+                        "last_producer=%s last_producer_age_ms=%llu "
+                        "aba_age_s=%lld aba_sets=%llu aba_clears=%llu "
+                        "last_set_pc=0x%x last_set_thread=%d "
+                        "defer_pending=%u iop_queue=%llu "
+                        "nohandler_total=%llu) "
+                        "rt76wait(orphan=%u expected=%s "
+                        "last_alive=%s) "
+                        "rt76crumb(last=%s a=0x%x b=%u age_ms=%llu "
+                        "total=%llu)",
+                        ur::gs::rt76::producer_name(
+                            verdict76.expected),
+                        ur::gs::rt76::producer_name(
+                            static_cast<ur::gs::rt76::Producer>(
+                                g_rt76LastProducer.load(
+                                    std::memory_order_relaxed))),
+                        static_cast<unsigned long long>(
+                            lastProdMs76 &&
+                                    rt69NowMs() >= lastProdMs76
+                                ? rt69NowMs() - lastProdMs76
+                                : 999999ull),
+                        static_cast<long long>(rt40AbaAgeS),
+                        static_cast<unsigned long long>(rt37AbaSets),
+                        static_cast<unsigned long long>(rt37AbaClears),
+                        rt37SetPc, rt37SetThread,
+                        static_cast<unsigned>(wi76.defer_pending),
+                        static_cast<unsigned long long>(
+                            wi76.iop_queue_depth),
+                        static_cast<unsigned long long>(
+                            wi76.nohandler_total),
+                        verdict76.orphan ? 1u : 0u,
+                        ur::gs::rt76::producer_name(
+                            verdict76.expected),
+                        ur::gs::rt76::producer_name(
+                            verdict76.last_alive),
+                        crumbKind76, crumbA76, crumbB76,
+                        static_cast<unsigned long long>(crumbAge76),
+                        static_cast<unsigned long long>(
+                            crumbTotal76));
+                }
                 char line[32768];  // rt70: dual ring + freeze
                 std::snprintf(
                     line, sizeof(line),
@@ -4651,7 +4881,7 @@ void PS2Runtime::run()
                     "gs(6a=%u 74=0x%x 7c=%u 7e=%u 7f=%u) ae0=0x%x ae4=0x%x "
                     "threads[%s]) rt68quit(watchdog_sig=%llu watchdog_stall=%llu reassert=%llu wake=%llu vsint=%llu cdwake=%llu vsint_masked_skip=%llu wake_no_source_skip=%llu) rt68quit3(gif_age_s=%lld dma_age_s=%lld cd_no_stream_skip=%llu cd_not_paused_skip=%llu) "
                     "rt68wait(imr=0x%llx siglblid=0x%llx same_pc_lines=%llu) rt68diag(sem[%s] evf[%s]) "
-                    "rt70sif(notify=%llu rpc=%llu rpc_nowait=%llu notify_age_ms=%llu rpc_age_ms=%llu) rt70wait=%s %s %s %s %s %s %s %s %s %s %s %s %s rt70freeze(%s)",
+                    "rt70sif(notify=%llu rpc=%llu rpc_nowait=%llu notify_age_ms=%llu rpc_age_ms=%llu) rt70wait=%s %s %s %s %s %s %s %s %s %s %s %s %s %s rt70freeze(%s)",
                     waitCandidate,
                     static_cast<unsigned long long>(rt32Gif),
                     static_cast<unsigned long long>(rt32Dma),
@@ -4712,7 +4942,8 @@ void PS2Runtime::run()
                     static_cast<unsigned long long>(rt69NowMs() - g_rt69RpcMs.load(std::memory_order_relaxed)),
                     rt70Wait, stallDiag, cdDiag, schedDiag, audioDiag,
                     ioDiag, ringDiag, sifDiag70, rt70Diag, iopDiag70,
-                    rt73QuitDiag, rt74QuitDiag, rt75QuitDiag, freezeDiag);
+                    rt73QuitDiag, rt74QuitDiag, rt75QuitDiag,
+                    rt76QuitDiag, freezeDiag);
 #if defined(PLATFORM_SWITCH)
                 urban::log::write(urban::log::Category::Run, urban::log::Level::Info, line);
 #else

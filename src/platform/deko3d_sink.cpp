@@ -322,6 +322,10 @@ struct Deko3dSink::Impl {
     uint64_t rt74_zskip = 0, rt74_readskip = 0, rt74_trim = 0;
     uint64_t rt75_spr_ref = 0, rt75_varev_blk = 0;
     uint64_t rt75_shelf_px = 0, rt75_shelf_calls = 0;
+    uint64_t rt76_kept_blk = 0, rt76_batch_blk = 0;
+    uint64_t rt76_quar_blk = 0, rt76_quar_re = 0;
+    uint64_t rt76_quar_esc = 0, rt76_kept_prom = 0;
+    uint64_t rt76_isect_px = 0, rt76_word_mg = 0;
     uint64_t rt68_wo = 0, rt68_wo_px = 0, rt68_wo_fb = 0;
     uint64_t rt68_wo_skip = 0, rt68_wo_flush = 0;
     uint64_t rt68_clip_full = 0;
@@ -1683,6 +1687,14 @@ int Deko3dSink::format_window(char* buf, int size,
   cur.rt75_varev_blk = s.rt75_varev_blocked_pend;
   cur.rt75_shelf_px = s.rt75_shelf_mat_px;
   cur.rt75_shelf_calls = s.rt75_shelf_mat_calls;
+  cur.rt76_kept_blk = s.rt76_kept_blocked;
+  cur.rt76_batch_blk = s.rt76_batch_blocked;
+  cur.rt76_quar_blk = s.rt76_quar_blocked;
+  cur.rt76_quar_re = s.rt76_quar_reused;
+  cur.rt76_quar_esc = s.rt76_quar_escape;
+  cur.rt76_kept_prom = s.rt76_kept_promoted;
+  cur.rt76_isect_px = s.rt76_isect_saved_px;
+  cur.rt76_word_mg = s.rt76_word_merged;
   cur.rt32_snap_held = s.rt32_snapblack_held;
   cur.rt32_snap_live = s.rt32_snapblack_live;
   for (int i = 0; i < gs::kGpuSinkRefusals; ++i) {
@@ -1743,7 +1755,7 @@ int Deko3dSink::format_window(char* buf, int size,
   if (!eoff) std::snprintf(err_buf, sizeof(err_buf), "-");
   const int n = std::snprintf(
       buf, size_t(size),
-      "GS-LOGFULL rt75 id=rt75-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
+      "GS-LOGFULL rt76 id=rt76-tudo-combinada win presents=%llu/%llu wall_ms=%llu "
       "gpu_proxy_pct=%llu busy_ms=%llu wait_ms=%llu/%llu "
       "submit_ms=%llu seed_ms=%llu rb_ms=%llu merge_ms=%llu "
       "texcopy_ms=%llu draws submits=%llu segs=%llu tris=%llu "
@@ -1804,7 +1816,11 @@ int Deko3dSink::format_window(char* buf, int size,
       "fbtrim%llu "
       "rt75_win=sprite_exact_refused%llu/varev_blocked_pend%llu/"
       "shelf_mat_px%llu/shelf_mat_calls%llu/unrep_px%llu/"
-      "crash_watch_seq%llu/crash_watch_submits%llu",
+      "crash_watch_seq%llu/crash_watch_submits%llu "
+      "rt76_win=kept_slots%llu/kept_px%llu/kept_blocked%llu/"
+      "batch_blocked%llu/quar_slots%llu/quar_blocked%llu/"
+      "quar_reused%llu/quar_escape%llu/kept_promoted%llu/"
+      "isect_saved_px%llu/word_merged%llu",
       (unsigned long long)d(cur.presents, pr.presents),
       (unsigned long long)presents_total,
       (unsigned long long)wall_ms,
@@ -2092,10 +2108,27 @@ int Deko3dSink::format_window(char* buf, int size,
                             pr.rt75_shelf_calls),
       (unsigned long long)occ.unrepresented_px,
       (unsigned long long)im.seq,
-      (unsigned long long)s.submits);
+      (unsigned long long)s.submits,
+      (unsigned long long)occ.kept_slots,
+      (unsigned long long)occ.kept_px,
+      (unsigned long long)d(cur.rt76_kept_blk, pr.rt76_kept_blk),
+      (unsigned long long)d(cur.rt76_batch_blk,
+                            pr.rt76_batch_blk),
+      (unsigned long long)occ.quar_slots,
+      (unsigned long long)d(cur.rt76_quar_blk, pr.rt76_quar_blk),
+      (unsigned long long)d(cur.rt76_quar_re, pr.rt76_quar_re),
+      (unsigned long long)d(cur.rt76_quar_esc, pr.rt76_quar_esc),
+      (unsigned long long)d(cur.rt76_kept_prom,
+                            pr.rt76_kept_prom),
+      (unsigned long long)d(cur.rt76_isect_px, pr.rt76_isect_px),
+      (unsigned long long)d(cur.rt76_word_mg, pr.rt76_word_mg));
   cur.valid = true;
   im.win_snap = cur;
   return n;
+}
+
+void Deko3dSink::note_present(uint64_t presents_total) {
+  if (impl_) impl_->atlas.note_present(presents_total);
 }
 
 // Chave da textura p/ agregado/cache: campos que mudam o texel
@@ -2793,9 +2826,23 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         stats.atlas_evictions = atlas.evictions;
       }
     }
+    // rt76 pools (CTTR MIT): sprite (menu/HUD/Capcom, incl.
+    // dual CPU rt75 que entra por outro caminho) = pool kept
+    // ate o teto de 1/4 do atlas; tri/combate/feedback =
+    // transiente, nunca expulsa kept. Hit de sprite residente
+    // promove (upload persistente). Batch corrente protegido
+    // no atlas alem do protect explicito das chamadas.
+    atlas.note_fence_done(seq >= 3 ? seq - 3 : 0);
+    const uint64_t tex_px =
+        uint64_t(plan.texture.upload_w()) *
+        uint64_t(plan.texture.upload_h());
+    atlas.next_alloc_kept = plan.sprite_quads &&
+        atlas.kept_px() + tex_px <= atlas.kept_cap_px();
     // Slot no atlas: residente nao re-sobe; sem espaco, flush
     // do pend + reset do atlas (contado) e aloca de novo.
     GpuTexAtlas::Slot* slot = atlas.find(tkey);
+    if (slot && plan.sprite_quads) atlas.mark_kept(tkey);
+    if (slot) atlas.next_alloc_kept = false;
     if (slot) ++stats.rt22_tex_hit;  // rt22 hit/miss atlas
     else ++stats.rt22_tex_miss;
     stats.rt22_pend_max = std::max<uint64_t>(
@@ -2892,7 +2939,9 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
           error_ring.note(2601);  // rt26 contencao atlas
           return GpuSinkRefusal::TexTooBig;
         }
-        atlas.reset();
+        // rt76: defrag preserva pool kept (menu/HUD nao cai
+        // pelo combate); transiente em quarentena.
+        atlas.reset_keep_kept();
         hot_texes.clear();       // rt26 pins nao-residentes fora
         variant_tracker.clear();  // rt26 idem variantes
         atlas_refuse_cache.clear();  // rt74 atlas novo, tenta
@@ -2901,8 +2950,22 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
         atlas_reset_seen = true;
         atlas_last_reset_seq = seq;
         error_ring.note(2602);  // rt26 reset defrag
+        atlas.next_alloc_kept = plan.sprite_quads &&
+            atlas.kept_px() + tex_px <= atlas.kept_cap_px();
         slot = atlas.alloc(tkey, plan.texture.upload_w(),
                            plan.texture.upload_h());
+        if (!slot) {
+          // Escape quarentena so aqui: pend ja flushado,
+          // espera fences (serial guard satisfeito) e reusa
+          // contado se os 3 presents ainda nao passaram.
+          for (int fi = 0; fi < 3; ++fi) wait_fence(uint32_t(fi));
+          atlas.note_fence_done(seq);
+          atlas.next_alloc_kept = plan.sprite_quads &&
+              atlas.kept_px() + tex_px <= atlas.kept_cap_px();
+          slot = atlas.alloc_escape_quarantine(
+              tkey, plan.texture.upload_w(),
+              plan.texture.upload_h());
+        }
         if (!slot) return GpuSinkRefusal::TexTooBig;
       }
     } else if (slot->uploaded) {
@@ -2917,6 +2980,14 @@ GpuSinkRefusal Deko3dSink::Impl::add_plan(const GpuDrawPlan& plan,
     stats.rt29_hot_blocked = atlas.hot_blocked;
     stats.rt75_shelf_mat_px = atlas.shelf_materialized_px;
     stats.rt75_shelf_mat_calls = atlas.shelf_materialize_calls;
+    atlas.next_alloc_kept = false;
+    atlas.note_batch_key(tkey);  // rt76 batch corrente
+    stats.rt76_kept_blocked = atlas.rt76_kept_blocked;
+    stats.rt76_batch_blocked = atlas.rt76_batch_blocked;
+    stats.rt76_quar_blocked = atlas.rt76_quar_blocked;
+    stats.rt76_quar_reused = atlas.rt76_quar_reused;
+    stats.rt76_quar_escape = atlas.rt76_quar_escape;
+    stats.rt76_kept_promoted = atlas.rt76_kept_promoted;
     // rt29 decode sob demanda: residente subido nao precisa
     // de pixel (flush so le cache p/ slot nao-subido); o
     // decode incondicional pre-atlas custava 1100-1500
@@ -3785,6 +3856,8 @@ bool Deko3dSink::Impl::flush_aggregate() {
     if (s.color_mask != 0) rt71_fb.note_color_write(s.cover);
   }
   stats.rt74_fb_trim += rt71_fb.trimmed;  // rt74 sem clear total
+  stats.rt76_isect_saved_px += rt71_fb.rt76_isect_saved_px;
+  stats.rt76_word_merged += rt71_fb.rt76_word_merged;
   const DkCmdList list = dkCmdBufFinishList(cb);
   {
     std::unique_lock<std::mutex> lock;
@@ -3868,6 +3941,8 @@ bool Deko3dSink::Impl::flush_aggregate() {
   pend_verts.clear();
   pend_segs.clear();
   pend_tris = 0;
+  atlas.note_submit(pend_texes, seq);  // rt76 serial de uso
+  atlas.clear_batch();
   gpu_tex_protect_accumulate(prev_texes, pend_texes);
   stats.rt19_prev_texes = prev_texes.size();
   stats.rt21c_prev_max =

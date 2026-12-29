@@ -5265,6 +5265,12 @@ void ps2xRt75QuitDiag(char *out, size_t outSize)
         static_cast<unsigned long long>(
             g_rt69DeferFlush.load(std::memory_order_relaxed)));
 }
+// rt76: defer pendente p/ classify_wait do runtime
+// (produtor esperado nomeado; so leitura).
+uint32_t ps2xRt76DeferPending()
+{
+    return g_rt69DeferPending.load(std::memory_order_relaxed);
+}
 void ps2xRt71ClearFreezeRing()
 {
     std::lock_guard<std::mutex> lock(g_rt70Mutex);

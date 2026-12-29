@@ -170,6 +170,13 @@ namespace ps2x::iop
         extern std::atomic<uint64_t> g_rt75IopDrainReentrant,
             g_rt75IopDrainCapped, g_rt75IopDrainExcept,
             g_rt75IopBatchExcept; // rt75, definidos abaixo
+        // rt76 frente B (CTTR MIT: contador SIF sem handler
+        // por cid; RECVX MIT wait orfao; un5/vcs GPL so
+        // ideia): TU IOP sem include ur_novo, espelho manual
+        // de src/gs/produtor_rt76.hpp (logica pura testada
+        // host). Definidos abaixo.
+        void rt76RecordNoHandler(uint32_t cid, uint32_t fn,
+                                 uint32_t mode);
         class DeferringHost final : public IopHost
         {
             struct Deferred; // definido abaixo (private)
@@ -248,7 +255,13 @@ namespace ps2x::iop
                         (void)m_inner.zeroGuest(item.address, item.size);
                         break;
                     case Deferred::Kind::SifCommand:
-                        (void)m_inner.sendSifCommand(item.address, item.data.data(), item.data.size());
+                        // rt76 CTTR: comando SIF sem handler
+                        // (retorno false) contado por cid;
+                        // semantica intacta (retorno ja era
+                        // descartado aqui).
+                        if (!m_inner.sendSifCommand(item.address, item.data.data(), item.data.size()))
+                            rt76RecordNoHandler(item.address,
+                                                static_cast<uint32_t>(item.size), 0u);
                         break;
                     case Deferred::Kind::RpcComplete:
                         m_inner.completeRpc(static_cast<uint64_t>(item.size));
@@ -330,7 +343,15 @@ namespace ps2x::iop
             bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize) override
             {
                 if (!isOnIopWorker())
-                    return m_inner.sendSifCommand(commandId, packet, packetSize);
+                {
+                    // rt76 CTTR: sem handler por cid contado,
+                    // retorno ao chamador identico.
+                    const bool handled = m_inner.sendSifCommand(commandId, packet, packetSize);
+                    if (!handled)
+                        rt76RecordNoHandler(commandId,
+                                            static_cast<uint32_t>(packetSize), 0u);
+                    return handled;
+                }
                 Deferred item{Deferred::Kind::SifCommand, commandId, packetSize, {}};
                 item.data.assign(static_cast<const uint8_t *>(packet), static_cast<const uint8_t *>(packet) + packetSize);
                 pushDeferred(std::move(item));
@@ -430,6 +451,27 @@ namespace ps2x::iop
         std::atomic<uint64_t> g_rt75IopDrainReentrant{0},
             g_rt75IopDrainCapped{0}, g_rt75IopDrainExcept{0},
             g_rt75IopBatchExcept{0};
+        // rt76 frente B: residuo velho postado com worker
+        // ocupado, yields do spin do join, e tabela SIF/RPC
+        // sem handler por cid/sid (CTTR MIT, espelho de
+        // produtor_rt76.hpp NoHandlerTable<16>: sid repetido
+        // soma, alem da capacidade overflow contado, total
+        // nunca perde). Mutex so no caminho sem handler.
+        std::atomic<uint64_t> g_rt76ResidueBusyPost{0},
+            g_rt76JoinYield{0};
+        struct Rt76NoHandlerEntry {
+            uint32_t sid = 0, last_fn = 0, last_mode = 0;
+            uint64_t count = 0, last_ms = 0;
+            bool used = false;
+        };
+        std::mutex g_rt76NoHandlerMutex;
+        Rt76NoHandlerEntry g_rt76NoHandler[16]{};
+        uint64_t g_rt76NoHandlerTotal = 0,
+                 g_rt76NoHandlerOverflow = 0,
+                 g_rt76NoHandlerLastMs = 0;
+        uint32_t g_rt76NoHandlerLastSid = 0,
+                 g_rt76NoHandlerLastFn = 0,
+                 g_rt76NoHandlerLastMode = 0;
         std::atomic<uint32_t> g_rt70IopLastSid{0},
             g_rt70IopLastFn{0}, g_rt70IopLastMode{0},
             g_rt70IopBusy{0};
@@ -440,6 +482,42 @@ namespace ps2x::iop
                     std::chrono::steady_clock::now()
                         .time_since_epoch())
                     .count());
+        }
+        // rt76 CTTR (MIT): mode 0=comando SIF (cid, fn=
+        // tamanho do pacote), 1=RPC (sid, fn=function).
+        // So instrumentacao: nenhum retorno muda.
+        void rt76RecordNoHandler(uint32_t cid, uint32_t fn,
+                                 uint32_t mode)
+        {
+            const uint64_t now = rt70IopNowMs();
+            std::lock_guard<std::mutex> lock(
+                g_rt76NoHandlerMutex);
+            ++g_rt76NoHandlerTotal;
+            g_rt76NoHandlerLastSid = cid;
+            g_rt76NoHandlerLastFn = fn;
+            g_rt76NoHandlerLastMode = mode;
+            g_rt76NoHandlerLastMs = now;
+            for (auto &e : g_rt76NoHandler)
+                if (e.used && e.sid == cid)
+                {
+                    ++e.count;
+                    e.last_fn = fn;
+                    e.last_mode = mode;
+                    e.last_ms = now;
+                    return;
+                }
+            for (auto &e : g_rt76NoHandler)
+                if (!e.used)
+                {
+                    e.used = true;
+                    e.sid = cid;
+                    e.last_fn = fn;
+                    e.last_mode = mode;
+                    e.count = 1;
+                    e.last_ms = now;
+                    return;
+                }
+            ++g_rt76NoHandlerOverflow;
         }
     }
 
@@ -570,7 +648,17 @@ namespace ps2x::iop
             const uint64_t pendingAgeMs =
                 residue && nowMs73 >= pendingSinceMs
                     ? nowMs73 - pendingSinceMs : 0u;
-            if (residue &&
+            // rt76 (un5/vcs GPL so ideia, espelho de
+            // produtor_rt76.hpp residue_action): residuo
+            // velho >=50 ms posta mesmo com worker ocupado
+            // -- EE girando esperando flag sem interagir nao
+            // encalha a completacao; o join abaixo drena o
+            // que o IOP ja produziu de verdade, sem avancar
+            // relogio inventando evento nem fabricar sinal.
+            const bool residueBusyOld =
+                residue && pendingAgeMs >= 50u &&
+                busy.load(std::memory_order_acquire);
+            if (residue && !residueBusyOld &&
                 !(pendingAgeMs >= 2u &&
                   !busy.load(std::memory_order_acquire)))
                 return;
@@ -580,11 +668,17 @@ namespace ps2x::iop
                     1u, std::memory_order_relaxed);
                 g_rt73IopResidueCycles.fetch_add(
                     pendingEeCycles, std::memory_order_relaxed);
+                if (residueBusyOld)
+                    g_rt76ResidueBusyPost.fetch_add(
+                        1u, std::memory_order_relaxed);
             }
             // While the worker is still on the previous batch, keep running and let cycles pile up (the EE skipping
             // idle time produces several batches back to back), up to kMaxAsyncLagEeCycles; then wait as before.
             // Every IOP interaction (RPC, SIF DMA, IOP memory) still joins and catches up first.
-            if (busy.load(std::memory_order_acquire) && pendingEeCycles < kMaxAsyncLagEeCycles)
+            // rt76: residuo velho ocupado fura o lag e faz
+            // join+drain (completacao real entregue).
+            if (!residueBusyOld &&
+                busy.load(std::memory_order_acquire) && pendingEeCycles < kMaxAsyncLagEeCycles)
                 return;
             join();
             postedEeCycles = pendingEeCycles;
@@ -633,8 +727,24 @@ namespace ps2x::iop
                 if (!iopWaitPolicy().spinOnly)
                     waitBatchDone(waitStart);
                 else
+                {
+                    // rt76 (un5/vcs GPL so ideia, espelho de
+                    // join_spin_should_yield): spin do EE
+                    // cede CPU p/ o worker IOP a cada 1024
+                    // voltas -- girar puro rouba o produtor
+                    // que o EE espera. Nunca libera o wait.
+                    uint32_t spins76 = 0u;
                     while (busy.load(std::memory_order_acquire))
+                    {
                         PS2X_IOP_SPIN_PAUSE();
+                        if (++spins76 % 1024u == 0u)
+                        {
+                            g_rt76JoinYield.fetch_add(
+                                1u, std::memory_order_relaxed);
+                            std::this_thread::yield();
+                        }
+                    }
+                }
                 const double waited = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - waitStart).count();
                 double expected = joinWaitUs.load(std::memory_order_relaxed);
                 while (!joinWaitUs.compare_exchange_weak(expected, expected + waited, std::memory_order_relaxed))
@@ -998,10 +1108,22 @@ namespace ps2x::iop
             if (emulated.handled)
                 g_rt70IopRpcEmulated.fetch_add(
                     1u, std::memory_order_relaxed);
+            else
+                // rt76 CTTR (MIT): RPC sem handler (nem
+                // emulado nem HLE) contado por sid; retorno
+                // identico, semantica intacta.
+                rt76RecordNoHandler(request.sid,
+                                    request.function, 1u);
             return emulated;
         }
         g_rt70IopRpcHle.fetch_add(1u, std::memory_order_relaxed);
-        return hle->handleRpc(request);
+        {
+            RpcResult hleResult = hle->handleRpc(request);
+            if (!hleResult.handled)
+                rt76RecordNoHandler(request.sid,
+                                    request.function, 1u);
+            return hleResult;
+        }
     }
 
     void IopSubsystem::onSifTransfer(const SifTransfer &transfer)
@@ -1113,12 +1235,50 @@ namespace ps2x::iop
         const uint64_t now = rt70IopNowMs();
         return t && now >= t ? now - t : 999999ull;
     }
+    // rt76: total sem handler + profundidade da fila p/
+    // classify_wait do runtime (so leitura, sem flush).
+    uint64_t rt76NoHandlerTotal()
+    {
+        std::lock_guard<std::mutex> lock(
+            g_rt76NoHandlerMutex);
+        return g_rt76NoHandlerTotal;
+    }
+    uint64_t rt76IopQueueDepth()
+    {
+        return g_rt74IopQueueDepth.load(
+            std::memory_order_relaxed);
+    }
     void rt70IopDiag(char *out, size_t outSize)
     {
         const uint64_t now = rt70IopNowMs();
         auto age = [now](uint64_t t) {
             return t && now >= t ? now - t : 999999ull;
         };
+        // rt76sif snapshot sob mutex (caminho frio do diag).
+        uint64_t nhTotal = 0, nhOverflow = 0, nhLastMs = 0,
+                 nhDistinct = 0, nhTopCount = 0;
+        uint32_t nhLastSid = 0, nhLastFn = 0, nhLastMode = 0,
+                 nhTopSid = 0;
+        {
+            std::lock_guard<std::mutex> lock(
+                g_rt76NoHandlerMutex);
+            nhTotal = g_rt76NoHandlerTotal;
+            nhOverflow = g_rt76NoHandlerOverflow;
+            nhLastMs = g_rt76NoHandlerLastMs;
+            nhLastSid = g_rt76NoHandlerLastSid;
+            nhLastFn = g_rt76NoHandlerLastFn;
+            nhLastMode = g_rt76NoHandlerLastMode;
+            for (const auto &e : g_rt76NoHandler)
+                if (e.used)
+                {
+                    ++nhDistinct;
+                    if (e.count > nhTopCount)
+                    {
+                        nhTopCount = e.count;
+                        nhTopSid = e.sid;
+                    }
+                }
+        }
         std::snprintf(
             out, outSize,
             "rt70iop(thread=%d busy=%u run_calls=%llu "
@@ -1132,7 +1292,12 @@ namespace ps2x::iop
             "drain_reentrant=%llu drain_noworker=%llu) "
             "rt74iop(queue_depth=%llu queue_max=%llu) "
             "rt75iop(drain_reentrant=%llu drain_capped=%llu "
-            "drain_except=%llu batch_except=%llu)",
+            "drain_except=%llu batch_except=%llu) "
+            "rt76sif(nohandler_total=%llu distinct=%llu "
+            "overflow=%llu last_cid=0x%x last_fn=%u "
+            "last_mode=%u last_age_ms=%llu top_cid=0x%x "
+            "top_count=%llu) "
+            "rt76iop(residue_busy_post=%llu join_yield=%llu)",
             iopThreadEnabled() ? 1 : 0,
             g_rt70IopBusy.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(
@@ -1201,6 +1366,19 @@ namespace ps2x::iop
                     std::memory_order_relaxed)),
             static_cast<unsigned long long>(
                 g_rt75IopBatchExcept.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(nhTotal),
+            static_cast<unsigned long long>(nhDistinct),
+            static_cast<unsigned long long>(nhOverflow),
+            nhLastSid, nhLastFn, nhLastMode,
+            static_cast<unsigned long long>(age(nhLastMs)),
+            nhTopSid,
+            static_cast<unsigned long long>(nhTopCount),
+            static_cast<unsigned long long>(
+                g_rt76ResidueBusyPost.load(
+                    std::memory_order_relaxed)),
+            static_cast<unsigned long long>(
+                g_rt76JoinYield.load(
                     std::memory_order_relaxed)));
     }
 

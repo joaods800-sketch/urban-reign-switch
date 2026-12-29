@@ -416,6 +416,12 @@ struct Deko3dSinkStats {
   uint64_t rt75_sprite_exact_refused = 0;  // defesa sink
   uint64_t rt75_varev_blocked_pend = 0;
   uint64_t rt75_shelf_mat_px = 0, rt75_shelf_mat_calls = 0;
+  // rt76 frente A (CTTR/GT4 MIT): pools kept, quarentena
+  // fence+3 presents, intersecao/word-set do exact.
+  uint64_t rt76_kept_blocked = 0, rt76_batch_blocked = 0;
+  uint64_t rt76_quar_blocked = 0, rt76_quar_reused = 0;
+  uint64_t rt76_quar_escape = 0, rt76_kept_promoted = 0;
+  uint64_t rt76_isect_saved_px = 0, rt76_word_merged = 0;
   int rt73_last_prepfail = 0;        // Rt73PrepareFail
   uint32_t rt73_last_prepfail_fbp = 0, rt73_last_prepfail_psm = 0;
   bool ready = false, dead = false;
@@ -469,6 +475,7 @@ class Deko3dSink final : public gs::GpuDrawSink {
   // presents pelo backend; muta so o snapshot da janela.
   int format_window(char* buf, int size,
                     uint64_t presents_total) override;
+  void note_present(uint64_t presents_total) override;
 
   // GpuDrawSink legado: sincrono, materializa e invalida epoch.
   bool submit(const gs::GpuTriBatch& batch) override;

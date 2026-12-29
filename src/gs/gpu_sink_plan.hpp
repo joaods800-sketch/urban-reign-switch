@@ -1674,7 +1674,16 @@ struct GpuTexAtlasT {
     shelf_x = shelf_y = shelf_h = 0;
   }
   struct Slot { uint64_t key = 0; int x = 0, y = 0, w = 0, h = 0;
-                uint64_t last_use = 0; bool uploaded = false; };
+                uint64_t last_use = 0; bool uploaded = false;
+                // rt76 (CTTR MIT pools + GT4 MIT fence/presents):
+                // kept = pool menu/HUD/persistente; transiente
+                // nunca expulsa kept. use_serial/use_present =
+                // ultimo submit que amostrou o slot; slot livre
+                // em quarentena so reusa apos fence passar do
+                // serial E 3 presents desde esse uso.
+                bool kept = false;
+                uint64_t use_serial = 0, use_present = 0;
+                bool quarantined = false; };
   std::vector<Slot> slots;
   // rt17: shelf aposentada (campos mantidos p/ testes antigos;
   // nao decidem mais alocacao). Allocator guillotine/free-rect:
@@ -1720,6 +1729,142 @@ struct GpuTexAtlasT {
   uint64_t hot_last_resort = 0;  // rt74 tier final pos-flush
   uint64_t shelf_materialized_px = 0;  // rt75 unrep->free
   uint64_t shelf_materialize_calls = 0;
+  // rt76 frente A: pools kept x transiente (CTTR MIT: kept =
+  // upload persistente/menu/HUD, transiente = combate/feedback;
+  // combate nunca expulsa kept), protecao do batch corrente
+  // (CTTR: nunca expulsa entrada do batch), guarda de serial
+  // na expulsao (CTTR) + quarentena fence+3 presents (GT4 MIT:
+  // reuso de buffer so apos fence e 3 presents; fence 3D nao
+  // cobre copy engine). Adaptacao limpa das ideias MIT, sem
+  // copiar codigo. Quarentena conta do ultimo USO submetido
+  // (hazard real = GPU ainda amostrando), nao da expulsao:
+  // vitima fria LRU ja passou fence+3p e reusa na hora; vitima
+  // quente fica bloqueada contado. Escape so na contencao
+  // pos-flush/fence do sink, contado (rt76_quar_escape).
+  uint64_t submit_serial = 0, present_serial = 0;
+  uint64_t gpu_done_serial = 0;
+  bool next_alloc_kept = false;
+  bool quar_escape = false;
+  std::vector<uint64_t> batch_keys;  // batch corrente (pend)
+  uint64_t rt76_kept_blocked = 0, rt76_batch_blocked = 0;
+  uint64_t rt76_quar_blocked = 0, rt76_quar_reused = 0;
+  uint64_t rt76_quar_escape = 0, rt76_kept_promoted = 0;
+  uint64_t kept_px() const {
+    uint64_t px = 0;
+    for (const Slot& sl : slots)
+      if (sl.key != 0 && sl.kept)
+        px += uint64_t(sl.w) * uint64_t(sl.h);
+    return px;
+  }
+  // Teto do pool kept: 1/4 do atlas. Menu/HUD cabe; combate
+  // mantem 3/4 transiente (kept ilimitado viraria o atlas
+  // inteiro e todo alloc novo cairia em textoobig).
+  uint64_t kept_cap_px() const {
+    return uint64_t(w_) * uint64_t(h_) / 4;
+  }
+  bool mark_kept(uint64_t key) {
+    if (key == 0) return false;
+    for (Slot& sl : slots) {
+      if (sl.key != key) continue;
+      if (sl.kept) return true;
+      if (kept_px() + uint64_t(sl.w) * uint64_t(sl.h) >
+          kept_cap_px())
+        return false;
+      sl.kept = true;
+      ++rt76_kept_promoted;
+      return true;
+    }
+    return false;
+  }
+  void note_batch_key(uint64_t key) {
+    if (key == 0) return;
+    for (uint64_t k : batch_keys) if (k == key) return;
+    batch_keys.push_back(key);
+  }
+  void clear_batch() { batch_keys.clear(); }
+  bool batch_protected(uint64_t key) const {
+    for (uint64_t k : batch_keys) if (k == key) return true;
+    return false;
+  }
+  void note_present(uint64_t p) {
+    if (p > present_serial) present_serial = p;
+  }
+  void note_submit(const std::vector<uint64_t>& keys,
+                   uint64_t serial) {
+    if (serial > submit_serial) submit_serial = serial;
+    for (uint64_t k : keys)
+      for (Slot& sl : slots)
+        if (sl.key == k) {
+          sl.use_serial = serial;
+          sl.use_present = present_serial;
+        }
+  }
+  void note_fence_done(uint64_t serial) {
+    if (serial > gpu_done_serial) gpu_done_serial = serial;
+  }
+  bool slot_reusable(const Slot& sl) const {
+    // Nunca amostrado por submit (use_serial=0): sem hazard.
+    if (!sl.quarantined || quar_escape || sl.use_serial == 0)
+      return true;
+    return gpu_done_serial >= sl.use_serial &&
+           present_serial >= sl.use_present + 3;
+  }
+  // Vitima pode sair? Kept so sai p/ alloc kept (pool interno,
+  // custo prefere transiente); batch corrente nunca sai.
+  bool evictable(const Slot& sl) {
+    if (batch_protected(sl.key)) {
+      ++rt76_batch_blocked;
+      return false;
+    }
+    if (sl.kept && !next_alloc_kept) {
+      ++rt76_kept_blocked;
+      return false;
+    }
+    return true;
+  }
+  void quarantine_victim(Slot& sl) {
+    sl.key = 0; sl.uploaded = false; sl.kept = false;
+    sl.quarantined = true;
+  }
+  Slot* claim(Slot& sl, uint64_t key) {
+    if (sl.quarantined) {
+      const bool eligible = sl.use_serial == 0 ||
+          (gpu_done_serial >= sl.use_serial &&
+           present_serial >= sl.use_present + 3);
+      if (!eligible) ++rt76_quar_escape;  // so via escape
+      else if (sl.use_serial != 0) ++rt76_quar_reused;
+    }
+    sl.key = key; sl.uploaded = false;
+    sl.kept = next_alloc_kept;
+    next_alloc_kept = false;
+    sl.quarantined = false;
+    sl.use_serial = 0;
+    sl.use_present = present_serial;
+    sl.last_use = ++clock; ++alloc_ok;
+    return &sl;
+  }
+  // Contencao rt76: reset preservando pool kept (menu/HUD nao
+  // cai no defrag do combate); transiente vira free em
+  // quarentena com use_* preservado. Shelf cheia forca o
+  // materialize exato rt75 do nao-representado.
+  void reset_keep_kept() {
+    std::vector<Slot> out;
+    for (Slot sl : slots) {
+      if (sl.key != 0 && sl.kept) { out.push_back(sl); continue; }
+      if (sl.key != 0) quarantine_victim(sl);
+      out.push_back(sl);
+    }
+    slots.swap(out);
+    shelf_x = w_; shelf_y = h_; shelf_h = 0;
+    clear_batch();
+    next_alloc_kept = false;
+  }
+  Slot* alloc_escape_quarantine(uint64_t key, int w, int h) {
+    quar_escape = true;
+    Slot* sl = alloc(key, w, h);
+    quar_escape = false;
+    return sl;
+  }
   bool is_hot_large(const Slot& sl) const {
     const uint64_t age = clock >= sl.last_use
         ? clock - sl.last_use : 0;
@@ -1769,7 +1914,14 @@ struct GpuTexAtlasT {
       if (k == key) return false;
     for (Slot& sl : slots) {
       if (sl.key != key) continue;
-      sl.key = 0; sl.uploaded = false;
+      // rt76: variante velha nunca expulsa kept/batch, nem
+      // a servico de alloc kept (pool interno e do alloc).
+      if (sl.kept || batch_protected(sl.key)) {
+        if (sl.kept) ++rt76_kept_blocked;
+        else ++rt76_batch_blocked;
+        return false;
+      }
+      quarantine_victim(sl);
       ++evictions;
       coalesce_free();
       return true;
@@ -1799,7 +1951,12 @@ struct GpuTexAtlasT {
       rests.push_back(Slot{0, ox, oy + h, ow, bh, 0, false});
     }
     slots[idx].w = w; slots[idx].h = h;
-    for (const Slot& f : rests) { slots.push_back(f); ++splits; }
+    for (Slot f : rests) {
+      f.quarantined = slots[idx].quarantined;
+      f.use_serial = slots[idx].use_serial;
+      f.use_present = slots[idx].use_present;
+      slots.push_back(f); ++splits;
+    }
   }
   void coalesce_free() {
     // rt18: O(n log n) via coalesce exato de faixas; a versao
@@ -1819,9 +1976,19 @@ struct GpuTexAtlasT {
     out.reserve(live_n + merged.size());
     for (const Slot& sl : slots)
       if (sl.key != 0) out.push_back(sl);
-    for (const GpuRect& r : merged)
-      out.push_back(Slot{0, r.x0, r.y0, r.x1 - r.x0,
-                         r.y1 - r.y0, 0, false});
+    for (const GpuRect& r : merged) {
+      Slot m{0, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 0, false};
+      for (const Slot& sl : slots) {
+        if (sl.key != 0) continue;
+        const bool inside = sl.x >= r.x0 && sl.y >= r.y0 &&
+            sl.x + sl.w <= r.x1 && sl.y + sl.h <= r.y1;
+        if (!inside) continue;
+        m.quarantined = m.quarantined || sl.quarantined;
+        m.use_serial = std::max(m.use_serial, sl.use_serial);
+        m.use_present = std::max(m.use_present, sl.use_present);
+      }
+      out.push_back(m);
+    }
     slots.swap(out);
   }
   void split_rest_shelf(Slot& sl, int w, int h) {
@@ -1836,20 +2003,30 @@ struct GpuTexAtlasT {
     const int by = sl.y + h, bh = sl.h - h;
     const int ox = sl.x, oy = sl.y, ow = sl.w;
     if (rw > 0 && h > 0) {
-      slots.push_back(Slot{0, rx, oy, rw, h, 0, false});
+      Slot f{0, rx, oy, rw, h, 0, false};
+      f.quarantined = slots[idx].quarantined;
+      f.use_serial = slots[idx].use_serial;
+      f.use_present = slots[idx].use_present;
+      slots.push_back(f);
       ++splits;
     }
     if (bh > 0 && ow > 0) {
-      slots.push_back(Slot{0, ox, by, ow, bh, 0, false});
+      Slot f{0, ox, by, ow, bh, 0, false};
+      f.quarantined = slots[idx].quarantined;
+      f.use_serial = slots[idx].use_serial;
+      f.use_present = slots[idx].use_present;
+      slots.push_back(f);
       ++splits;
     }
     slots[idx].w = w; slots[idx].h = h;
   }
   Slot* alloc_shelf(uint64_t key, int w, int h) {
     size_t best = slots.size();
+    bool quar_skip = false;
     for (size_t i = 0; i < slots.size(); ++i) {
       const Slot& sl = slots[i];
       if (sl.key != 0 || sl.w < w || sl.h < h) continue;
+      if (!slot_reusable(sl)) { quar_skip = true; continue; }
       if (best == slots.size() ||
           int64_t(sl.w) * sl.h <
               int64_t(slots[best].w) * slots[best].h)
@@ -1857,11 +2034,9 @@ struct GpuTexAtlasT {
     }
     if (best != slots.size()) {
       split_rest_shelf(slots[best], w, h);
-      Slot& sl = slots[best];
-      sl.key = key; sl.uploaded = false;
-      sl.last_use = ++clock; ++alloc_ok;
-      return &sl;
+      return claim(slots[best], key);
     }
+    if (quar_skip) ++rt76_quar_blocked;
     int x = shelf_x, y = shelf_y, sh = shelf_h;
     if (x + w > w_) { y += sh; x = 0; sh = 0; }
     if (y + h > h_) {
@@ -1894,6 +2069,7 @@ struct GpuTexAtlasT {
       for (size_t i = 0; i < slots.size(); ++i) {
         const Slot& sl = slots[i];
         if (sl.key != 0 || sl.w < w || sl.h < h) continue;
+        if (!slot_reusable(sl)) continue;
         if (b2 == slots.size() ||
             int64_t(sl.w) * sl.h <
                 int64_t(slots[b2].w) * slots[b2].h)
@@ -1901,16 +2077,12 @@ struct GpuTexAtlasT {
       }
       if (b2 == slots.size()) return nullptr;
       split_rest_shelf(slots[b2], w, h);
-      Slot& sl = slots[b2];
-      sl.key = key; sl.uploaded = false;
-      sl.last_use = ++clock; ++alloc_ok;
-      return &sl;
+      return claim(slots[b2], key);
     }
-    slots.push_back(Slot{key, x, y, w, h, ++clock, false});
+    slots.push_back(Slot{0, x, y, w, h, 0, false});
     shelf_x = x + w; shelf_y = y;
     shelf_h = std::max(sh, h);
-    ++alloc_ok;
-    return &slots.back();
+    return claim(slots.back(), key);
   }
   Slot* alloc(uint64_t key, int w, int h) {
     if (w <= 0 || h <= 0 || w > w_ || h > h_) return nullptr;
@@ -1921,9 +2093,11 @@ struct GpuTexAtlasT {
     // dimensao (preserva retangulos grandes p/ crops grandes).
     size_t best = slots.size();
     int64_t best_score = INT64_MAX;
+    bool quar_skip = false;
     for (size_t i = 0; i < slots.size(); ++i) {
       const Slot& sl = slots[i];
       if (sl.key != 0 || sl.w < w || sl.h < h) continue;
+      if (!slot_reusable(sl)) { quar_skip = true; continue; }
       int64_t score = int64_t(sl.w) * sl.h - int64_t(w) * h;
       if (sl.w == w) score -= int64_t(h);
       if (sl.h == h) score -= int64_t(w);
@@ -1931,14 +2105,12 @@ struct GpuTexAtlasT {
         best_score = score; best = i;
       }
     }
-    if (best == slots.size()) return nullptr;
-    const int bx = slots[best].x, by = slots[best].y;
+    if (best == slots.size()) {
+      if (quar_skip) ++rt76_quar_blocked;
+      return nullptr;
+    }
     split_rest(slots[best], w, h);
-    Slot& sl = slots[best];
-    (void)bx; (void)by;
-    sl.key = key; sl.uploaded = false; sl.last_use = ++clock;
-    ++alloc_ok;
-    return &sl;
+    return claim(slots[best], key);
   }
   Slot* alloc_evict(uint64_t key, int w, int h,
                     const std::vector<uint64_t>& protect) {
@@ -1955,13 +2127,20 @@ struct GpuTexAtlasT {
       bool prot = sl.key == key;
       for (uint64_t k : protect) prot = prot || sl.key == k;
       if (prot) continue;
+      if (!evictable(sl)) continue;  // rt76 kept/batch
       // rt29: quente/grande nunca e vitima aqui (veto do
       // assemble valia so no retry; o 1o passo expulsava o
       // 320x320@age105 do dg6p e a contencao nunca via).
       if (is_hot_large(sl)) { saw_hot = true; continue; }
-      if (!lru || sl.last_use < lru->last_use) lru = &sl;
-      if (int64_t(sl.w) * sl.h <= 2 * need &&
-          (!best || sl.last_use < best->last_use)) best = &sl;
+      // rt76: alloc kept prefere vitima transiente (pool
+      // interno kept so como ultimo recurso).
+      auto older = [](const Slot& a, const Slot* b) {
+        return !b || (a.kept != b->kept ? !a.kept
+                                        : a.last_use < b->last_use);
+      };
+      if (older(sl, lru)) lru = &sl;
+      if (int64_t(sl.w) * sl.h <= 2 * need && older(sl, best))
+        best = &sl;
     }
     if (!best) best = lru;
     if (!best) {
@@ -1972,15 +2151,23 @@ struct GpuTexAtlasT {
     note_victim(*best);
     ++evictions;
     if (shelf_mode) {
-      // pre-rt17: reusa a origem da vitima, split teto32.
+      // rt76: origem da vitima so reusa se quarentena
+      // (fence+3 presents desde o uso) ja passou; senao a
+      // vitima fica em quarentena e o alloc procura livre
+      // elegivel (falha limpa contada, nunca reuso cedo).
       const size_t idx = size_t(best - slots.data());
-      split_rest_shelf(slots[idx], w, h);
-      Slot& sl = slots[idx];
-      sl.key = key; sl.uploaded = false;
-      sl.last_use = ++clock; ++alloc_ok;
-      return &sl;
+      const bool eligible = slots[idx].use_serial == 0 ||
+          (gpu_done_serial >= slots[idx].use_serial &&
+           present_serial >= slots[idx].use_present + 3);
+      quarantine_victim(slots[idx]);
+      if (eligible) {
+        split_rest_shelf(slots[idx], w, h);
+        return claim(slots[idx], key);
+      }
+      ++rt76_quar_blocked;
+      return alloc(key, w, h);
     }
-    best->key = 0; best->uploaded = false;
+    quarantine_victim(*best);
     coalesce_free();
     return alloc(key, w, h);
   }
@@ -2033,6 +2220,7 @@ struct GpuTexAtlasT {
         bool prot = false;
         for (uint64_t k : protect) prot = prot || sl.key == k;
         if (prot) continue;
+        if (!evictable(sl)) continue;  // rt76 kept/batch
         // rt29: mesmo veto do assemble (quente/grande nao
         // sai pelo multi rank0; contencao decide).
         if (is_hot_large(sl)) { saw_hot = true; continue; }
@@ -2049,6 +2237,7 @@ struct GpuTexAtlasT {
           rank = std::min(rank, (mw >= w && mh >= h) ? 0 : 1);
           if (rank == 0) break;
         }
+        if (sl.kept) rank += 3;  // rt76 prefere transiente
         if (!victim || rank < victim_rank ||
             (rank == victim_rank &&
              sl.last_use < victim->last_use)) {
@@ -2069,7 +2258,7 @@ struct GpuTexAtlasT {
       if (victim_budget != ~0ull && victim_rank > 0) break;
       if (victim_rank < 2) ++adj_victims;
       note_victim(*victim);
-      victim->key = 0; victim->uploaded = false;
+      quarantine_victim(*victim);
       ++victims; ++multi_victims; ++evictions;
     }
     // Rollback completo: nenhuma vitima morre num alloc que
@@ -2141,6 +2330,7 @@ struct GpuTexAtlasT {
         bool prot = false;
         for (uint64_t k : protect) prot = prot || sl.key == k;
         if (prot) continue;
+        if (!evictable(sl)) continue;  // rt76 kept/batch
         int rank = 2;
         for (const Slot& f : slots) {
           if (f.key != 0) continue;
@@ -2163,8 +2353,9 @@ struct GpuTexAtlasT {
         const bool hot = age <= kHotVictimAge &&
                          px >= kHotVictimMinPx;
         // Custo: area grande e recencia pesam; idade amortece.
-        const int64_t cost = px * 256 /
+        int64_t cost = px * 256 /
             int64_t(std::min<uint64_t>(age, 65536) + 256);
+        if (sl.kept) cost *= 16;  // rt76 pool interno ultimo
         const bool better = !victim ||
             (hot != victim_hot ? !hot :
              rank != victim_rank ? rank < victim_rank :
@@ -2187,7 +2378,7 @@ struct GpuTexAtlasT {
       if (victim_hot) ++hot_last_resort;
       if (victim_rank < 2) ++adj_victims;
       note_victim(*victim);
-      victim->key = 0; victim->uploaded = false;
+      quarantine_victim(*victim);
       ++victims; ++multi_victims; ++evictions;
     }
     slots = snap_slots;
@@ -2201,7 +2392,10 @@ struct GpuTexAtlasT {
     hot_last_resort = snap_hlr;
     return nullptr;
   }
-  void reset() { slots.clear(); shelf_x = shelf_y = shelf_h = 0; }
+  void reset() {
+    slots.clear(); shelf_x = shelf_y = shelf_h = 0;
+    clear_batch(); next_alloc_kept = false;
+  }
   bool empty() const {
     for (const Slot& sl : slots) if (sl.key != 0) return false;
     return true;
@@ -2210,13 +2404,17 @@ struct GpuTexAtlasT {
     uint64_t live_slots = 0, live_px = 0, free_px = 0;
     uint64_t largest_free_px = 0, unrepresented_px = 0;
     uint64_t free_slots = 0;  // rt22
+    uint64_t kept_slots = 0, kept_px = 0, quar_slots = 0;  // rt76
   };
   Occupancy occupancy() const {
     Occupancy o;
     for (const Slot& sl : slots) {
       const uint64_t px = uint64_t(sl.w) * uint64_t(sl.h);
-      if (sl.key != 0) { ++o.live_slots; o.live_px += px; }
-      else {
+      if (sl.key != 0) {
+        ++o.live_slots; o.live_px += px;
+        if (sl.kept) { ++o.kept_slots; o.kept_px += px; }
+      } else {
+        if (sl.quarantined && !slot_reusable(sl)) ++o.quar_slots;
         ++o.free_slots;
         o.free_px += px;
         o.largest_free_px = std::max(o.largest_free_px, px);
@@ -4037,9 +4235,28 @@ struct GpuPresentedFpsMeter {
   uint32_t fps = 0;
   uint32_t unique_fps = 0;
   bool started = false;
+  // rt76c census unique por janela (vcs/celosia ideia: clock
+  // junto do fps, pior intervalo; CTTR census): so quadro
+  // novo conta, repeat nomeado a parte, sem interpolacao.
+  uint32_t win_presented = 0, win_unique = 0, win_repeat = 0;
+  uint64_t last_unique_us = 0, win_max_unique_gap_us = 0;
+  uint64_t win_unique_gap_sum_us = 0;
+  uint32_t win_unique_gaps = 0;
+  // Snapshot da janela fechada (log le depois do retorno).
+  uint64_t snap_max_unique_gap_us = 0, snap_mean_unique_gap_us = 0;
   constexpr bool note_present(uint64_t now_us, bool new_frame) {
     ++total;
-    if (new_frame) ++unique_total;
+    if (new_frame) {
+      ++unique_total;
+      if (last_unique_us != 0 && now_us > last_unique_us) {
+        const uint64_t gap = now_us - last_unique_us;
+        if (gap > win_max_unique_gap_us)
+          win_max_unique_gap_us = gap;
+        win_unique_gap_sum_us += gap;
+        ++win_unique_gaps;
+      }
+      last_unique_us = now_us;
+    }
     if (!started) {
       started = true;
       window_start_us = now_us;
@@ -4058,9 +4275,19 @@ struct GpuPresentedFpsMeter {
     unique_fps = static_cast<uint32_t>(
         (static_cast<uint64_t>(unique_frames) * 1000000u +
          elapsed / 2u) / elapsed);
+    snap_max_unique_gap_us = win_max_unique_gap_us;
+    snap_mean_unique_gap_us = win_unique_gaps
+        ? win_unique_gap_sum_us / win_unique_gaps : 0;
+    win_presented = frames;
+    win_unique = unique_frames;
+    win_repeat = frames >= unique_frames
+        ? frames - unique_frames : 0;
     window_start_us = now_us;
     frames = 0;
     unique_frames = 0;
+    win_max_unique_gap_us = 0;
+    win_unique_gap_sum_us = 0;
+    win_unique_gaps = 0;
     return true;
   }
 };
@@ -5075,19 +5302,63 @@ struct GpuRt71FeedbackPlanner {
   std::vector<GpuRect> valid;  // feedback == RT nestes rects
   uint64_t copies = 0, copy_px = 0, skipped_segs = 0;
   uint64_t trimmed = 0;  // rt74 valid trim (sem clear total)
+  // rt76 (CTTR MIT snapshot so da intersecao + Exact word-set):
+  // copia so cover n frame menos valid (intersecao), e funde
+  // copias da mesma faixa de palavras (mesmo y, gap<=64px =
+  // celula de pagina) numa CopyImage so -- gap e scratch do
+  // feedback, nao lido; pixel identico, menos comandos.
+  uint64_t rt76_isect_saved_px = 0, rt76_word_merged = 0;
   // Copies necessarias p/ o seg exact ler dst em `cover`.
   // Marca cover como valido (a copia precede o draw no cmdbuf).
   std::vector<GpuRect> copies_for(
-      const std::vector<GpuRect>& cover) {
+      const std::vector<GpuRect>& cover,
+      const GpuRect& frame = GpuRect{0, 0, kGpuRtMaxW,
+                                     kGpuRtMaxH}) {
+    std::vector<GpuRect> clipped;
+    uint64_t cover_px = 0, clipped_px = 0;
+    for (const GpuRect& r : cover) {
+      cover_px += uint64_t(r.area());
+      const GpuRect c{std::max(r.x0, frame.x0),
+                      std::max(r.y0, frame.y0),
+                      std::min(r.x1, frame.x1),
+                      std::min(r.y1, frame.y1)};
+      if (!c.empty()) {
+        clipped.push_back(c);
+        clipped_px += uint64_t(c.area());
+      }
+    }
     std::vector<GpuRect> need;
-    for (const GpuRect& r : cover)
+    for (const GpuRect& r : clipped)
       for (const GpuRect& d : gpu_rect_minus_list(r, valid))
         need.push_back(d);
     need = gpu_rects_coalesce(need);
+    uint64_t need_px = 0;
+    for (const GpuRect& r : need) need_px += uint64_t(r.area());
+    // Economia da intersecao: fora do frame + ja valido.
+    rt76_isect_saved_px += (cover_px - clipped_px) +
+        (clipped_px > need_px ? clipped_px - need_px : 0);
+    // Word-set: funde mesma faixa y com gap <= 64px.
+    std::sort(need.begin(), need.end(),
+              [](const GpuRect& a, const GpuRect& b) {
+                return a.y0 != b.y0 ? a.y0 < b.y0 : a.x0 < b.x0;
+              });
+    std::vector<GpuRect> merged;
+    for (const GpuRect& r : need) {
+      if (!merged.empty() && merged.back().y0 == r.y0 &&
+          merged.back().y1 == r.y1 &&
+          r.x0 - merged.back().x1 <= 64 &&
+          r.x0 >= merged.back().x0) {
+        merged.back().x1 = std::max(merged.back().x1, r.x1);
+        ++rt76_word_merged;
+      } else {
+        merged.push_back(r);
+      }
+    }
+    need.swap(merged);
     if (need.empty()) {
       ++skipped_segs;
     } else if (need.size() > kRt71ExactCopyCap) {
-      const GpuRect u = gpu_rects_union(cover);
+      const GpuRect u = gpu_rects_union(clipped);
       need.clear();
       if (!u.empty()) need.push_back(u);
     }
@@ -5095,7 +5366,7 @@ struct GpuRt71FeedbackPlanner {
       ++copies;
       copy_px += uint64_t(r.area());
     }
-    for (const GpuRect& r : cover) gpu_rects_add(valid, r);
+    for (const GpuRect& r : clipped) gpu_rects_add(valid, r);
     valid = gpu_rects_coalesce(valid);
     if (valid.size() > kRt71FeedbackValidCap) {
       // rt74 (1qd2 exact42639 copy212MB/janela): limpar o
